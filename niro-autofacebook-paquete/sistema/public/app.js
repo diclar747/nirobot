@@ -1,10 +1,10 @@
 // Niro — panel local. SPA sin dependencias: router por hash, vistas renderizadas
 // como HTML y eventos delegados por data-action.
-import { installExplorer } from "./explorer-ui.js?v=0.9.13";
-import { installCrm } from "./crm-ui.js?v=0.9.13";
-import { installAppearance } from "./appearance.js?v=0.9.13";
-import { createDialogs } from "./dialogs.js?v=0.9.13";
-import { createRemoteView } from "./remote-view.js?v=0.9.13";
+import { installExplorer } from "./explorer-ui.js?v=0.9.15";
+import { installCrm } from "./crm-ui.js?v=0.9.15";
+import { installAppearance } from "./appearance.js?v=0.9.15";
+import { createDialogs } from "./dialogs.js?v=0.9.15";
+import { createRemoteView } from "./remote-view.js?v=0.9.15";
 
 // Prefijo cuando el panel vive bajo una ruta del sitio principal (ej. /facebook); "" si tiene dominio propio.
 const BASE = window.NIRO_BASE || "";
@@ -2282,6 +2282,44 @@ function bulkBar(kind, visible, selected) {
   </div>`;
 }
 
+// Dónde ver una publicación en Facebook/Instagram. Niro guarda la página desde donde publicó (no el
+// enlace exacto del post), así que se abre el mejor lugar para comprobarla: el grupo ordenado por lo
+// más reciente, la página, el perfil o la cuenta de Instagram.
+function publicationLinks(publication) {
+  const target = publication.target || {};
+  const saved = String(publication.url || "");
+  const permalink = /\/(posts|permalink)\/|story_fbid=|\/p\/|\/reel\//.test(saved) ? saved : null;
+  if (permalink) return { url: permalink };
+  if (target.type === "group") {
+    const known = (state.groups || []).find((group) => group.id === target.id);
+    let base = /facebook\.com\/groups\//.test(saved) ? saved : known?.url || (/^[\w.-]+$/.test(target.id || "") ? `https://www.facebook.com/groups/${target.id}` : "");
+    base = base.split(/[?#]/)[0].replace(/\/+$/, "");
+    // Algún grupo quedó guardado con la URL pegada al id ("groups/httpswww.facebook.comNOMBRE"):
+    // se recupera el nombre corto del grupo.
+    base = base.replace(/\/groups\/https?(?:www\.)?facebook\.com(?:groups)?/i, "/groups/");
+    if (!base) return {};
+    // Si el grupo aprueba publicaciones, la tuya espera en "Tu contenido pendiente".
+    return { url: `${base}/?sorting_setting=CHRONOLOGICAL`, pendingUrl: `${base}/my_pending_content` };
+  }
+  if (target.type === "page") {
+    const known = (state.pages || []).find((page) => page.id === target.id);
+    const url = known?.url || (/^\d+$/.test(target.id || "") ? `https://www.facebook.com/${target.id}` : "");
+    return url ? { url } : {};
+  }
+  if (target.type === "instagram") {
+    const user = String(target.name || "").match(/@([\w.]+)/)?.[1];
+    return user ? { url: `https://www.instagram.com/${user}/` } : {};
+  }
+  if (target.type === "story") return { url: "https://www.facebook.com/stories" };
+  return { url: "https://www.facebook.com/me" };
+}
+
+function publicationLinkButtons(publication) {
+  const links = publicationLinks(publication);
+  if (!links.url) return "";
+  return `<button class="round-btn" data-action="open-url" data-url="${esc(links.url)}" title="Ver dónde se publicó (se abre en una pestaña nueva)" aria-label="Ver en Facebook">${icon("external", "sm")}</button>${links.pendingUrl ? `<button class="link-btn" data-action="open-url" data-url="${esc(links.pendingUrl)}" title="Si el grupo aprueba publicaciones, la tuya espera acá">Pendientes</button>` : ""}`;
+}
+
 function renderPublications() {
   const status = state.status || {};
   const tabs = `<div class="segmented" style="max-width:560px"><button class="${state.postsTab === "history" ? "active" : ""}" data-action="posts-tab" data-tab="history">${icon("send", "sm")} Publicado con Niro (${state.publications.length})</button><button class="${state.postsTab === "facebook" ? "active" : ""}" data-action="posts-tab" data-tab="facebook">${icon("layers", "sm")} Descargadas (${state.posts.length})</button></div>`;
@@ -2303,7 +2341,7 @@ function renderPublications() {
       <section class="card">
         <div class="card-head"><h3>Historial <span class="sub">${list.length} de ${state.publications.length}</span></h3><div class="actions"><a class="btn ghost sm" href="${BASE}/api/export?kind=publications&format=csv" download>${icon("download", "sm")} CSV</a><a class="btn ghost sm" href="${BASE}/api/export?kind=publications&format=json" download>JSON</a></div></div>
         <div class="card-body">${bulkBar("pub", list, state.pubSelected)}
-        ${list.length ? `<div class="table-wrap"><table class="data"><thead><tr><th></th><th>Destino</th><th>Texto</th><th>Origen</th><th>Estado</th><th>Fecha</th><th></th></tr></thead><tbody>${list.slice(0, 500).map((publication) => `<tr class="${state.pubSelected.has(publication.id) ? "row-selected" : ""}"><td><input type="checkbox" data-select-item="pub" data-id="${esc(publication.id)}" ${state.pubSelected.has(publication.id) ? "checked" : ""} aria-label="Seleccionar" /></td><td><div style="display:flex;gap:8px;align-items:center">${targetAvatar(publication.target, "xs")}<span><b>${esc(cleanGroupName(publication.target?.name || ""))}</b><br /><small class="sub">${esc(DESTINATION_LABELS[publication.target?.type] || "")}</small></span></div></td><td class="text"><span class="clamp">${esc(publication.text)}</span>${publication.error ? `<span style="color:var(--red);font-size:12px">${esc(String(publication.error).split(/\n\s*Call log:/)[0].replace(/\u001b\[[0-9;]*m/g, "").slice(0, 300))}</span>` : ""}</td><td>${esc(originLabel(publication.origin))}</td><td>${publication.status === "published" ? '<span class="tag green">Publicada</span>' : `<span class="tag red">Falló</span> <button class="link-btn" data-action="mark-published" data-id="${esc(publication.id)}" title="Usalo si verificaste que sí se publicó">Marcar publicada</button>`}</td><td class="time">${when(publication.createdAt)}</td><td><button class="round-btn danger-btn" data-action="delete-one" data-kind="pub" data-id="${esc(publication.id)}" title="Eliminar del historial" aria-label="Eliminar">${icon("trash", "sm")}</button></td></tr>`).join("")}</tbody></table></div>${list.length > 500 ? `<p class="sub" style="margin-top:8px">Se muestran 500 de ${list.length}; usá los filtros para acotar.</p>` : ""}` : emptyState("send", state.publications.length ? "Sin resultados con estos filtros" : "Todavía no hay publicaciones registradas", state.publications.length ? "Cambiá o limpiá los filtros." : "Cada publicación que hagas desde Niro queda registrada acá.")}</div>
+        ${list.length ? `<div class="table-wrap"><table class="data"><thead><tr><th></th><th>Destino</th><th>Texto</th><th>Origen</th><th>Estado</th><th>Fecha</th><th></th></tr></thead><tbody>${list.slice(0, 500).map((publication) => `<tr class="${state.pubSelected.has(publication.id) ? "row-selected" : ""}"><td><input type="checkbox" data-select-item="pub" data-id="${esc(publication.id)}" ${state.pubSelected.has(publication.id) ? "checked" : ""} aria-label="Seleccionar" /></td><td><div style="display:flex;gap:8px;align-items:center">${targetAvatar(publication.target, "xs")}<span><b>${esc(cleanGroupName(publication.target?.name || ""))}</b><br /><small class="sub">${esc(DESTINATION_LABELS[publication.target?.type] || "")}</small></span></div></td><td class="text"><span class="clamp">${esc(publication.text)}</span>${publication.error ? `<span style="color:var(--red);font-size:12px">${esc(String(publication.error).split(/\n\s*Call log:/)[0].replace(/\u001b\[[0-9;]*m/g, "").slice(0, 300))}</span>` : ""}</td><td>${esc(originLabel(publication.origin))}</td><td>${publication.status === "published" ? '<span class="tag green">Publicada</span>' : `<span class="tag red">Falló</span> <button class="link-btn" data-action="mark-published" data-id="${esc(publication.id)}" title="Usalo si verificaste que sí se publicó">Marcar publicada</button>`}</td><td class="time">${when(publication.createdAt)}</td><td><div class="pub-actions">${publicationLinkButtons(publication)}<button class="round-btn danger-btn" data-action="delete-one" data-kind="pub" data-id="${esc(publication.id)}" title="Eliminar del historial" aria-label="Eliminar">${icon("trash", "sm")}</button></div></td></tr>`).join("")}</tbody></table></div>${list.length > 500 ? `<p class="sub" style="margin-top:8px">Se muestran 500 de ${list.length}; usá los filtros para acotar.</p>` : ""}` : emptyState("send", state.publications.length ? "Sin resultados con estos filtros" : "Todavía no hay publicaciones registradas", state.publications.length ? "Cambiá o limpiá los filtros." : "Cada publicación que hagas desde Niro queda registrada acá.")}</div>
       </section>`;
   } else {
     const f = state.postFilter;
