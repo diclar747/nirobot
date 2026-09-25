@@ -1204,6 +1204,9 @@ async function restoreQrHistory(organizationId, sock) {
 
 async function handleInboundMessage(organizationId, sock, waMessage, { historical = false } = {}) {
   if (!waMessage?.key) return;
+  // Cliente solo-Facebook: su WhatsApp sirve para ingresar, no para atender. No se guardan chats ni
+  // responde el bot.
+  if (!(await require('./orgServices').servicesFor(organizationId).catch(() => ({ whatsapp: true }))).whatsapp) return;
   // Historial anterior del teléfono: solo con autorización expresa del usuario (los mensajes nuevos funcionan siempre).
   if (historical && !(await require('./whatsappSync').isEnabled(organizationId, 'message_history'))) return;
   const fromMe = Boolean(waMessage.key.fromMe);

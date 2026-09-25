@@ -29,6 +29,13 @@ function canUse(auth) {
   return (auth.role === 'SUPERVISOR' || auth.role === 'AGENT') && auth.permissions?.facebook === true;
 }
 
+// Igual que canUse, más el servicio: el superadmin tiene que haberle habilitado Facebook al cliente.
+async function canUseService(auth) {
+  if (!canUse(auth)) return false;
+  const { servicesFor } = require('./orgServices');
+  return (await servicesFor(auth.organizationId)).facebook === true;
+}
+
 function isInternal(req) {
   const expected = String(process.env.FACEBOOK_PANEL_PASSWORD || '');
   const received = String(req.get('x-niro-internal') || '');
@@ -70,4 +77,4 @@ async function runningOrgs() {
   return (await response.json()).orgs || [];
 }
 
-module.exports = { isConfigured, canUse, isInternal, loginCookie, runningOrgs, panelUrl, orgHeaders };
+module.exports = { isConfigured, canUse, canUseService, isInternal, loginCookie, runningOrgs, panelUrl, orgHeaders };

@@ -64,6 +64,14 @@ async function authenticateApiKey(req, _res, next) {
       return;
     }
 
+    // La API pública es de WhatsApp (mensajes, estados, contactos): sin ese servicio no trabaja.
+    if (!(await require('./orgServices').servicesFor(key.organizationId)).whatsapp) {
+      const err = new HttpError(403, 'Tu cuenta no tiene habilitado el servicio de WhatsApp.');
+      err.code = 'SERVICE_DISABLED';
+      next(err);
+      return;
+    }
+
     req.apiAuth = {
       apiKeyId: key.id,
       organizationId: key.organizationId,

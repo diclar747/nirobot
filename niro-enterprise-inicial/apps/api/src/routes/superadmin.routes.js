@@ -21,6 +21,7 @@ function sanitizeOrg(org) {
     active: org.active,
     planTier: org.planTier,
     maxUsers: org.maxUsers,
+    services: { whatsapp: org.whatsappEnabled !== false, facebook: Boolean(org.facebookEnabled) },
     createdAt: org.createdAt,
     userCount: org._count ? org._count.users : undefined,
     settings: org.settings ? { welcomeMessage: org.settings.welcomeMessage, aiEnabled: org.settings.aiEnabled } : null
@@ -123,6 +124,10 @@ router.patch('/organizations/:id', requireCsrf, async (req, res, next) => {
     const data = updateOrganizationSchema.parse(req.body);
     const existing = await prisma.organization.findUnique({ where: { id: req.params.id } });
     if (!existing) throw new HttpError(404, 'Organización no encontrada');
+    // Combinado con lo que ya tiene: nunca puede quedar sin ningún servicio.
+    const nextWhatsapp = data.whatsappEnabled ?? existing.whatsappEnabled;
+    const nextFacebook = data.facebookEnabled ?? existing.facebookEnabled;
+    if (!nextWhatsapp && !nextFacebook) throw new HttpError(400, 'El cliente tiene que tener al menos un servicio: WhatsApp o Facebook.');
 
     const organization = await prisma.organization.update({
       where: { id: req.params.id },
@@ -130,7 +135,12 @@ router.patch('/organizations/:id', requireCsrf, async (req, res, next) => {
       include: { settings: true, _count: { select: { users: true } } }
     });
 
+    require('../lib/orgServices').clearServicesCache(existing.id);
     let action = 'organization.updated';
+    if ((typeof data.whatsappEnabled === 'boolean' && data.whatsappEnabled !== existing.whatsappEnabled)
+      || (typeof data.facebookEnabled === 'boolean' && data.facebookEnabled !== existing.facebookEnabled)) {
+      action = 'organization.services_changed';
+    }
     if (typeof data.active === 'boolean' && data.active !== existing.active) {
       action = data.active ? 'organization.activated' : 'organization.suspended';
       if (!data.active) {
@@ -181,6 +191,7 @@ router.get('/billing/overview', async (_req, res, next) => {
       let bucket = access.state; // trial | active | expired | exempt
       return {
         id: o.id, name: o.name, active: o.active, createdAt: o.createdAt,
+        services: { whatsapp: o.whatsappEnabled !== false, facebook: Boolean(o.facebookEnabled) },
         phone: o.callAccounts[0]?.phoneNumber || null,
         owner: o.users[0] || null,
         users: o._count.users, contacts: o._count.contacts,

@@ -1,5 +1,5 @@
 import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
-import { apiGet, apiPost, apiDelete, ApiError } from '../lib/api';
+import { apiGet, apiPost, apiPatch, apiDelete, ApiError } from '../lib/api';
 import { Modal } from '../components/Modal';
 import { EmptyState, LoadingRows, PageHeader, PageShell, Panel, PersonCell, Pill, StatCard, StatGrid, type Tone } from '../components/PageKit';
 import { formatGs } from '../components/BillingGate';
@@ -13,6 +13,23 @@ interface Customer {
   owner: { name: string; email: string } | null; users: number; contacts: number;
   state: 'trial' | 'active' | 'expired' | 'exempt'; hasPending: boolean; plan: { id: string; name: string; maxAgents: number } | null;
   trialEndsAt: string; paidUntil: string | null; lastPayment: { amount: number; paidAt: string } | null;
+  services: { whatsapp: boolean; facebook: boolean };
+}
+
+// Servicios que el superadmin habilita por cliente. Todos entran con el QR de WhatsApp.
+type ServiceMode = 'whatsapp' | 'facebook' | 'both';
+const SERVICE_OPTIONS: { mode: ServiceMode; label: string; hint: string }[] = [
+  { mode: 'whatsapp', label: 'Solo WhatsApp', hint: 'Chats, bot, campañas, estados, llamadas, SMS y API.' },
+  { mode: 'facebook', label: 'Solo Facebook / Instagram', hint: 'Entra con su QR y ve únicamente el módulo de Facebook e Instagram.' },
+  { mode: 'both', label: 'WhatsApp + Facebook', hint: 'Todos los módulos.' }
+];
+const modeOf = (s: Customer['services']): ServiceMode => (s.whatsapp && s.facebook ? 'both' : s.facebook ? 'facebook' : 'whatsapp');
+
+function ServicePills({ services }: { services: Customer['services'] }) {
+  return <span style={{ display: 'inline-flex', gap: 4, flexWrap: 'wrap' }}>
+    {services.whatsapp && <Pill tone="success">WhatsApp</Pill>}
+    {services.facebook && <Pill tone="primary">Facebook</Pill>}
+  </span>;
 }
 interface Overview { summary: { total: number; active: number; trial: number; expired: number; exempt: number; pending: number; revenueTotal: number; revenueMonth: number; payments: number; priceGs: number }; customers: Customer[] }
 interface Notice { id: string; audience: string; organizationName: string | null; title: string; body: string; level: string; createdAt: string; reads: number }
@@ -35,6 +52,7 @@ export function SuperadminBilling() {
   const [error, setError] = useState<string | null>(null);
   const [entering, setEntering] = useState<string | null>(null);
   const [detail, setDetail] = useState<{ customer: Customer; data: Detail } | null>(null);
+  const [savingServices, setSavingServices] = useState(false);
   const [plans, setPlans] = useState<{ id: string; name: string; maxAgents: number }[]>([]);
   const [grantPlan, setGrantPlan] = useState('');
   const [showNotice, setShowNotice] = useState<Customer | 'broadcast' | null>(null);
@@ -60,6 +78,22 @@ export function SuperadminBilling() {
       if (customer && detail) openDetail(customer);
     } catch (err) { setError(err instanceof ApiError ? err.message : 'No se pudo aplicar la acción'); }
   }
+  async function saveServices(customer: Customer, mode: ServiceMode) {
+    if (mode === modeOf(customer.services)) return;
+    setSavingServices(true);
+    setError(null);
+    try {
+      await apiPatch(`/api/superadmin/organizations/${customer.id}`, { whatsappEnabled: mode !== 'facebook', facebookEnabled: mode !== 'whatsapp' });
+      const services = { whatsapp: mode !== 'facebook', facebook: mode !== 'whatsapp' };
+      setDetail((cur) => (cur && cur.customer.id === customer.id ? { ...cur, customer: { ...cur.customer, services } } : cur));
+      await load();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'No se pudieron cambiar los servicios');
+    } finally {
+      setSavingServices(false);
+    }
+  }
+
   async function openDetail(customer: Customer) {
     const d = await apiGet<Detail>(`/api/superadmin/billing/organizations/${customer.id}/users`);
     setDetail({ customer, data: d });
@@ -104,13 +138,14 @@ export function SuperadminBilling() {
         </div>}>
         {!data ? <LoadingRows /> : rows.length === 0 ? <EmptyState title="Sin clientes en este filtro" /> : (
           <div className="page-table-wrap"><table>
-            <thead><tr><th>Cliente</th><th>Teléfono</th><th>Plan</th><th>Estado</th><th>Vence</th><th>Último pago</th><th className="num">Usuarios</th><th></th></tr></thead>
+            <thead><tr><th>Cliente</th><th>Teléfono</th><th>Servicios</th><th>Plan</th><th>Estado</th><th>Vence</th><th>Último pago</th><th className="num">Usuarios</th><th></th></tr></thead>
             <tbody>{rows.map((c) => {
               const st = STATE_LABEL[c.state];
               return (
                 <tr key={c.id}>
                   <td><PersonCell name={c.name} detail={c.owner?.email || '—'} /></td>
                   <td>{c.phone ? `+${c.phone}` : '—'}</td>
+                  <td><ServicePills services={c.services} /></td>
                   <td>{c.plan ? `${c.plan.name} · ${c.plan.maxAgents} ag.` : '—'}</td>
                   <td><Pill tone={st.tone} dot>{st.label}</Pill>{c.hasPending && c.state !== 'active' && <> <Pill tone="warning">Pago pendiente</Pill></>}</td>
                   <td>{c.state === 'active' ? fmtDate(c.paidUntil) : c.state === 'trial' ? fmtDate(c.trialEndsAt) : '—'}</td>
@@ -139,6 +174,21 @@ export function SuperadminBilling() {
       {detail && (
         <Modal title={detail.customer.name} onClose={() => setDetail(null)}>
           <div style={{ display: 'grid', gap: 14 }}>
+            <div className="sa-services">
+              <h4 style={{ margin: '0 0 6px' }}>Servicios del cliente</h4>
+              <div className="sa-services-options" role="radiogroup" aria-label="Servicios del cliente">
+                {SERVICE_OPTIONS.map((opt) => {
+                  const selected = modeOf(detail.customer.services) === opt.mode;
+                  return (
+                    <label key={opt.mode} className={`sa-service-option ${selected ? 'selected' : ''}`}>
+                      <input type="radio" name="org-services" checked={selected} disabled={savingServices} onChange={() => saveServices(detail.customer, opt.mode)} />
+                      <span><b>{opt.label}</b><small>{opt.hint}</small></span>
+                    </label>
+                  );
+                })}
+              </div>
+              <small style={{ color: 'var(--text-muted)' }}>Se aplica al instante. Todos los usuarios del cliente siguen entrando con el QR de WhatsApp.</small>
+            </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
               <select className="input" style={{ width: 'auto', padding: '5px 8px' }} value={grantPlan || detail.customer.plan?.id || ''} onChange={(e) => setGrantPlan(e.target.value)} aria-label="Plan a otorgar"><option value="">Sin cambiar plan</option>{plans.map((pl) => <option key={pl.id} value={pl.id}>{pl.name} ({pl.maxAgents} agentes)</option>)}</select>
               <button className="btn small" onClick={() => action(`/api/superadmin/billing/organizations/${detail.customer.id}/grant`, { days: 30, ...(grantPlan || detail.customer.plan?.id ? { planId: grantPlan || detail.customer.plan?.id } : {}) }, detail.customer)}>+30 días de plan</button>

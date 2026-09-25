@@ -1,6 +1,6 @@
 import { PresenceMenu } from './PresenceMenu';
 import { useEffect, useRef, useState } from 'react';
-import { NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom';
+import { Navigate, NavLink, Outlet, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { APP_THEMES, useTheme, type AppTheme } from '../context/ThemeContext';
 import { Logo } from './Logo';
@@ -151,6 +151,7 @@ export function Layout() {
       .catch(() => {});
 
     const refreshOpenCount = () => {
+      if (user.organization?.services?.whatsapp === false) return; // cliente solo-Facebook: no hay chats de WhatsApp
       // Chats con mensajes sin leer (para este usuario), no chats abiertos.
       apiGet<{ conversations: number }>('/api/org/conversations/unread-summary')
         .then((res) => setUnreadConversationsCount(res.conversations || 0))
@@ -254,6 +255,13 @@ export function Layout() {
   const canManageUsers = ['OWNER', 'ADMIN', 'SUPERVISOR'].includes(user.role);
   const canManageSettings = ['OWNER', 'ADMIN'].includes(user.role);
   const isAdmin = isAdminRole(user);
+  // Cliente solo-Facebook (lo define el superadmin): no ve nada de WhatsApp; entra directo a Facebook.
+  const hasWhatsapp = isSuperadmin || user.organization?.services?.whatsapp !== false;
+  const homePath = hasWhatsapp ? '/dashboard' : '/facebook-instagram/inicio';
+  // Pantallas de WhatsApp (o el dashboard, que es de WhatsApp) con el servicio apagado: directo a Facebook.
+  if (!hasWhatsapp && (whatsappGroupActive || ['/dashboard', '/home', '/desarrolladores'].some((p) => location.pathname.startsWith(p)))) {
+    return <Navigate to={homePath} replace />;
+  }
 
   return (
     <NotificationsProvider>
@@ -284,7 +292,7 @@ export function Layout() {
 
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
           {/* Logo Header */}
-          <NavLink to="/dashboard" className="sidebar-brand-box">
+          <NavLink to={homePath} className="sidebar-brand-box">
             <Logo size={36} />
             <div className="sidebar-brand-text-col">
               <span className="sidebar-brand-title">NIRO</span>
@@ -294,6 +302,7 @@ export function Layout() {
 
           {/* Navigation Items */}
           <nav onClick={(event) => { if ((event.target as HTMLElement).closest('a')) setMobileMenu(false); }} className="sidebar-nav-list" style={{ flex: 1, overflowY: 'auto' }}>
+            {hasWhatsapp && (
             <NavLink to="/dashboard" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`} end>
               <div className="sidebar-nav-item-content">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -303,6 +312,7 @@ export function Layout() {
                 <span>Dashboard</span>
               </div>
             </NavLink>
+            )}
 
             {isSuperadmin && (
               <NavLink to="/organizations" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>
@@ -357,7 +367,7 @@ export function Layout() {
               </NavLink>
             )}
 
-            {!isSuperadmin && (
+            {!isSuperadmin && hasWhatsapp && (
               <SidebarGroup
                 id="whatsapp"
                 label="WhatsApp"
@@ -601,7 +611,7 @@ export function Layout() {
               </NavLink>
             )}
 
-            {!isSuperadmin && (
+            {!isSuperadmin && hasWhatsapp && (
               <button
                 type="button"
                 className="sidebar-nav-item"
@@ -618,7 +628,7 @@ export function Layout() {
               </button>
             )}
 
-            {!isSuperadmin && can(user, 'developers') &&(
+            {!isSuperadmin && hasWhatsapp && can(user, 'developers') &&(
               <NavLink to="/desarrolladores" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>
                 <div className="sidebar-nav-item-content">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">

@@ -10,7 +10,8 @@ export interface CurrentUser {
   organizationId: string | null;
   mustChangePassword: boolean;
   permissions?: Record<string, boolean>;
-  organization: { id: string; name: string; slug: string } | null;
+  /** services: módulos habilitados por el superadmin (WhatsApp, Facebook/Instagram o ambos). */
+  organization: { id: string; name: string; slug: string; services?: { whatsapp: boolean; facebook: boolean } } | null;
   /** Sesión de soporte: superadmin que entró como este usuario desde el panel. */
   impersonatedBy?: { id: string; name: string; email: string } | null;
 }

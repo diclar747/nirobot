@@ -162,7 +162,11 @@ function sanitizeUser(user) {
     mustChangePassword: user.mustChangePassword,
     permissions: require('../lib/permissions').effectivePermissions(user),
     organization: user.organization
-      ? { id: user.organization.id, name: user.organization.name, slug: user.organization.slug }
+      ? {
+          id: user.organization.id, name: user.organization.name, slug: user.organization.slug,
+          // Qué módulos ve: WhatsApp, Facebook/Instagram o ambos (lo define el superadmin).
+          services: { whatsapp: user.organization.whatsappEnabled !== false, facebook: Boolean(user.organization.facebookEnabled) }
+        }
       : null
   };
 }

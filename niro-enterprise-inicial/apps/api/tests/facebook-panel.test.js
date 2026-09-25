@@ -21,7 +21,7 @@ beforeEach(async () => {
 async function orgWith(role, orgData = {}) {
   const suffix = `${Date.now()}${Math.random().toString(36).slice(2, 6)}`;
   const organization = await createOrganization(prisma, { slug: `fb-${suffix}` });
-  await prisma.organization.update({ where: { id: organization.id }, data: { trialEndsAt: new Date(Date.now() + 3600 * 1000), ...orgData } });
+  await prisma.organization.update({ where: { id: organization.id }, data: { trialEndsAt: new Date(Date.now() + 3600 * 1000), facebookEnabled: true, ...orgData } });
   const user = await createUser(prisma, { organizationId: organization.id, email: `${role.toLowerCase()}${suffix}@fb.test`, role });
   const session = await loginAgent(app, user.email);
   return { organization, ...session };

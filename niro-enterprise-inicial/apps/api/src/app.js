@@ -68,7 +68,7 @@ app.use('/api/billing/webhook', billingRoutes.webhook);
 // Niro viva, organización habilitada y prueba/plan al día. Solo 204/401/403 (auth_request no acepta otros).
 app.get('/api/facebook/authz', require('./middleware/auth').requireAuth, async (req, res) => {
   try {
-    if (!require('./lib/facebookPanel').canUse(req.auth)) return res.status(403).end();
+    if (!(await require('./lib/facebookPanel').canUseService(req.auth))) return res.status(403).end();
     if (await require('./lib/billing').isBlocked(req.auth.organizationId)) return res.status(403).end();
     // nginx lo pasa al supervisor del paquete: con esto elige el panel (y el Facebook) de esta organización.
     res.set('X-Niro-Org', req.auth.organizationId).status(204).end();
@@ -86,12 +86,15 @@ app.post('/api/facebook/internal/plan-status', async (req, res) => {
   const billing = require('./lib/billing');
   const blocked = [];
   for (const id of ids) {
-    const org = await prisma.organization.findUnique({ where: { id }, select: { createdAt: true, trialEndsAt: true, paidUntil: true, billingExempt: true, active: true } });
-    if (!org || !org.active || billing.accessFor(org).blocked) blocked.push(id);
+    const org = await prisma.organization.findUnique({ where: { id }, select: { createdAt: true, trialEndsAt: true, paidUntil: true, billingExempt: true, active: true, facebookEnabled: true } });
+    // Sin Facebook habilitado por el superadmin también se apaga su panel (no publica solo).
+    if (!org || !org.active || !org.facebookEnabled || billing.accessFor(org).blocked) blocked.push(id);
   }
   res.json({ blocked });
 });
 app.use('/api/org', subscriptionGate);
+// Cliente sin WhatsApp habilitado (solo Facebook): las funciones de WhatsApp responden 403 SERVICE_DISABLED.
+app.use('/api/org', require('./lib/orgServices').whatsappServiceGate);
 app.use('/api/org/billing', billingRoutes.router);
 app.use('/api/org', orgRoutes);
 app.use('/api/org/contacts', contactsRoutes);

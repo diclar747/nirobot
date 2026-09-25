@@ -796,7 +796,9 @@ router.get('/dashboard-stats', async (req, res, next) => {
 
 // Si esta organización/usuario tiene el panel de Facebook/Instagram (decide si se muestra el menú).
 router.get('/facebook/status', (req, res) => {
-  res.json({ enabled: require('../lib/facebookPanel').canUse(req.auth) });
+  require('../lib/facebookPanel').canUseService(req.auth)
+    .then((enabled) => res.json({ enabled }))
+    .catch(() => res.json({ enabled: false }));
 });
 
 // Puente de sesión: la página /facebook-instagram de Niro carga el panel en un iframe a través de
@@ -807,7 +809,7 @@ router.get('/facebook/open', async (req, res, next) => {
     if (!panel.isConfigured()) {
       throw new HttpError(503, 'El panel de Facebook todavía no está configurado.');
     }
-    if (!panel.canUse(req.auth)) throw new HttpError(403, 'Tu cuenta no tiene acceso al panel de Facebook.');
+    if (!(await panel.canUseService(req.auth))) throw new HttpError(403, 'Tu cuenta no tiene acceso al panel de Facebook.');
     const setCookie = await panel.loginCookie(req.auth.organizationId);
     const secure = req.protocol === 'https' && !/;\s*Secure/i.test(setCookie) ? '; Secure' : '';
     res.setHeader('set-cookie', `${setCookie}${secure}`);

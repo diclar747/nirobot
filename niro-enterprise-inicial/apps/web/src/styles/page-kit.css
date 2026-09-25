@@ -616,3 +616,12 @@
 /* Pantallas que no usan .page-shell (tablero CRM, constructor de bot): mismo aire entre título, banner y contenido. */
 :not(.page-shell) > .page-header + .page-hero { margin-top: 14px; }
 :not(.page-shell) > .page-hero { margin-bottom: 16px; }
+
+/* Superadmin → Clientes y cobros: servicios del cliente (WhatsApp / Facebook / ambos) */
+.sa-services-options { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; margin-bottom: 6px; }
+.sa-service-option { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border: 1px solid var(--border-color); border-radius: 12px; background: var(--bg-surface-2); cursor: pointer; transition: border-color .15s, background .15s; }
+.sa-service-option:hover { border-color: var(--primary-glow); }
+.sa-service-option.selected { border-color: var(--primary); background: var(--primary-soft); }
+.sa-service-option input { margin-top: 3px; accent-color: var(--primary); }
+.sa-service-option b { display: block; font-size: 13px; color: var(--text-main); }
+.sa-service-option small { display: block; font-size: 12px; color: var(--text-muted); line-height: 1.35; margin-top: 2px; }

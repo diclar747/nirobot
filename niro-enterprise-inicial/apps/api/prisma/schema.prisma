@@ -85,6 +85,10 @@ model Organization {
   trialEndsAt   DateTime?
   paidUntil     DateTime?
   billingExempt Boolean               @default(false)
+  // Servicios que el superadmin habilita por cliente (al menos uno). Todos entran con el QR de WhatsApp;
+  // un cliente solo-Facebook ve únicamente el módulo Facebook / Instagram.
+  whatsappEnabled Boolean             @default(true)
+  facebookEnabled Boolean             @default(false)
   planId        String?
   plan          Plan?                 @relation(fields: [planId], references: [id], onDelete: SetNull)
   billingPayments BillingPayment[]
