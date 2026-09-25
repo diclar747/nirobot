@@ -951,3 +951,14 @@ html.dialog-open { overflow: hidden; }
 /* Dentro de Niro el color lo elige solo el selector de Niro (arriba) y se copia al panel
    (FacebookPanel.tsx → applyAppearance): se esconden los controles de color propios. */
 :root[data-embed] #top-theme, :root[data-embed] [data-action="toggle-theme"] { display: none !important; }
+/* Messenger: el campo para escribir queda siempre fijo abajo y solo los mensajes hacen scroll.
+   Sin min-height:0 la columna flex crecía con los mensajes y empujaba .conv-foot fuera de la caja
+   (.messenger tiene altura fija y overflow:hidden, así que el campo desaparecía). */
+.messenger { grid-template-rows: minmax(0, 1fr); }
+.conversation { min-height: 0; overflow: hidden; }
+.conv-head, .conv-foot { flex-shrink: 0; }
+.conv-body { min-height: 0; overscroll-behavior: contain; }
+.chat-list { min-height: 0; overscroll-behavior: contain; }
+@media (max-width: 900px) {
+  .conversation { height: 70vh; min-height: 420px; }
+}
