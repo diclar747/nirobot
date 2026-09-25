@@ -12,9 +12,6 @@ function isConfigured() {
   return String(process.env.FACEBOOK_PANEL_PASSWORD || '').trim().length > 0;
 }
 
-// Solo dueños/administradores conectan y manejan las redes de la organización.
-const PANEL_ROLES = new Set(['OWNER', 'ADMIN']);
-
 // FACEBOOK_PANEL_ORG_IDS vacío o "*" = todas las organizaciones; si no, lista de ids separados por coma.
 function orgAllowed(organizationId) {
   const raw = String(process.env.FACEBOOK_PANEL_ORG_IDS || '').trim();
@@ -22,10 +19,14 @@ function orgAllowed(organizationId) {
   return raw.split(',').map((id) => id.trim()).includes(organizationId);
 }
 
-// auth = req.auth. Durante "Entrar como cliente" (soporte) no se abre: es la cuenta de Facebook del cliente.
+// auth = req.auth. Dueño y administrador siempre; agentes y supervisores solo con el permiso
+// "Facebook e Instagram" prendido por su admin (viene apagado). Durante "Entrar como cliente"
+// (soporte) no se abre: es la cuenta de Facebook del cliente.
 function canUse(auth) {
-  if (!isConfigured() || !auth || !auth.organizationId || auth.impersonatorId || !PANEL_ROLES.has(auth.role)) return false;
-  return orgAllowed(auth.organizationId);
+  if (!isConfigured() || !auth || !auth.organizationId || auth.impersonatorId) return false;
+  if (!orgAllowed(auth.organizationId)) return false;
+  if (auth.role === 'OWNER' || auth.role === 'ADMIN') return true;
+  return (auth.role === 'SUPERVISOR' || auth.role === 'AGENT') && auth.permissions?.facebook === true;
 }
 
 function isInternal(req) {

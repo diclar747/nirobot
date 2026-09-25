@@ -288,8 +288,9 @@ router.patch('/users/:id', requireRole('OWNER', 'ADMIN'), requireCsrf, async (re
       const finalRole = data.role || target.role;
       if (!perms.isRestrictable(finalRole)) throw new HttpError(400, 'Los administradores siempre tienen todos los permisos');
       data.permissions = perms.normalizePermissionsInput(data.permissions) || {};
-      // Guardamos solo las restricciones (false); lo demás queda activo por defecto.
-      data.permissions = Object.fromEntries(Object.entries(data.permissions).filter(([, v]) => v === false));
+      // Se guarda solo lo que difiere del valor por defecto: restricciones (false) y los permisos que
+      // vienen apagados y el admin prendió (true, ej. Facebook).
+      data.permissions = perms.storedPermissions(data.permissions);
     }
     if (data.role && !require('../lib/permissions').isRestrictable(data.role)) data.permissions = {};
 

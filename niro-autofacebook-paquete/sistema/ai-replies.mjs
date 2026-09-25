@@ -371,13 +371,13 @@ export function createAiReplies(deps) {
   async function callNiro(messages) {
     if (!API_KEY) throw new Error("Falta NIRO_AI_API_KEY en .env.");
     let lastError = null;
-    for (let attempt = 0; attempt < 3; attempt += 1) {
+    for (let attempt = 0; attempt < 2; attempt += 1) {
       try {
         const response = await fetch(`${API_URL}/chat/completions`, {
           method: "POST",
           headers: { authorization: `Bearer ${API_KEY}`, "content-type": "application/json" },
           body: JSON.stringify({ messages }),
-          signal: AbortSignal.timeout(60_000),
+          signal: AbortSignal.timeout(15_000),
         });
         const payload = await response.json().catch(() => ({}));
         if (response.status === 401) throw Object.assign(new Error("La API Key de Niro es inválida o fue revocada."), { fatal: true });
@@ -389,7 +389,7 @@ export function createAiReplies(deps) {
       } catch (error) {
         lastError = error;
         if (error.fatal) break;
-        await new Promise((resolve) => setTimeout(resolve, 1_500 * (attempt + 1)));
+        await new Promise((resolve) => setTimeout(resolve, 1_000 * (attempt + 1)));
       }
     }
     throw lastError;

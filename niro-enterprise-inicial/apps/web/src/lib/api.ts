@@ -4,7 +4,8 @@ const CSRF_COOKIE = 'niro_csrf';
 export type RefreshResult = 'ok' | 'denied' | 'unavailable';
 let refreshPromise: Promise<RefreshResult> | null = null;
 // Cuándo se renovó por última vez la sesión corta (dura 15 min en el servidor).
-let lastRenewedAt = Date.now();
+// 0 = todavía no se renovó en esta página: la sesión pudo emitirse hace rato (se renueva al primer minuto).
+let lastRenewedAt = 0;
 const RENEW_AFTER_MS = 12 * 60 * 1000;
 
 function readCookie(name: string): string | null {

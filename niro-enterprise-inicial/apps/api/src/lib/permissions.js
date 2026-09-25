@@ -1,5 +1,6 @@
 // Permisos por usuario. Propietario y administrador SIEMPRE tienen todo.
-// Supervisores y agentes empiezan con todo activo; el admin puede apagar funciones una por una.
+// Supervisores y agentes empiezan con todo activo (salvo los defaultOff, como Facebook); el admin puede
+// prender/apagar funciones una por una.
 // Se guarda solo lo que el admin cambió (permissions = { campaigns: false, ... }).
 
 const PERMISSIONS = [
@@ -20,10 +21,14 @@ const PERMISSIONS = [
   { key: 'management',     group: 'Gestión',    label: 'Gestión de ventas',         description: 'Ver la gestión (ventas, cotizaciones, cierres). Sin admin, solo ve la suya.' },
   { key: 'bot',            group: 'Automatización', label: 'Bot de flujos',         description: 'Ver y editar el flujo del bot.' },
   { key: 'aiAgents',       group: 'Automatización', label: 'Agentes de IA',         description: 'Configurar y probar agentes de IA.' },
-  { key: 'developers',     group: 'Automatización', label: 'API y desarrolladores', description: 'Portal de API y webhooks.' }
+  { key: 'developers',     group: 'Automatización', label: 'API y desarrolladores', description: 'Portal de API y webhooks.' },
+  // Apagado por defecto: da acceso a publicar y responder con la cuenta de Facebook/Instagram de la empresa.
+  { key: 'facebook',       group: 'Redes sociales', label: 'Facebook e Instagram',  description: 'Usar el módulo Facebook / Instagram: publicar, programar, Messenger, CRM y avisos.', defaultOff: true }
 ];
 
 const KEYS = PERMISSIONS.map((p) => p.key);
+// Permisos que un agente/supervisor NO tiene hasta que el admin los prende.
+const DEFAULT_OFF = new Set(PERMISSIONS.filter((p) => p.defaultOff).map((p) => p.key));
 const ALWAYS_FULL = ['SUPERADMIN', 'OWNER', 'ADMIN'];
 
 function isRestrictable(role) { return !ALWAYS_FULL.includes(role); }
@@ -33,7 +38,7 @@ function effectivePermissions(user) {
   const map = {};
   const stored = user && user.permissions && typeof user.permissions === 'object' ? user.permissions : {};
   const full = !user || !isRestrictable(user.role);
-  for (const key of KEYS) map[key] = full ? true : stored[key] !== false;
+  for (const key of KEYS) map[key] = full ? true : DEFAULT_OFF.has(key) ? stored[key] === true : stored[key] !== false;
   return map;
 }
 
@@ -56,4 +61,9 @@ function requirePermission(key) {
   };
 }
 
-module.exports = { PERMISSIONS, KEYS, effectivePermissions, normalizePermissionsInput, requirePermission, isRestrictable };
+// Lo que se guarda: solo lo que difiere del valor por defecto (false en los normales, true en los defaultOff).
+function storedPermissions(input) {
+  return Object.fromEntries(Object.entries(input || {}).filter(([key, value]) => (DEFAULT_OFF.has(key) ? value === true : value === false)));
+}
+
+module.exports = { PERMISSIONS, KEYS, DEFAULT_OFF, effectivePermissions, normalizePermissionsInput, storedPermissions, requirePermission, isRestrictable };

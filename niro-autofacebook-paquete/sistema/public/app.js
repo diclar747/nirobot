@@ -1,10 +1,10 @@
 // Niro — panel local. SPA sin dependencias: router por hash, vistas renderizadas
 // como HTML y eventos delegados por data-action.
-import { installExplorer } from "./explorer-ui.js?v=0.9.12";
-import { installCrm } from "./crm-ui.js?v=0.9.12";
-import { installAppearance } from "./appearance.js?v=0.9.12";
-import { createDialogs } from "./dialogs.js?v=0.9.12";
-import { createRemoteView } from "./remote-view.js?v=0.9.12";
+import { installExplorer } from "./explorer-ui.js?v=0.9.13";
+import { installCrm } from "./crm-ui.js?v=0.9.13";
+import { installAppearance } from "./appearance.js?v=0.9.13";
+import { createDialogs } from "./dialogs.js?v=0.9.13";
+import { createRemoteView } from "./remote-view.js?v=0.9.13";
 
 // Prefijo cuando el panel vive bajo una ruta del sitio principal (ej. /facebook); "" si tiene dominio propio.
 const BASE = window.NIRO_BASE || "";
@@ -217,11 +217,19 @@ const KIND_META = {
 };
 
 /* ------------------------------------------------------------------ Red */
-async function request(path, options = {}) {
+async function request(path, options = {}, retried = false) {
   const response = await fetch(BASE + path, { headers: { "content-type": "application/json" }, ...options });
   let payload = {};
   try { payload = await response.json(); } catch { /* respuesta vacía */ }
-  if (response.status === 401 && payload.login) { location.href = `${BASE}/login.html`; throw new Error("Sesión vencida."); }
+  if (response.status === 401 && payload.login) {
+    // Dentro de Niro: venció la sesión de Niro (dura 15 min). Niro la renueva y se reintenta una vez.
+    const renew = window.parent !== window ? window.parent.niroRefreshSession : null;
+    if (!retried && typeof renew === "function") {
+      try { if (await renew()) return request(path, options, true); } catch { /* sigue abajo */ }
+    }
+    location.href = `${BASE}/login.html`;
+    throw new Error("Sesión vencida.");
+  }
   if (!response.ok || payload.ok === false) throw new Error(payload.error || `No se pudo completar la acción (HTTP ${response.status}).`);
   return payload;
 }
@@ -1564,7 +1572,7 @@ const actions = {
         const field = $("#reply-text");
         if (field) field.value = "";
         toast("Mensaje enviado.");
-        await refresh({ soft: false });
+        await refresh({ soft: true });
       });
       return;
     }
@@ -1597,7 +1605,7 @@ const actions = {
       const field = $("#chat-reply");
       if (field) field.value = "";
       toast("Mensaje enviado.");
-      await refresh({ soft: false });
+      await refresh({ soft: true });
     });
   },
   "sync-chat": (el) => run(el, "Sincronizando…", async () => {

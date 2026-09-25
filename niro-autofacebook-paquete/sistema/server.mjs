@@ -527,6 +527,16 @@ function mergeById(items, incoming, idKey = "id") {
 // responder, ventana remota) en la principal, así se puede usar el panel mientras sincroniza.
 const workTab = new AsyncLocalStorage();
 
+function extractThreadKey(u) {
+  try {
+    const parsed = typeof u === "string" ? new URL(u) : u;
+    const m = parsed.pathname.match(/(?:messages\/)?(?:e2ee\/)?t\/([^/?#]+)/);
+    return m ? m[1] : null;
+  } catch {
+    return null;
+  }
+}
+
 class FacebookAgent {
   constructor() {
     this.context = null;
@@ -579,7 +589,20 @@ class FacebookAgent {
       headless,
       viewport: { width: 1440, height: 1000 },
       locale: "es-419",
-      args: ["--disable-notifications", "--disable-quic", "--disable-blink-features=AutomationControlled"],
+      args: [
+        "--disable-notifications",
+        "--disable-quic",
+        "--disable-blink-features=AutomationControlled",
+        "--disable-gpu",
+        "--disable-dev-shm-usage",
+        "--disable-software-rasterizer",
+        "--mute-audio",
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+      ],
     };
     // Chrome sin ventana se identifica como "HeadlessChrome": se usa el mismo
     // agente de usuario que el Chrome normal para no llamar la atención.
@@ -588,6 +611,11 @@ class FacebookAgent {
     console.log(`[browser] iniciando ${BROWSER_EXECUTABLE || "Chromium de Playwright"} ${headless ? "en segundo plano (sin ventana)" : "con ventana"}`);
     try {
       this.context = await chromium.launchPersistentContext(PROFILE_PATH, launchOptions);
+      // Bloquear streaming de video/audio en segundo plano para no saturar CPU ni memoria
+      await this.context.route("**/*", (route) => {
+        if (route.request().resourceType() === "media") return route.abort();
+        return route.continue();
+      });
       if (headless && !launchOptions.userAgent) {
         const probe = this.context.pages()[0] || await this.context.newPage();
         const agent = await probe.evaluate(() => navigator.userAgent).catch(() => "");
@@ -597,6 +625,10 @@ class FacebookAgent {
           await this.context.close();
           launchOptions.userAgent = store.meta.browser.userAgent;
           this.context = await chromium.launchPersistentContext(PROFILE_PATH, launchOptions);
+          await this.context.route("**/*", (route) => {
+            if (route.request().resourceType() === "media") return route.abort();
+            return route.continue();
+          });
         }
       }
       // El servidor no tiene huella, cámara ni llave de seguridad: si Facebook cree que hay "llaves de
@@ -619,6 +651,7 @@ class FacebookAgent {
         console.warn("[browser] Chrome se cerró; se vuelve a abrir en la próxima tarea");
         this.context = null;
         this.homePage = null;
+        this.remotePage = null;
         this.preparedPost = null;
         this.mode = null;
       });
@@ -638,6 +671,18 @@ class FacebookAgent {
       await this.close();
       throw error;
     }
+  }
+
+  // Pestaña de la ventana remota (login, PIN de chats, vincular Instagram): separada de la principal,
+  // así un clic de la persona nunca cae sobre una publicación o sincronización en curso.
+  async getRemotePage() {
+    await this.open();
+    if (!this.remotePage || this.remotePage.isClosed()) {
+      this.remotePage = await this.context.newPage();
+      this.remotePage.on("dialog", (dialog) => dialog.dismiss().catch(() => {}));
+      await this.remotePage.goto("https://www.facebook.com/", { waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
+    }
+    return this.remotePage;
   }
 
   // Antes de cada publicación: Chrome abierto y respondiendo. Si no responde en 8 s, se reabre.
@@ -706,7 +751,11 @@ class FacebookAgent {
     if (!allowedHosts.includes(target.hostname)) throw new Error("Solo se pueden abrir enlaces de Facebook o Messenger.");
     await this.open();
     const current = new URL(this.page.url());
-    const alreadyOnTarget = current.href === target.href || (target.pathname === "/" && current.hostname.endsWith("facebook.com"));
+    const currentThread = extractThreadKey(current);
+    const targetThread = extractThreadKey(target);
+    const sameThread = Boolean(targetThread && currentThread && targetThread === currentThread);
+    const samePath = current.pathname.replace(/\/+$/, "") === target.pathname.replace(/\/+$/, "");
+    const alreadyOnTarget = sameThread || samePath || current.href === target.href || (target.pathname === "/" && current.hostname.endsWith("facebook.com"));
     if (!alreadyOnTarget) {
       try {
         await this.page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 30_000 });
@@ -992,12 +1041,26 @@ class FacebookAgent {
     if (!event?.url) throw new Error("Este aviso no tiene un enlace de origen.");
     if (!text || text.trim().length < 1) throw new Error("Escribí una respuesta antes de continuar.");
     if (text.length > 2_000) throw new Error("La respuesta no puede superar 2.000 caracteres.");
-    await this.openUrl(event.url);
+    // Chats: se abren dentro de facebook.com/messages (messenger.com redirige, carga más lento y en el
+    // servidor a veces falla con ERR_QUIC). Comentarios: el enlace original del aviso.
+    let targetUrl = event.url;
+    if (event.source === "messenger") {
+      const m = String(event.url || "").match(/(?:messenger\.com|facebook\.com\/messages)\/((?:e2ee\/)?t\/[^/?#]+)/);
+      if (m) targetUrl = `https://www.facebook.com/messages/${m[1]}/`;
+    }
+    await this.openUrl(targetUrl);
     if (await this.isLoggedOut(this.homePage)) throw new Error("El perfil conectado no tiene una sesión activa.");
-    await this.homePage.waitForTimeout(3_500);
     const editor = this.homePage.locator(
       "[contenteditable='true'][role='textbox'], [contenteditable='true'], textarea"
     ).last();
+    // Se espera a que aparezca el campo
+    await editor.waitFor({ state: "visible", timeout: 15_000 }).catch(() => {});
+    // Messenger pide el PIN de los chats cifrados la primera vez en cada navegador: tapa el campo y la
+    // respuesta no se puede escribir. Se avisa claro (el PIN es de la persona: no se guarda ni se omite).
+    if (event.source === "messenger" && await this.homePage.getByText(/Ingresa tu PIN|Introduce tu PIN|Enter your PIN|restaurar los chats|restore your chats/i).first().isVisible().catch(() => false)) {
+      await this.homePage.keyboard.press("Escape").catch(() => {});
+      throw new Error("Messenger pide el PIN de tus chats en el servidor. Ingresalo una sola vez: Datos y conexión → Abrir Facebook → botón «Chats (PIN)».");
+    }
     if (!(await editor.count())) throw new Error("No encontré el campo de respuesta en este hilo.");
     await editor.fill(text.trim());
     return { prepared: true, source: event.source, url: this.homePage.url() };
@@ -1015,7 +1078,7 @@ class FacebookAgent {
       if (!(await editor.count())) throw new Error("No encontré el botón para enviar la respuesta.");
       await editor.press("Enter");
     }
-    await this.homePage.waitForTimeout(2_000);
+    await this.homePage.waitForTimeout(400);
     return { sent: true, source: event.source, url: this.homePage.url() };
   }
 
@@ -1931,6 +1994,13 @@ async function withSyncPage(task) {
   await facebook.open();
   const page = await facebook.context.newPage();
   page.on("dialog", (dialog) => dialog.dismiss().catch(() => {}));
+  await page.route("**/*", (route) => {
+    const type = route.request().resourceType();
+    if (type === "image" || type === "media" || type === "font") {
+      return route.abort();
+    }
+    return route.continue();
+  });
   try {
     return await workTab.run({ page }, task);
   } finally {
@@ -2774,7 +2844,8 @@ async function api(request, response, url) {
     if (busy) return sendJson(response, 409, { ok: false, error: busy });
     try {
       if (facebook.headless) await facebook.setHeadless(false);
-      await facebook.openUrl(`https://business.facebook.com/latest/settings/instagram_account?asset_id=${page.id}`);
+      const remote = await facebook.getRemotePage();
+      await workTab.run({ page: remote }, () => facebook.openUrl(`https://business.facebook.com/latest/settings/instagram_account?asset_id=${page.id}`));
       return sendJson(response, 200, { ok: true, message: `Se abrió Business Suite para vincular Instagram a ${page.name}. Al terminar, volvé a segundo plano y presioná “Revisar cuentas”.` });
     } catch (error) {
       return sendJson(response, 500, { ok: false, error: error.message });
@@ -3388,8 +3459,7 @@ async function api(request, response, url) {
   /* ------------------------------------------------ Ventana remota (login en servidor sin pantalla) */
   if (request.method === "GET" && url.pathname === "/api/browser/screen") {
     try {
-      await facebook.open();
-      const page = facebook.homePage;
+      const page = await facebook.getRemotePage();
       const image = await page.screenshot({ type: "jpeg", quality: 60, timeout: 10_000 });
       response.writeHead(200, {
         "content-type": "image/jpeg",
@@ -3402,13 +3472,11 @@ async function api(request, response, url) {
     }
   }
   if (request.method === "POST" && url.pathname === "/api/browser/input") {
-    const busy = busyMessage();
-    if (busy) return sendJson(response, 409, { ok: false, error: busy });
+    // Pestaña propia (getRemotePage): no choca con publicaciones ni sincronizaciones.
     const body = await readJson(request);
     const REMOTE_KEYS = new Set(["Enter", "Tab", "Backspace", "Delete", "Escape", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "PageUp", "PageDown"]);
     try {
-      await facebook.open();
-      const page = facebook.homePage;
+      const page = await facebook.getRemotePage();
       const viewport = page.viewportSize() || { width: 1440, height: 1000 };
       if (body.action === "click") {
         const x = Math.min(Math.max(Number(body.x) || 0, 0), 1) * viewport.width;
@@ -3428,6 +3496,9 @@ async function api(request, response, url) {
       } else if (body.action === "home") {
         // goto directo: openUrl no navega si ya está en cualquier página de facebook.com.
         await page.goto("https://www.facebook.com/", { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
+      } else if (body.action === "messages") {
+        // Para ingresar una vez el PIN de los chats cifrados (Messenger lo pide en cada navegador nuevo).
+        await page.goto("https://www.facebook.com/messages/", { waitUntil: "domcontentloaded", timeout: 30_000 }).catch(() => {});
       } else {
         return sendJson(response, 400, { ok: false, error: "Acción desconocida." });
       }
@@ -3581,7 +3652,7 @@ async function api(request, response, url) {
       const result = await runWithTimeout(() => facebook.prepareStory(body.text, Array.isArray(body.media) ? body.media : []), 35_000, "Facebook tardó demasiado en preparar la historia.");
       return sendJson(response, 200, { ok: true, ...result });
     } catch (error) {
-      await facebook.close();
+      await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/story/prepare] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
     }
@@ -3597,7 +3668,7 @@ async function api(request, response, url) {
       await persist();
       return sendJson(response, 200, { ok: true, ...result });
     } catch (error) {
-      await facebook.close();
+      await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/story] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
     }
@@ -3613,7 +3684,7 @@ async function api(request, response, url) {
       const result = await runWithTimeout(() => facebook.prepareGroupPost(group, body.text, Array.isArray(body.media) ? body.media : []), 70_000, "Facebook tardó demasiado en preparar el grupo.");
       return sendJson(response, 200, { ok: true, group, ...result });
     } catch (error) {
-      await facebook.close();
+      await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/group-post/prepare] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
     }
@@ -3631,7 +3702,7 @@ async function api(request, response, url) {
       await persist();
       return sendJson(response, 200, { ok: true, group, ...result });
     } catch (error) {
-      await facebook.close();
+      await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/group-post] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
     }
@@ -3647,7 +3718,7 @@ async function api(request, response, url) {
       const result = await runWithTimeout(() => facebook.preparePagePost(page, body.text, Array.isArray(body.media) ? body.media : []), 35_000, "Facebook tardó demasiado en preparar la página.");
       return sendJson(response, 200, { ok: true, page, ...result });
     } catch (error) {
-      await facebook.close();
+      await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/page-post/prepare] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
     }
@@ -3665,7 +3736,7 @@ async function api(request, response, url) {
       await persist();
       return sendJson(response, 200, { ok: true, page, ...result });
     } catch (error) {
-      await facebook.close();
+      await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/page-post] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
     }
@@ -3692,7 +3763,7 @@ async function api(request, response, url) {
         : await runWithTimeout(() => facebook.prepareTarget({ ...target, ...stored }, text, media), 35_000, "Facebook tardó demasiado en preparar la próxima publicación.");
       return sendJson(response, 200, { ok: true, schedule, job, target: { ...target, ...stored }, ...result });
     } catch (error) {
-      await facebook.close();
+      await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/schedules/prepare] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
     }
@@ -3715,7 +3786,7 @@ async function api(request, response, url) {
       const result = await executeScheduleJob(schedule, job, "schedule");
       return sendJson(response, 200, { ok: true, schedule, job, target: { ...target, ...stored }, ...result });
     } catch (error) {
-      await facebook.close();
+      await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/schedules/publish] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
     }
@@ -3766,7 +3837,7 @@ async function api(request, response, url) {
       const result = await runWithTimeout(() => facebook.preparePost(body.text, Array.isArray(body.media) ? body.media : []), 35_000, "Facebook tardó demasiado en mostrar el editor.");
       return sendJson(response, 200, { ok: true, ...result });
     } catch (error) {
-      await facebook.close();
+      await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/publish/prepare] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
     }
@@ -3782,7 +3853,7 @@ async function api(request, response, url) {
       await persist();
       return sendJson(response, 200, { ok: true, ...result });
     } catch (error) {
-      await facebook.close();
+      await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/publish] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
     }
@@ -3797,12 +3868,12 @@ async function api(request, response, url) {
       if (!event) return sendJson(response, 404, { ok: false, error: "Aviso no encontrado." });
       const result = await runWithTimeout(
         () => facebook.prepareReply(event, body.text),
-        25_000,
+        60_000,
         "Facebook tardó demasiado en mostrar el editor de respuesta."
       );
       return sendJson(response, 200, { ok: true, ...result });
     } catch (error) {
-      await facebook.close();
+      await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/reply/prepare] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
     }
@@ -3817,13 +3888,13 @@ async function api(request, response, url) {
       if (!event) return sendJson(response, 404, { ok: false, error: "Aviso no encontrado." });
       const result = await runWithTimeout(
         () => facebook.replyToEvent(event, body.text),
-        25_000,
+        60_000,
         "Facebook tardó demasiado en mostrar el botón de envío."
       );
       await crm.recordReply(event, body.text, body.actor).catch((error) => console.error("[crm] respuesta", error.message));
       return sendJson(response, 200, { ok: true, ...result });
     } catch (error) {
-      await facebook.close();
+      await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/reply] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
     }

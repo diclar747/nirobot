@@ -172,13 +172,13 @@ export function Login() {
 
       <main className="qr-login-layout">
         <section className="qr-login-hero">
-          <span className="qr-login-kicker">NIRO WEB · EXPERIENCIA SEGURA</span>
-          <h1>Tu WhatsApp, <em>solo en este navegador.</em></h1>
-          <p className="qr-login-hero-copy">Iniciá como en WhatsApp Web: escaneá un código QR y entrá a tu entorno de trabajo. Cada navegador obtiene su propia sesión.</p>
+          <span className="qr-login-kicker">NIRO ENTERPRISE · PLATAFORMA INTEGRAL</span>
+          <h1>Automatización, Redes y CRM <em>en un solo ecosistema.</em></h1>
+          <p className="qr-login-hero-copy">Conectá WhatsApp y Facebook: gestioná autoposts en grupos y perfiles, estados automáticos, chatbots con flujos de atención y CRM comercial en tiempo real.</p>
           <div className="qr-login-feature-list">
-            <div><span>01</span><strong>Escaneá tu QR</strong><small>Desde WhatsApp → Dispositivos vinculados.</small></div>
-            <div><span>02</span><strong>Confirmá tu entorno</strong><small>El acceso queda guardado únicamente aquí.</small></div>
-            <div><span>03</span><strong>Trabajá con tu equipo</strong><small>Los agentes ingresan con sus propias credenciales.</small></div>
+            <div><span>01</span><strong>Autopost Multicanal</strong><small>Facebook (Perfil/Páginas/Grupos) y WhatsApp Estados.</small></div>
+            <div><span>02</span><strong>Chatbots & Flujos</strong><small>Menús interactivos (1, 2, 3...) y derivación a áreas.</small></div>
+            <div><span>03</span><strong>CRM Kanban & Equipo</strong><small>Pipeline comercial y multiagente con acceso seguro.</small></div>
           </div>
           <div className="qr-login-hero-visual">
             <div className="qr-login-visual-ring qr-login-visual-ring-one" />
@@ -223,6 +223,111 @@ export function Login() {
           <div className="qr-login-card-footer"><span>🔒 Tus datos permanecen protegidos</span><span>Los agentes no necesitan QR</span></div>
         </section>
       </main>
+
+      <section className="qr-features-showcase" aria-label="Características del sistema">
+        <div className="qr-features-head">
+          <span className="qr-features-kicker">SUITE COMPLETA DE HERRAMIENTAS</span>
+          <h2>Todo lo que tu empresa necesita para escalar</h2>
+          <p>Automatizá publicaciones, atendé a tus clientes con IA y coordiná a tu equipo desde una única plataforma conectada.</p>
+        </div>
+
+        <div className="qr-features-grid">
+          <div className="qr-feature-card">
+            <div className="qr-feature-top">
+              <div className="qr-feature-icon fb">🚀</div>
+              <span className="qr-feature-badge">Facebook & Redes</span>
+            </div>
+            <h3>Autopost Facebook & Instagram</h3>
+            <p className="qr-feature-desc">Publicación automática y masiva en todos tus canales de Meta.</p>
+            <ul className="qr-feature-list">
+              <li><span className="qr-feature-bullet">✓</span><div><b>Perfiles y Fan Pages:</b> publicaciones programadas automáticas.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Grupos Masivos:</b> difusión en más de 1.300+ grupos de Facebook.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Historias y Estados:</b> contenido multimedia con fotos y videos.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Atención en Messenger:</b> respuestas directas y sincronización.</div></li>
+            </ul>
+          </div>
+
+          <div className="qr-feature-card">
+            <div className="qr-feature-top">
+              <div className="qr-feature-icon wa">📱</div>
+              <span className="qr-feature-badge">WhatsApp Marketing</span>
+            </div>
+            <h3>Marketing & Estados WhatsApp</h3>
+            <p className="qr-feature-desc">Mantené activa tu audiencia con estados programados y campañas.</p>
+            <ul className="qr-feature-list">
+              <li><span className="qr-feature-bullet">✓</span><div><b>Autopost de Estados:</b> videos, fotos y estilos de texto automáticos.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Campañas Masivas:</b> personalizadas con variables dinámicas.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Grupos de WhatsApp:</b> difusión masiva con intervalos inteligentes.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Cola Resiliente:</b> reanudación y reintentos ante caídas.</div></li>
+            </ul>
+          </div>
+
+          <div className="qr-feature-card">
+            <div className="qr-feature-top">
+              <div className="qr-feature-icon bot">🤖</div>
+              <span className="qr-feature-badge">Atención 24/7 & IA</span>
+            </div>
+            <h3>Chatbots & Flujos con Menú</h3>
+            <p className="qr-feature-desc">Guía interactiva y derivación automática a cada área de la empresa.</p>
+            <ul className="qr-feature-list">
+              <li><span className="qr-feature-bullet">✓</span><div><b>Menú Numérico:</b> opciones 1️⃣ Ventas, 2️⃣ Compras, 3️⃣ Asistencia...</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Derivación a Departamentos:</b> asignación inmediata a cada área.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Niro IA Integrado:</b> respuestas fluidas en lenguaje natural.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Traspaso a Humanos:</b> paso fluido y transparente a tus asesores.</div></li>
+            </ul>
+          </div>
+
+          <div className="qr-feature-card">
+            <div className="qr-feature-top">
+              <div className="qr-feature-icon crm">📊</div>
+              <span className="qr-feature-badge">Pipeline Comercial</span>
+            </div>
+            <h3>CRM Visual Kanban en Vivo</h3>
+            <p className="qr-feature-desc">Embudo de ventas interactivo para organizar y cerrar prospectos.</p>
+            <ul className="qr-feature-list">
+              <li><span className="qr-feature-bullet">✓</span><div><b>Tablero Kanban:</b> etapas Abiertas, Pendientes, Interesados, Clientes.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Leads Unificados:</b> sincronización de contactos de WhatsApp y Facebook.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Gestión Comercial:</b> pedidos, notas internas y etiquetas rápidas.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Tiempo Real:</b> actualización instantánea por WebSockets.</div></li>
+            </ul>
+          </div>
+
+          <div className="qr-feature-card qr-feature-card-span-2">
+            <div className="qr-feature-top">
+              <div className="qr-feature-icon sec">👥</div>
+              <span className="qr-feature-badge">Central Multiagente</span>
+            </div>
+            <h3>Seguridad & Trabajo en Equipo</h3>
+            <p className="qr-feature-desc">Varios asesores atendiendo una misma línea con permisos estrictos.</p>
+            <ul className="qr-feature-list">
+              <li><span className="qr-feature-bullet">✓</span><div><b>Acceso QR de Administrador:</b> sesión segura por navegador.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Acceso para Agentes:</b> correo y contraseña individuales sin celular físico.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Permisos por Módulo:</b> control de acceso a Facebook, CRM y campañas.</div></li>
+              <li><span className="qr-feature-bullet">✓</span><div><b>Trazabilidad Total:</b> registro y auditoría de cada acción.</div></li>
+            </ul>
+          </div>
+        </div>
+
+        <div className="qr-stats-strip">
+          <div className="qr-stats-item">
+            <strong>+1.300</strong>
+            <span>Grupos de Facebook integrados</span>
+          </div>
+          <div className="qr-stats-item">
+            <strong>24 / 7</strong>
+            <span>Autopost de Estados y Campañas</span>
+          </div>
+          <div className="qr-stats-item">
+            <strong>5 Áreas</strong>
+            <span>Derivación automática en Chatbots</span>
+          </div>
+          <div className="qr-stats-item">
+            <strong>100%</strong>
+            <span>Sincronización Multicanal en Tiempo Real</span>
+          </div>
+        </div>
+      </section>
+
       <footer className="qr-login-footer"><span>© Niro Enterprise</span><span>Tu empresa, más cerca de las personas.</span><span>Conexión cifrada · Sesión por navegador</span></footer>
     </div>
   );

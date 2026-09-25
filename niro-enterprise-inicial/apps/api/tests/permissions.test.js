@@ -20,7 +20,8 @@ describe('Permisos por usuario', () => {
       const res = await agent.agent.get(path);
       expect([path, res.status]).not.toEqual([path, 403]);
     }
-    expect(agent.user.permissions).toEqual(Object.fromEntries(KEYS.map((k) => [k, true])));
+    // Todo prendido salvo lo que viene apagado a propósito (Facebook e Instagram).
+    expect(agent.user.permissions).toEqual(Object.fromEntries(KEYS.map((k) => [k, k !== 'facebook'])));
     // lo administrativo sigue siendo solo del admin
     expect((await agent.agent.get('/api/org/users')).status).toBe(403);
     expect((await agent.agent.post('/api/org/billing/checkout').set('X-CSRF-Token', agent.csrfToken).send({ planId: 'plan-basico' })).status).toBe(403);

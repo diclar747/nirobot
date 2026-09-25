@@ -97,6 +97,7 @@ export function createRemoteView({ base, toast, refresh }) {
         <div class="rv-tools">
           <button class="btn gray sm" data-rv="back">← Atrás</button>
           <button class="btn gray sm" data-rv="home">Inicio de Facebook</button>
+          <button class="btn gray sm" data-rv="messages" title="Abre tus chats: si Messenger pide el PIN de los chats cifrados, ingresalo acá una sola vez">Chats (PIN)</button>
           <button class="btn gray sm" data-rv="up">▲</button>
           <button class="btn gray sm" data-rv="down">▼</button>
           <button class="btn gray sm" data-rv="clear" title="Borra el campo donde está el cursor">Borrar campo</button>
@@ -120,6 +121,7 @@ export function createRemoteView({ base, toast, refresh }) {
       if (what === "close") close();
       else if (what === "back") send({ action: "back" });
       else if (what === "home") send({ action: "home" });
+      else if (what === "messages") send({ action: "messages" });
       else if (what === "up") send({ action: "scroll", dy: -600 });
       else if (what === "down") send({ action: "scroll", dy: 600 });
       else if (what === "clear") { flushText(); send({ action: "selectAll" }).then(() => send({ action: "key", key: "Backspace" })); }

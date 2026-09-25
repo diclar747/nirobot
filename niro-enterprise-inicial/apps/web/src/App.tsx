@@ -86,7 +86,7 @@ export function App() {
                 <Route path="/inbox" element={<Inbox />} />
               </Route>
 
-              <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN']} />}>
+              <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN', 'SUPERVISOR', 'AGENT']} permission="facebook" />}>
                 <Route path="/facebook-instagram" element={<FacebookPanel />} />
                 <Route path="/facebook-instagram/:section" element={<FacebookPanel />} />
               </Route>

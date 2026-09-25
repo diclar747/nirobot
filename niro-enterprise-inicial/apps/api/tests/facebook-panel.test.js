@@ -72,6 +72,31 @@ describe('acceso al panel de Facebook / Instagram', () => {
     expect(res.body.blocked.sort()).toEqual([expired.organization.id, 'no-existe-123'].sort());
   });
 
+  test('agentes y supervisores: solo con el permiso "Facebook e Instagram" (apagado por defecto)', async () => {
+    const owner = await orgWith('OWNER');
+    process.env.FACEBOOK_PANEL_ORG_IDS = '*';
+    const agentUser = await createUser(prisma, { organizationId: owner.organization.id, email: `agentfb${Date.now()}@fb.test`, role: 'AGENT' });
+    const sinPermiso = await loginAgent(app, agentUser.email);
+    expect((await sinPermiso.agent.get('/api/org/facebook/status')).body).toEqual({ enabled: false });
+    expect((await sinPermiso.agent.get('/api/facebook/authz')).status).toBe(403);
+
+    // El admin se lo prende desde Usuarios → Permisos.
+    const patched = await owner.agent.patch(`/api/org/users/${agentUser.id}`).set('X-CSRF-Token', owner.csrfToken).send({ permissions: { facebook: true } });
+    expect(patched.status).toBe(200);
+    const conPermiso = await loginAgent(app, agentUser.email);
+    expect(conPermiso.user.permissions.facebook).toBe(true);
+    expect((await conPermiso.agent.get('/api/org/facebook/status')).body).toEqual({ enabled: true });
+    const authz = await conPermiso.agent.get('/api/facebook/authz');
+    expect(authz.status).toBe(204);
+    expect(authz.headers['x-niro-org']).toBe(owner.organization.id);
+  });
+
+  test('el catálogo de permisos trae Facebook e Instagram, apagado por defecto', async () => {
+    const { agent } = await orgWith('OWNER');
+    const res = await agent.get('/api/org/permissions');
+    expect(res.body.permissions).toEqual(expect.arrayContaining([expect.objectContaining({ key: 'facebook', defaultOff: true })]));
+  });
+
   test('prueba vencida y sin plan: el panel se cierra (403 para nginx)', async () => {
     const expired = await orgWith('OWNER', { trialEndsAt: new Date(Date.now() - 1000), paidUntil: null });
     process.env.FACEBOOK_PANEL_ORG_IDS = expired.organization.id;

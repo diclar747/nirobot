@@ -2,9 +2,9 @@ import type { CurrentUser } from '../types';
 
 export type PermissionKey =
   | 'campaigns' | 'statuses' | 'calls' | 'contacts' | 'groups' | 'contactsExport' | 'contactsDelete'
-  | 'crm' | 'orders' | 'quickReplies' | 'transferChats' | 'reports' | 'history' | 'management' | 'sms' | 'bot' | 'aiAgents' | 'developers';
+  | 'crm' | 'orders' | 'quickReplies' | 'transferChats' | 'reports' | 'history' | 'management' | 'sms' | 'bot' | 'aiAgents' | 'developers' | 'facebook';
 
-export interface PermissionDef { key: PermissionKey; group: string; label: string; description: string }
+export interface PermissionDef { key: PermissionKey; group: string; label: string; description: string; defaultOff?: boolean }
 
 /** Propietario, administrador y superadmin siempre pueden todo; el resto depende de lo que su admin habilitó (por defecto: todo). */
 export function can(user: CurrentUser | null | undefined, key: PermissionKey): boolean {

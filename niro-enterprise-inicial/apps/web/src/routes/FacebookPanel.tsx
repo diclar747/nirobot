@@ -72,6 +72,13 @@ export function FacebookPanel() {
   const [status, setStatus] = useState<'loading' | 'ready' | 'denied' | 'error'>('loading');
   const [src, setSrc] = useState('');
   const reopened = useRef(0);
+  // El panel (iframe, mismo dominio) la llama si recibe 401: renueva la sesión de Niro y reintenta el
+  // pedido, en vez de recargarse entero.
+  useEffect(() => {
+    const w = window as Window & { niroRefreshSession?: () => Promise<boolean> };
+    w.niroRefreshSession = refreshAccessSession;
+    return () => { delete w.niroRefreshSession; };
+  }, []);
   const { theme } = useTheme();
   // ThemeProvider (padre) cambia data-theme en SU efecto, que corre después de este: se espera un tick
   // para leer ya los colores del tema nuevo.

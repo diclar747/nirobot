@@ -412,7 +412,8 @@ function EditUserModal({
   const [submitting, setSubmitting] = useState(false);
   const restrictable = role === 'AGENT' || role === 'SUPERVISOR';
   useEffect(() => { apiGet<{ permissions: PermissionDef[] }>('/api/org/permissions').then((r) => setDefs(r.permissions)).catch(() => {}); apiGet<{ departments: Department[] }>('/api/org/departments').then((r) => setDepartments(r.departments)).catch(() => {}); }, []);
-  const isOn = (key: string) => perms[key] !== false;
+  // Los permisos defaultOff (Facebook) están apagados hasta que se prenden a mano.
+  const isOn = (key: string) => (defs.find((d) => d.key === key)?.defaultOff ? perms[key] === true : perms[key] !== false);
   const disabledCount = defs.filter((d) => !isOn(d.key)).length;
   const groups = Array.from(new Set(defs.map((d) => d.group)));
   const roleOptions: { key: UserRole; label: string }[] = user.role === 'OWNER' ? [{ key: 'OWNER', label: 'Propietario' }] : ASSIGNABLE_ROLES;
@@ -485,7 +486,7 @@ function EditUserModal({
           <div className="perm-panel">
             <div className="perm-head">
               <div><strong>Permisos de este usuario</strong><small>{disabledCount === 0 ? 'Tiene todas las funciones activas.' : `${disabledCount} función${disabledCount > 1 ? 'es' : ''} desactivada${disabledCount > 1 ? 's' : ''}.`}</small></div>
-              <button type="button" className="btn secondary small" onClick={() => setPerms({})} disabled={disabledCount === 0}>Activar todo</button>
+              <button type="button" className="btn secondary small" onClick={() => setPerms(Object.fromEntries(defs.map((d) => [d.key, true])))} disabled={disabledCount === 0}>Activar todo</button>
             </div>
             {groups.map((group) => (
               <div key={group} className="perm-group">
