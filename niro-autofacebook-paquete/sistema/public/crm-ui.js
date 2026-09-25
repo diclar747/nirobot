@@ -450,7 +450,7 @@ export function installCrm(ctx) {
         <section class="crm-section"><h3>Conversación</h3>
           ${detail.chat ? `<div class="actions" style="margin-bottom:8px"><button class="btn ghost xs" data-action="crm-open-chat" data-chat="${esc(detail.chat.id)}">${icon("message", "xs")} Abrir en Messenger</button><button class="btn ghost xs" data-action="sync-chat" data-chat="${esc(detail.chat.id)}">${icon("refresh", "xs")} Traer historial</button></div>` : ""}
           <div class="crm-bubbles">${messages || '<p class="sub">Sin mensajes guardados todavía.</p>'}</div>
-          ${event ? `<div class="crm-reply"><textarea id="crm-reply" data-keep-value="reply" maxlength="2000" placeholder="${detail.chat ? "Escribí un mensaje por Messenger…" : "Respondé en el hilo del comentario…"}"></textarea><button class="btn primary sm" data-action="crm-reply" data-event="${esc(event.id)}" data-messenger="${detail.chat ? "1" : ""}">${icon("send", "sm")} Preparar ${detail.chat ? "mensaje" : "respuesta"}</button></div><p class="sub">Se pide confirmación antes de enviar.${detail.chat ? " Messenger permite responder libremente dentro de las 24 h del último mensaje de la persona." : ""}</p>`
+          ${event ? `<div class="crm-reply"><textarea id="crm-reply" data-keep-value="reply" maxlength="2000" placeholder="${detail.chat ? "Escribí un mensaje por Messenger…" : "Respondé en el hilo del comentario…"}"></textarea><button class="btn primary sm" data-action="crm-reply" data-event="${esc(event.id)}" data-messenger="${detail.chat ? "1" : ""}">${icon("send", "sm")} ${detail.chat ? "Enviar mensaje" : "Preparar respuesta"}</button></div><p class="sub">${detail.chat ? "Se envía directo. Messenger permite responder libremente dentro de las 24 h del último mensaje de la persona." : "Se pide confirmación antes de enviar (queda visible en Facebook)."}</p>`
             : `<p class="sub">${detail.chat ? "Actualizá los avisos para poder responder este chat desde Niro." : "Esta tarjeta no tiene un hilo para responder desde Niro."}</p>`}
         </section>
         <section class="crm-section"><h3>Próxima acción</h3>
@@ -746,9 +746,21 @@ export function installCrm(ctx) {
     "crm-reply": (el) => {
       const text = $("#crm-reply")?.value.trim();
       if (!text) { toast("Escribí el mensaje.", { error: true }); return; }
+      // Mensaje privado de Messenger: se envía directo, como en un chat. Respuesta pública a un
+      // comentario: sigue pidiendo confirmación (queda visible en Facebook).
+      if (el.dataset.messenger) {
+        run(el, "Enviando…", async () => {
+          await request("/api/reply", { method: "POST", body: JSON.stringify({ eventId: el.dataset.event, text, actor: actor() }) });
+          const field = $("#crm-reply");
+          if (field) field.value = "";
+          toast("Mensaje enviado.");
+          if (state.crm.openId) await openCard(state.crm.openId);
+        });
+        return;
+      }
       run(el, "Abriendo…", async () => {
         await request("/api/reply/prepare", { method: "POST", body: JSON.stringify({ eventId: el.dataset.event, text }) });
-        openModal({ kind: "reply", text, eventId: el.dataset.event, isMessenger: Boolean(el.dataset.messenger), targets: [{ name: state.crm.detail?.contact?.name || "" }], actor: actor() });
+        openModal({ kind: "reply", text, eventId: el.dataset.event, isMessenger: false, targets: [{ name: state.crm.detail?.contact?.name || "" }], actor: actor() });
       });
     },
     "crm-open-chat": (el) => { state.selectedChatId = el.dataset.chat; closeDrawer(); navigate("#/messenger"); },

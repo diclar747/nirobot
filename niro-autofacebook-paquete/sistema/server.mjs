@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import "dotenv/config";
 import { chromium } from "playwright";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { PgStore } from "./db.mjs";
 import { contentKey, createAiReplies } from "./ai-replies.mjs";
 import { createGroupsExplorer, GROUP_STATUSES } from "./groups-explorer.mjs";
@@ -413,6 +414,10 @@ function mergeById(items, incoming, idKey = "id") {
   return [...index.values()];
 }
 
+// Pestaña de trabajo: la sincronización corre en SU pestaña (withSyncPage) y todo lo demás (publicar,
+// responder, ventana remota) en la principal, así se puede usar el panel mientras sincroniza.
+const workTab = new AsyncLocalStorage();
+
 class FacebookAgent {
   constructor() {
     this.context = null;
@@ -426,6 +431,11 @@ class FacebookAgent {
 
   get isOpen() {
     return Boolean(this.context);
+  }
+
+  // Pestaña a usar: la de la sincronización si se está dentro de una, si no la principal.
+  get page() {
+    return workTab.getStore()?.page || this.homePage;
   }
 
   async open() {
@@ -586,18 +596,18 @@ class FacebookAgent {
     const allowedHosts = ["facebook.com", "www.facebook.com", "business.facebook.com", "messenger.com", "www.messenger.com"];
     if (!allowedHosts.includes(target.hostname)) throw new Error("Solo se pueden abrir enlaces de Facebook o Messenger.");
     await this.open();
-    const current = new URL(this.homePage.url());
+    const current = new URL(this.page.url());
     const alreadyOnTarget = current.href === target.href || (target.pathname === "/" && current.hostname.endsWith("facebook.com"));
     if (!alreadyOnTarget) {
       try {
-        await this.homePage.goto(target.href, { waitUntil: "domcontentloaded", timeout: 30_000 });
+        await this.page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 30_000 });
       } catch (error) {
         if (!/ERR_ABORTED/i.test(error.message)) throw error;
-        await this.homePage.waitForTimeout(1_000);
+        await this.page.waitForTimeout(1_000);
       }
     }
-    await this.homePage.bringToFront();
-    this.lastUrl = this.homePage.url();
+    await this.page.bringToFront();
+    this.lastUrl = this.page.url();
   }
 
   async clickVisibleButton(pattern) {
@@ -1195,10 +1205,10 @@ class FacebookAgent {
 
   async collectProfile() {
     await this.openUrl("https://www.facebook.com/me");
-    await this.waitForFacebookReady(this.homePage);
-    if (await this.isLoggedOut(this.homePage)) throw new Error("El perfil conectado no tiene una sesión activa.");
-    await this.homePage.waitForTimeout(2_000);
-    const profile = await this.homePage.evaluate(() => {
+    await this.waitForFacebookReady(this.page);
+    if (await this.isLoggedOut(this.page)) throw new Error("El perfil conectado no tiene una sesión activa.");
+    await this.page.waitForTimeout(2_000);
+    const profile = await this.page.evaluate(() => {
       const main = document.querySelector("[role='main']") || document.body;
       const lines = (main.innerText || "").split("\n").map((line) => line.trim()).filter(Boolean);
       // El nombre es la línea anterior al contador de seguidores/amigos.
@@ -1224,7 +1234,7 @@ class FacebookAgent {
           .slice(0, 6),
       };
     });
-    const url = normalizedLink(profile.canonical, this.homePage.url()) || this.homePage.url();
+    const url = normalizedLink(profile.canonical, this.page.url()) || this.page.url();
     const id = url.match(/[?&]id=([^&]+)/i)?.[1] || url.split("/").filter(Boolean).at(-1) || "profile";
     const fullName = cleanText(profile.name || "Perfil de Facebook", 200);
     const alias = fullName.match(/^(.*?)\s*\((.+)\)\s*$/);
@@ -1247,14 +1257,14 @@ class FacebookAgent {
     for (const source of sources) {
       if (this.cancelRequested) break;
       await this.openUrl(source);
-      await this.waitForFacebookReady(this.homePage);
-      if (await this.isLoggedOut(this.homePage)) throw new Error("El perfil conectado no tiene una sesión activa.");
-      rows.push(...await this.scrollAndCollectLinks(this.homePage, "a[href*='/groups/']", 150));
+      await this.waitForFacebookReady(this.page);
+      if (await this.isLoggedOut(this.page)) throw new Error("El perfil conectado no tiene una sesión activa.");
+      rows.push(...await this.scrollAndCollectLinks(this.page, "a[href*='/groups/']", 150));
     }
     const groups = [];
     const seen = new Set();
     for (const row of rows) {
-      const url = normalizedLink(row.url, this.homePage.url());
+      const url = normalizedLink(row.url, this.page.url());
       if (!url) continue;
       const parts = new URL(url).pathname.split("/").filter(Boolean);
       const groupId = parts[0] === "groups" ? parts[1] : null;
@@ -1272,20 +1282,20 @@ class FacebookAgent {
 
   async collectPages() {
     await this.openUrl("https://www.facebook.com/pages/?category=your_pages");
-    await this.waitForFacebookReady(this.homePage);
-    if (await this.isLoggedOut(this.homePage)) throw new Error("El perfil conectado no tiene una sesión activa.");
+    await this.waitForFacebookReady(this.page);
+    if (await this.isLoggedOut(this.page)) throw new Error("El perfil conectado no tiene una sesión activa.");
     let previous = -1;
     for (let round = 0; round < 15; round += 1) {
       if (this.cancelRequested) break;
-      const count = await this.homePage.locator("a[href*='ad_center'][href*='page_id=']").count();
+      const count = await this.page.locator("a[href*='ad_center'][href*='page_id=']").count();
       if (count === previous) break;
       previous = count;
-      await this.homePage.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
-      await this.homePage.waitForTimeout(1_200);
+      await this.page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+      await this.page.waitForTimeout(1_200);
     }
     // Cada tarjeta de "Páginas que administras" tiene el enlace a la página y
     // uno de "Promocionar" con el page_id numérico.
-    const rows = await this.homePage.evaluate(() => {
+    const rows = await this.page.evaluate(() => {
       const main = document.querySelector("[role='main']") || document.body;
       const isPageLink = (anchor) => !/ad_center|\/latest\/|business\.facebook|\/settings|\/notifications/.test(anchor.href) && (anchor.innerText || "").trim().length > 1;
       return Array.from(main.querySelectorAll("a[href*='ad_center'][href*='page_id=']")).map((ad) => {
@@ -1312,7 +1322,7 @@ class FacebookAgent {
       const link = new URL(row.url);
       const url = link.pathname.includes("profile.php")
         ? `https://www.facebook.com/profile.php?id=${link.searchParams.get("id")}`
-        : normalizedLink(row.url, this.homePage.url());
+        : normalizedLink(row.url, this.page.url());
       pages.push({
         id: row.pageId,
         name: cleanText(row.name, 160),
@@ -1415,14 +1425,14 @@ class FacebookAgent {
   async collectPosts(owner, maxRounds = MAX_POST_SCROLLS) {
     if (!owner?.url) throw new Error("El destino no tiene un enlace para leer publicaciones.");
     await this.openUrl(owner.url);
-    await this.waitForFacebookReady(this.homePage);
-    if (await this.isLoggedOut(this.homePage)) throw new Error("El perfil conectado no tiene una sesión activa.");
-    await this.homePage.waitForTimeout(1_500);
+    await this.waitForFacebookReady(this.page);
+    if (await this.isLoggedOut(this.page)) throw new Error("El perfil conectado no tiene una sesión activa.");
+    await this.page.waitForTimeout(1_500);
     const found = new Map();
     let unchangedRounds = 0;
     for (let round = 0; round < maxRounds; round += 1) {
       if (this.cancelRequested) break;
-      await this.homePage.evaluate(() => {
+      await this.page.evaluate(() => {
         for (const post of document.querySelectorAll("[aria-posinset]")) {
           const message = post.querySelector("[data-ad-rendering-role='story_message'], [data-ad-preview='message'], [data-ad-comet-preview='message']");
           const more = message && Array.from(message.querySelectorAll("[role='button']")).find((button) => /^(ver más|see more)$/i.test(button.innerText.trim()));
@@ -1433,8 +1443,8 @@ class FacebookAgent {
           }
         }
       }).catch(() => {});
-      await this.homePage.waitForTimeout(700);
-      const rows = await this.homePage.evaluate(() => Array.from(document.querySelectorAll("[aria-posinset]")).map((post) => {
+      await this.page.waitForTimeout(700);
+      const rows = await this.page.evaluate(() => Array.from(document.querySelectorAll("[aria-posinset]")).map((post) => {
         const message = post.querySelector("[data-ad-rendering-role='story_message'], [data-ad-preview='message'], [data-ad-comet-preview='message']");
         const links = Array.from(post.querySelectorAll("a[href]"));
         const permalink = links.find((anchor) => /\/posts\/|\/permalink|story_fbid=|pfbid/i.test(anchor.href))
@@ -1489,8 +1499,8 @@ class FacebookAgent {
       }
       unchangedRounds = found.size === before ? unchangedRounds + 1 : 0;
       if (unchangedRounds >= 3) break;
-      await this.homePage.evaluate(() => window.scrollBy(0, Math.max(900, window.innerHeight * 1.2))).catch(() => {});
-      await this.homePage.waitForTimeout(1_800);
+      await this.page.evaluate(() => window.scrollBy(0, Math.max(900, window.innerHeight * 1.2))).catch(() => {});
+      await this.page.waitForTimeout(1_800);
     }
     const posts = [...found.values()];
     // Las imágenes del CDN caducan: se guarda una copia local de cada una.
@@ -1779,7 +1789,7 @@ async function runScheduleNow(schedule) {
       const wait = Date.parse(job.runAt) - Date.now();
       if (wait > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(wait, 5_000)));
       if (Date.parse(job.runAt) > Date.now()) continue;
-      if (actionInProgress || scanInProgress || scheduleRunInProgress || facebook.preparedPost) {
+      if (actionInProgress || scheduleRunInProgress || facebook.preparedPost) {
         await new Promise((resolve) => setTimeout(resolve, 1_500));
         continue;
       }
@@ -1799,10 +1809,24 @@ async function runScheduleNow(schedule) {
   }
 }
 
+// Solo bloquea entre publicaciones/acciones (comparten la pestaña principal). Una sincronización ya
+// NO bloquea: corre en su propia pestaña (withSyncPage). Para arrancar otra sincronización se mira
+// scanInProgress aparte.
 function busyMessage() {
-  if (scanInProgress) return "Hay una sincronización en curso. Intentá de nuevo cuando termine.";
   if (actionInProgress) return "Facebook está ocupado con otra publicación. Intentá de nuevo en unos segundos.";
   return null;
+}
+
+// Corre una sincronización en una pestaña propia del mismo Chrome (misma sesión de Facebook).
+async function withSyncPage(task) {
+  await facebook.open();
+  const page = await facebook.context.newPage();
+  page.on("dialog", (dialog) => dialog.dismiss().catch(() => {}));
+  try {
+    return await workTab.run({ page }, task);
+  } finally {
+    await page.close().catch(() => {});
+  }
 }
 
 // Evita que dos acciones usen la misma pestaña de Facebook a la vez.
@@ -2048,8 +2072,7 @@ async function runSyncPlan(plan) {
   facebook.cancelRequested = false;
   syncProgress({ running: true, cancelRequested: false, items, current: null, detail: null, done: 0, total: items.length, results: [], startedAt: now(), finishedAt: null, error: null });
   try {
-    await facebook.open();
-    for (const key of items) {
+    await withSyncPage(async () => { for (const key of items) {
       if (facebook.cancelRequested) break;
       syncProgress({ current: key, detail: SYNC_LABELS[key] });
       try {
@@ -2061,7 +2084,7 @@ async function runSyncPlan(plan) {
       }
       await persist();
       syncProgress({ done: syncState.done + 1 });
-    }
+    } });
   } catch (error) {
     syncProgress({ error: error.message });
   } finally {
@@ -2725,8 +2748,7 @@ async function api(request, response, url) {
   }
 
   if (request.method === "POST" && url.pathname === "/api/sync/run") {
-    const busy = busyMessage();
-    if (busy) return sendJson(response, 409, { ok: false, error: busy });
+    if (scanInProgress) return sendJson(response, 409, { ok: false, error: "Ya hay una sincronización en curso. Podés seguir usando el panel mientras termina." });
     if (!facebook.isOpen) return sendJson(response, 409, { ok: false, error: "Conectá Facebook antes de sincronizar." });
     const body = await readJson(request);
     const settings = syncSettings();
@@ -3069,11 +3091,11 @@ async function api(request, response, url) {
   }
 
   if (request.method === "POST" && url.pathname === "/api/chats/scan") {
-    if (scanInProgress || actionInProgress) return sendJson(response, 409, { ok: false, error: "Ya hay una sincronización en curso." });
+    if (scanInProgress) return sendJson(response, 409, { ok: false, error: "Ya hay una sincronización en curso." });
     scanInProgress = true;
     try {
       const body = await readJson(request);
-      const result = await runWithTimeout(() => facebook.scan({ deep: body.deep !== false }), 15 * 60_000, "La sincronización completa de chats tardó demasiado.");
+      const result = await runWithTimeout(() => withSyncPage(() => facebook.scan({ deep: body.deep !== false })), 15 * 60_000, "La sincronización completa de chats tardó demasiado.");
       const merge = applyMessengerData(result);
       let newCount = 0;
       for (const input of result.events || []) {
@@ -3097,10 +3119,10 @@ async function api(request, response, url) {
   }
 
   if (request.method === "POST" && url.pathname === "/api/sync/all") {
-    if (scanInProgress || actionInProgress) return sendJson(response, 409, { ok: false, error: "Ya hay una sincronización en curso." });
+    if (scanInProgress) return sendJson(response, 409, { ok: false, error: "Ya hay una sincronización en curso." });
     scanInProgress = true;
     try {
-      const result = await runWithTimeout(() => facebook.syncAll(), 20 * 60_000, "La sincronización completa tardó demasiado.");
+      const result = await runWithTimeout(() => withSyncPage(() => facebook.syncAll()), 20 * 60_000, "La sincronización completa tardó demasiado.");
       store.profile = result.profile;
       store.groups = result.groups;
       store.pages = result.pages;
@@ -3699,11 +3721,11 @@ async function api(request, response, url) {
   }
 
   if (request.method === "POST" && url.pathname === "/api/scan") {
-    if (scanInProgress || actionInProgress) return sendJson(response, 409, { ok: false, error: "Facebook está ocupado con otra tarea. Intentá de nuevo en unos segundos." });
+    if (scanInProgress) return sendJson(response, 409, { ok: false, error: "Ya hay una revisión de avisos en curso." });
     scanInProgress = true;
     try {
       const body = await readJson(request);
-      const result = await performScan({ deep: body.deep === true });
+      const result = await withSyncPage(() => performScan({ deep: body.deep === true }));
       monitorState.lastError = null;
       return sendJson(response, 200, { ok: true, ...result });
     } catch (error) {
@@ -3723,10 +3745,10 @@ async function api(request, response, url) {
       monitorState.enabled = true;
       monitorState.lastError = null;
       monitorTimer = setInterval(async () => {
-        if (scanInProgress || actionInProgress) return;
+        if (scanInProgress) return;
         scanInProgress = true;
         try {
-          await performScan({ deep: false });
+          await withSyncPage(() => performScan({ deep: false }));
           monitorState.lastError = null;
         } catch (error) {
           monitorState.lastError = error.message;
@@ -3833,7 +3855,7 @@ function stopScheduler() {
 async function runDueSchedules() {
   // Ya no exige Chrome abierto: después de un reinicio nadie lo abría y lo programado no salía nunca.
   // executeScheduleJob lo abre (ensureAlive) solo cuando hay algo que publicar.
-  if (shuttingDown || !schedulerState.enabled || scheduleRunInProgress || scanInProgress || actionInProgress || facebook.preparedPost) return;
+  if (shuttingDown || !schedulerState.enabled || scheduleRunInProgress || actionInProgress || facebook.preparedPost) return;
   const due = [];
   for (const schedule of store.schedules) {
     if (schedule.autoPublish !== true || schedule.status === "paused" || bulkRuns.has(schedule.id)) continue;

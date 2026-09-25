@@ -1,10 +1,10 @@
 // Niro — panel local. SPA sin dependencias: router por hash, vistas renderizadas
 // como HTML y eventos delegados por data-action.
-import { installExplorer } from "./explorer-ui.js";
-import { installCrm } from "./crm-ui.js";
-import { installAppearance } from "./appearance.js";
-import { createDialogs } from "./dialogs.js";
-import { createRemoteView } from "./remote-view.js?v=0.9.11";
+import { installExplorer } from "./explorer-ui.js?v=0.9.12";
+import { installCrm } from "./crm-ui.js?v=0.9.12";
+import { installAppearance } from "./appearance.js?v=0.9.12";
+import { createDialogs } from "./dialogs.js?v=0.9.12";
+import { createRemoteView } from "./remote-view.js?v=0.9.12";
 
 // Prefijo cuando el panel vive bajo una ruta del sitio principal (ej. /facebook); "" si tiene dominio propio.
 const BASE = window.NIRO_BASE || "";
@@ -661,9 +661,9 @@ function eventDetail(event) {
       <div class="detail-text">${esc(event.text || "Sin texto disponible.")}</div>
       <div class="actions" style="margin-top:10px"><button class="btn ghost sm" data-action="open-url" data-url="${esc(event.url)}">${icon("external", "sm")} Abrir hilo original</button><button class="btn ghost sm" data-action="toggle-read" data-event="${esc(event.id)}">${icon("check", "sm")} Marcar como ${event.read ? "no leído" : "leído"}</button>${hooks.eventActions.map((render) => render(event)).join("")}</div>
       <div class="reply">
-        <div style="display:flex;justify-content:space-between;gap:10px;margin-bottom:8px;flex-wrap:wrap"><strong>${isMessenger ? "Responder por Messenger" : "Responder en el hilo"}</strong><span style="color:var(--muted);font-size:12px">Se pide confirmación antes de enviar</span></div>
+        <div style="display:flex;justify-content:space-between;gap:10px;margin-bottom:8px;flex-wrap:wrap"><strong>${isMessenger ? "Responder por Messenger" : "Responder en el hilo"}</strong><span style="color:var(--muted);font-size:12px">${isMessenger ? "Se envía directo" : "Se pide confirmación antes de enviar"}</span></div>
         <textarea id="reply-text" maxlength="2000" placeholder="Escribí una respuesta…"></textarea>
-        <div class="foot"><span>${isMessenger ? "Mensaje privado" : "Respuesta visible en Facebook"} · usa tu sesión conectada</span><button class="btn primary sm" data-action="prepare-reply" data-event="${esc(event.id)}">${icon("send", "sm")} Preparar respuesta</button></div>
+        <div class="foot"><span>${isMessenger ? "Mensaje privado" : "Respuesta visible en Facebook"} · usa tu sesión conectada</span><button class="btn primary sm" data-action="prepare-reply" data-event="${esc(event.id)}">${icon("send", "sm")} ${isMessenger ? "Enviar mensaje" : "Preparar respuesta"}</button></div>
       </div>
       ${draft ? `<div class="draft-box" style="margin-top:14px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><strong>Borrador de Niro</strong><span class="tag ${draft.status === "reviewed" ? "green" : "orange"}">${draft.status === "reviewed" ? "Revisado" : "Para revisar"}</span></div><textarea data-draft-id="${esc(draft.id)}">${esc(draft.body)}</textarea><div class="actions" style="margin-top:8px"><button class="btn soft sm" data-action="save-draft" data-draft="${esc(draft.id)}">Guardar revisión</button><button class="btn ghost sm" data-action="use-draft" data-draft="${esc(draft.id)}">Usar como respuesta</button></div></div>` : ""}
     </div>`;
@@ -713,7 +713,7 @@ function conversation(chat) {
       : `<div class="bubble">${esc(chat.lastMessage || chat.preview || "Sin mensajes guardados.")}<small>Vista previa · ${timeAgo(chat.lastSeenAt || chat.observedAt)}</small></div><p style="text-align:center;color:var(--muted);font-size:12px;margin-top:10px">Sincronizá chats completos para guardar el historial de esta conversación.</p>`;
   return `<div class="conv-head">${avatar(chat.name, { seed: chat.id, image: chat.avatarUrl })}<div class="grow"><strong>${esc(chatName(chat))}</strong><span style="color:var(--muted);font-size:12px">${chat.messageCount ? `${chat.messageCount} mensajes guardados` : "Sin historial profundo"}${chat.kind === "encrypted" ? " · cifrado" : ""}</span></div>${hooks.conversationActions.map((render) => render(chat)).join("")}<button class="btn soft sm" data-action="sync-chat" data-chat="${esc(chat.id)}">${icon("refresh", "sm")} Sincronizar</button><button class="btn ghost sm" data-action="open-url" data-url="${esc(chat.url)}">${icon("external", "sm")} Abrir</button></div>
     <div class="conv-body" data-keep-scroll="conv">${bubbles}</div>
-    <div class="conv-foot"><textarea id="chat-reply" rows="1" maxlength="2000" placeholder="${linked ? "Escribí un mensaje… (Enter para preparar)" : "Actualizá avisos para poder responder este chat"}" ${linked ? "" : "disabled"}></textarea><button class="round-btn" style="background:var(--violet);color:var(--on-accent)" data-action="chat-reply" data-chat="${esc(chat.id)}" ${linked ? "" : "disabled"} aria-label="Preparar respuesta">${icon("send", "sm")}</button></div>`;
+    <div class="conv-foot"><textarea id="chat-reply" rows="1" maxlength="2000" placeholder="${linked ? "Escribí un mensaje… (Enter para enviar)" : "Actualizá avisos para poder responder este chat"}" ${linked ? "" : "disabled"}></textarea><button class="round-btn" style="background:var(--violet);color:var(--on-accent)" data-action="chat-reply" data-chat="${esc(chat.id)}" ${linked ? "" : "disabled"} aria-label="Enviar mensaje">${icon("send", "sm")}</button></div>`;
 }
 
 async function loadChatMessages(chatId) {
@@ -1557,9 +1557,20 @@ const actions = {
     const text = $("#reply-text")?.value.trim();
     if (!item) return;
     if (!text) { toast("Escribí una respuesta.", { error: true }); return; }
+    // Mensaje privado (Messenger): directo, como un chat. Comentario público: con confirmación.
+    if (item.source === "messenger") {
+      await run(el, "Enviando…", async () => {
+        await request("/api/reply", { method: "POST", body: JSON.stringify({ eventId: item.id, text }) });
+        const field = $("#reply-text");
+        if (field) field.value = "";
+        toast("Mensaje enviado.");
+        await refresh({ soft: false });
+      });
+      return;
+    }
     await run(el, "Abriendo hilo…", async () => {
       await request("/api/reply/prepare", { method: "POST", body: JSON.stringify({ eventId: item.id, text }) });
-      openModal({ kind: "reply", text, eventId: item.id, isMessenger: item.source === "messenger" });
+      openModal({ kind: "reply", text, eventId: item.id, isMessenger: false });
     });
   },
   "use-draft": (el) => { const draft = $(`[data-draft-id="${CSS.escape(el.dataset.draft)}"]`); const reply = $("#reply-text"); if (draft && reply) { reply.value = draft.value; reply.focus(); } },
@@ -1580,9 +1591,13 @@ const actions = {
     const text = $("#chat-reply")?.value.trim();
     if (!linked) return;
     if (!text) { toast("Escribí un mensaje.", { error: true }); return; }
-    await run(el, null, async () => {
-      await request("/api/reply/prepare", { method: "POST", body: JSON.stringify({ eventId: linked.id, text }) });
-      openModal({ kind: "reply", text, eventId: linked.id, isMessenger: true, targets: [{ name: chatName(chat) }] });
+    // Es un chat: se envía directo, sin ventana de confirmación (como en WhatsApp/Messenger).
+    await run(el, "Enviando…", async () => {
+      await request("/api/reply", { method: "POST", body: JSON.stringify({ eventId: linked.id, text }) });
+      const field = $("#chat-reply");
+      if (field) field.value = "";
+      toast("Mensaje enviado.");
+      await refresh({ soft: false });
     });
   },
   "sync-chat": (el) => run(el, "Sincronizando…", async () => {
