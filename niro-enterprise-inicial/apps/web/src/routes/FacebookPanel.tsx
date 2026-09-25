@@ -5,26 +5,65 @@ import { FACEBOOK_BASE_ROUTE, sectionByPanelHash, sectionByRoute } from '../lib/
 import { EmptyState } from '../components/PageKit';
 import { useTheme } from '../context/ThemeContext';
 
-// Tema de Niro → apariencia del panel (data-theme + data-accent, ver public/appearance.js del panel).
-const PANEL_APPEARANCE: Record<string, [string, string | null]> = {
-  blue: ['dark', 'blue'], dark: ['dark', 'violet'], emerald: ['dark', 'green'],
-  sunset: ['dark', 'orange'], graphite: ['dark', 'graphite'], light: ['light', null],
-};
+// Colores: el panel usa EXACTAMENTE los del tema de Niro. Se leen las variables del tema activo
+// (styles/app-theme.css) y se escriben sobre las del panel (sus --bg, --surface, --ink, --violet...),
+// así todo el sistema queda con la misma paleta y cambia junto con el selector de Niro.
+const PANEL_FROM_NIRO: Array<[string, string]> = [
+  ['--bg', '--bg-app'],
+  ['--surface', '--bg-surface'],
+  ['--surface-2', '--bg-surface-2'],
+  ['--surface-3', '--bg-surface-hover'],
+  ['--ink', '--text-main'],
+  ['--ink-2', '--text-muted'],
+  ['--muted', '--text-dim'],
+  ['--faint', '--text-dim'],
+  ['--line', '--border-subtle'],
+  ['--line-2', '--border-color'],
+  ['--violet', '--primary'],
+  ['--violet-dark', '--primary-glow'],
+  ['--violet-soft', '--primary-soft'],
+  ['--chart', '--primary-glow'],
+  ['--green', '--success'],
+  ['--green-soft', '--success-soft'],
+  ['--orange', '--warning'],
+  ['--red', '--danger'],
+  ['--red-soft', '--danger-soft'],
+  ['--shadow', '--shadow-app'],
+];
+
+// Luminancia relativa (0 = negro, 1 = blanco) de un color #rrggbb; 1 si no se puede leer (no se toca).
+function luminance(color: string) {
+  const hex = color.trim().match(/^#([0-9a-f]{6})$/i)?.[1];
+  if (!hex) return 1;
+  const [r, g, b] = [0, 2, 4].map((i) => {
+    const c = parseInt(hex.slice(i, i + 2), 16) / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
 
 function applyAppearance(win: Window | null | undefined, theme: string) {
   try {
     const root = win?.document.documentElement;
     if (!root) return;
-    const [mode, accent] = PANEL_APPEARANCE[theme] || PANEL_APPEARANCE.blue;
-    root.dataset.theme = mode;
-    if (accent) root.dataset.accent = accent;
-    else delete root.dataset.accent;
+    // Modo claro/oscuro para las reglas del panel que dependen de él; los colores vienen de Niro.
+    root.dataset.theme = theme === 'light' ? 'light' : 'dark';
+    delete root.dataset.accent;
+    const niro = getComputedStyle(document.documentElement);
+    for (const [panelVar, niroVar] of PANEL_FROM_NIRO) {
+      const value = niro.getPropertyValue(niroVar).trim();
+      if (value) root.style.setProperty(panelVar, value);
+    }
+    root.style.setProperty('--on-accent', '#ffffff');
+    // El panel usa el color principal también para íconos y textos activos: si en un tema oscuro es
+    // muy apagado (grafito), se usa su variante clara para que se lea.
+    if (theme !== 'light' && luminance(niro.getPropertyValue('--primary')) < 0.12) {
+      const glow = niro.getPropertyValue('--primary-glow').trim();
+      if (glow) root.style.setProperty('--violet', glow);
+    }
   } catch { /* todavía cargando */ }
 }
 
-// El panel de Facebook/Instagram corre en su propio contenedor bajo /facebook (mismo dominio).
-// Acá se muestra DENTRO del layout de Niro: el menú lateral de Niro elige la sección y el iframe
-// solo cambia de hash (no se recarga). Si adentro se navega, la URL de Niro se actualiza sola.
 export function FacebookPanel() {
   const { section } = useParams();
   const navigate = useNavigate();
@@ -34,7 +73,12 @@ export function FacebookPanel() {
   const [src, setSrc] = useState('');
   const reopened = useRef(0);
   const { theme } = useTheme();
-  useEffect(() => { applyAppearance(frameRef.current?.contentWindow, theme); }, [theme]);
+  // ThemeProvider (padre) cambia data-theme en SU efecto, que corre después de este: se espera un tick
+  // para leer ya los colores del tema nuevo.
+  useEffect(() => {
+    const timer = window.setTimeout(() => applyAppearance(frameRef.current?.contentWindow, theme), 30);
+    return () => window.clearTimeout(timer);
+  }, [theme]);
 
   // apiGet renueva la sesión de Niro si hace falta, antes de que el iframe pida /facebook/open.
   useEffect(() => {

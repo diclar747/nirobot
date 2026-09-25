@@ -430,7 +430,11 @@ class FacebookAgent {
 
   async open() {
     if (this.context) {
-      if (this.homePage && !this.homePage.isClosed()) await this.homePage.bringToFront();
+      // La pestaña principal pudo cerrarse sola (crash del renderer): se abre otra en el mismo perfil.
+      if (!this.homePage || this.homePage.isClosed()) {
+        this.homePage = this.context.pages().find((page) => !page.isClosed()) || await this.context.newPage();
+      }
+      await this.homePage.bringToFront().catch(() => {});
       return;
     }
     if (this.openPromise) return this.openPromise;
@@ -487,6 +491,18 @@ class FacebookAgent {
         } catch {}
       });
       this.mode = headless ? "headless" : "visible";
+      // Si Chrome se cae (memoria, crash) se olvida el contexto muerto: la próxima tarea lo vuelve a abrir.
+      // Antes quedaba apuntando a un navegador cerrado y TODAS las publicaciones siguientes fallaban
+      // al instante con "Target page, context or browser has been closed".
+      const context = this.context;
+      context.on("close", () => {
+        if (this.context !== context) return;
+        console.warn("[browser] Chrome se cerró; se vuelve a abrir en la próxima tarea");
+        this.context = null;
+        this.homePage = null;
+        this.preparedPost = null;
+        this.mode = null;
+      });
       this.homePage = this.context.pages()[0] || await this.context.newPage();
       this.homePage.on("dialog", (dialog) => (dialog.type() === "beforeunload" ? dialog.accept() : dialog.dismiss()).catch(() => {}));
       try {
@@ -505,8 +521,22 @@ class FacebookAgent {
     }
   }
 
+  // Antes de cada publicación: Chrome abierto y respondiendo. Si no responde en 8 s, se reabre.
+  async ensureAlive() {
+    await this.open();
+    const alive = await Promise.race([
+      this.homePage.evaluate(() => 1).then(() => true).catch(() => false),
+      new Promise((resolve) => setTimeout(() => resolve(false), 8_000)),
+    ]);
+    if (alive) return;
+    console.warn("[browser] Chrome no responde; se reinicia antes de publicar");
+    await this.close().catch(() => {});
+    this.context = null;
+    await this.open();
+  }
+
   async close() {
-    if (this.context) await this.context.close();
+    if (this.context) await this.context.close().catch(() => {});
     this.context = null;
     this.homePage = null;
     this.preparedPost = null;
@@ -637,7 +667,7 @@ class FacebookAgent {
     await this.open();
     const currentUrl = this.homePage.url();
     const sameDestination = currentUrl === destinationUrl || (destinationUrl === "https://www.facebook.com/" && new URL(currentUrl).hostname.endsWith("facebook.com"));
-    if (!opener && !sameDestination && destinationUrl) await this.homePage.goto(destinationUrl, { waitUntil: "domcontentloaded", timeout: 20_000 });
+    if (!opener && !sameDestination && destinationUrl) await this.homePage.goto(destinationUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
     await this.homePage.bringToFront();
     if (await this.isLoggedOut(this.homePage)) throw new Error("El perfil conectado no tiene una sesión activa.");
     const samePost = this.preparedPost
@@ -1681,7 +1711,15 @@ async function publishScheduleJob(schedule, job) {
 
 // Ejecuta un trabajo de la cola con el candado tomado por quien llama.
 // Registra el resultado en el historial y avisa a los paneles abiertos.
+// Errores de carga/navegador que pasan ANTES de apretar "Publicar": reintentar no duplica la publicación.
+// (Un "tardó demasiado en publicar" NO se reintenta: pudo haber salido y se duplicaría.)
+const RETRYABLE_ERROR = /page\.goto: Timeout|Target page, context or browser has been closed|browser has disconnected|net::ERR_|Navigation failed|Chrome no responde/i;
+const MAX_JOB_ATTEMPTS = 3;
+let shuttingDown = false;
+
 async function executeScheduleJob(schedule, job, origin) {
+  if (shuttingDown) throw new Error("El servicio se está reiniciando; la publicación queda en cola.");
+  await facebook.ensureAlive();
   job.status = "running";
   job.attempts = (job.attempts || 0) + 1;
   job.startedAt = now();
@@ -1690,7 +1728,7 @@ async function executeScheduleJob(schedule, job, origin) {
   const text = job.text || schedule.text;
   const media = job.media || schedule.media || [];
   try {
-    const limit = job.target?.type === "instagram" ? 6 * 60_000 : job.target?.type === "group" ? 75_000 : 45_000;
+    const limit = job.target?.type === "instagram" ? 6 * 60_000 : job.target?.type === "group" ? 120_000 : 75_000;
     const result = await runWithTimeout(() => publishScheduleJob(schedule, job), limit, job.target?.type === "instagram" ? "Instagram sigue procesando: revisá antes de reintentar para no duplicar." : "Facebook tardó demasiado en publicar la programación.");
     job.status = "published";
     job.publishedAt = now();
@@ -1698,11 +1736,25 @@ async function executeScheduleJob(schedule, job, origin) {
     recordPublication({ target: job.target, text, media, origin, url: result?.url, scheduleId: schedule.id, jobId: job.id, aiConfig: schedule.ai || null });
     return result;
   } catch (error) {
+    job.lastError = error.message;
+    // Reinicio del servicio: vuelve a la cola sin gastar intento (se retoma al levantar).
+    if (shuttingDown) {
+      job.status = "queued";
+      job.attempts = Math.max(0, (job.attempts || 1) - 1);
+      throw error;
+    }
+    // Falla de carga o navegador caído: se reintenta en unos minutos (hasta MAX_JOB_ATTEMPTS).
+    if (RETRYABLE_ERROR.test(error.message) && (job.attempts || 0) < MAX_JOB_ATTEMPTS) {
+      job.status = "queued";
+      job.runAt = new Date(Date.now() + 2 * 60_000 * job.attempts).toISOString();
+      console.warn(`[schedule] ${job.target?.name}: ${error.message.split("\n")[0]} — reintento ${job.attempts + 1}/${MAX_JOB_ATTEMPTS} a las ${job.runAt}`);
+      await facebook.resetComposer().catch(() => {});
+      throw error;
+    }
     job.status = "failed";
     job.failedAt = now();
-    job.lastError = error.message;
     recordPublication({ target: job.target, text, media, origin, status: "failed", error: error.message, scheduleId: schedule.id, jobId: job.id });
-    await facebook.resetComposer();
+    await facebook.resetComposer().catch(() => {});
     throw error;
   } finally {
     refreshScheduleState(schedule);
@@ -1721,7 +1773,7 @@ async function runScheduleNow(schedule) {
   bulkRuns.add(schedule.id);
   try {
     for (;;) {
-      if (schedule.status === "paused" || !store.schedules.includes(schedule)) break;
+      if (shuttingDown || schedule.status === "paused" || !store.schedules.includes(schedule)) break;
       const job = schedule.jobs.find((item) => item.status === "queued");
       if (!job) break;
       const wait = Date.parse(job.runAt) - Date.now();
@@ -3779,7 +3831,9 @@ function stopScheduler() {
 }
 
 async function runDueSchedules() {
-  if (!schedulerState.enabled || scheduleRunInProgress || scanInProgress || actionInProgress || !facebook.isOpen || facebook.preparedPost) return;
+  // Ya no exige Chrome abierto: después de un reinicio nadie lo abría y lo programado no salía nunca.
+  // executeScheduleJob lo abre (ensureAlive) solo cuando hay algo que publicar.
+  if (shuttingDown || !schedulerState.enabled || scheduleRunInProgress || scanInProgress || actionInProgress || facebook.preparedPost) return;
   const due = [];
   for (const schedule of store.schedules) {
     if (schedule.autoPublish !== true || schedule.status === "paused" || bulkRuns.has(schedule.id)) continue;
@@ -3928,6 +3982,7 @@ server.listen(PORT, HOST, () => {
 });
 
 async function shutdown() {
+  shuttingDown = true;
   stopMonitor();
   stopScheduler();
   await facebook.close();
