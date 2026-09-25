@@ -3,6 +3,9 @@ const CSRF_COOKIE = 'niro_csrf';
 // (sin red, servidor reiniciando): en ese caso NO hay que cerrar la sesión del usuario.
 export type RefreshResult = 'ok' | 'denied' | 'unavailable';
 let refreshPromise: Promise<RefreshResult> | null = null;
+// Cuándo se renovó por última vez la sesión corta (dura 15 min en el servidor).
+let lastRenewedAt = Date.now();
+const RENEW_AFTER_MS = 12 * 60 * 1000;
 
 function readCookie(name: string): string | null {
   const match = document.cookie.match(new RegExp(`(?:^|; )${name}=([^;]*)`));
@@ -38,11 +41,22 @@ export async function refreshSession(): Promise<RefreshResult> {
         return outcome(response);
       })
       .catch((): RefreshResult => 'unavailable')
+      .then((result) => {
+        if (result === 'ok') lastRenewedAt = Date.now();
+        return result;
+      })
       .finally(() => {
         refreshPromise = null;
       });
   }
   return refreshPromise;
+}
+
+// Renueva ANTES de que venza (a los 12 de 15 min): así los pedidos no reciben 401 y la consola del
+// navegador no se llena de avisos rojos. También se llama al volver a la pestaña (los timers en segundo
+// plano se frenan). Si ya se renovó hace poco, no hace nada.
+export function renewSessionIfStale(): void {
+  if (Date.now() - lastRenewedAt >= RENEW_AFTER_MS) void refreshSession();
 }
 
 export async function refreshAccessSession(): Promise<boolean> {

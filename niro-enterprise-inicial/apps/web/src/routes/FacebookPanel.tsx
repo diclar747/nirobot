@@ -49,13 +49,8 @@ export function FacebookPanel() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // nginx deja pasar cada pedido del panel solo con la sesión de Niro viva (dura 15 min): mientras la
-  // página está abierta se renueva sola, aunque la persona trabaje solo dentro del iframe.
-  useEffect(() => {
-    if (status !== 'ready') return;
-    const timer = window.setInterval(() => { void refreshAccessSession(); }, 10 * 60 * 1000);
-    return () => window.clearInterval(timer);
-  }, [status]);
+  // nginx deja pasar cada pedido del panel solo con la sesión de Niro viva: AuthContext la renueva sola
+  // antes de que venza (renewSessionIfStale), aunque la persona trabaje solo dentro del iframe.
 
   // Sección elegida en el menú de Niro → hash del panel.
   useEffect(() => {

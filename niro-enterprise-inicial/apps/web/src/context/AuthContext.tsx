@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState, type ReactNode } from 'react';
-import { apiGet, apiPost, ApiError, refreshSession } from '../lib/api';
+import { apiGet, apiPost, ApiError, refreshSession, renewSessionIfStale } from '../lib/api';
 import { connectSocketFor, disconnectSocket } from '../lib/socket';
 import type { CurrentUser } from '../types';
 
@@ -55,6 +55,15 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     if (user) connectSocketFor(user.id);
     else if (!loading) disconnectSocket();
   }, [user?.id, loading]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Con sesión abierta, la sesión corta (15 min) se renueva sola antes de vencer; ver renewSessionIfStale.
+  useEffect(() => {
+    if (!user) return;
+    const timer = window.setInterval(renewSessionIfStale, 60 * 1000);
+    const onVisible = () => { if (!document.hidden) renewSessionIfStale(); };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); };
+  }, [user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Si el administrador cambia tus permisos, se reflejan al volver a esta pestaña.
   useEffect(() => {
