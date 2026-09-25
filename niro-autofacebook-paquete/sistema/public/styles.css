@@ -948,3 +948,6 @@ html.dialog-open { overflow: hidden; }
 @media (max-width: 999px) {
   :root[data-embed] .layout, :root[data-embed][data-sidebar="collapsed"] .layout { grid-template-columns: minmax(0, 1fr); }
 }
+/* Dentro de Niro el color lo elige solo el selector de Niro (arriba) y se copia al panel
+   (FacebookPanel.tsx → applyAppearance): se esconden los controles de color propios. */
+:root[data-embed] #top-theme, :root[data-embed] [data-action="toggle-theme"] { display: none !important; }

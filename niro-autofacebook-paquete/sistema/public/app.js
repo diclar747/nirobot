@@ -4,7 +4,7 @@ import { installExplorer } from "./explorer-ui.js";
 import { installCrm } from "./crm-ui.js";
 import { installAppearance } from "./appearance.js";
 import { createDialogs } from "./dialogs.js";
-import { createRemoteView } from "./remote-view.js?v=0.9.7";
+import { createRemoteView } from "./remote-view.js?v=0.9.9";
 
 // Prefijo cuando el panel vive bajo una ruta del sitio principal (ej. /facebook); "" si tiene dominio propio.
 const BASE = window.NIRO_BASE || "";
@@ -1473,6 +1473,11 @@ function scanPosts(button, body = {}) {
 
 function newRow(date) { return { id: crypto.randomUUID(), runAt: localDateTimeValue(date), text: "", media: [] }; }
 
+// Abre el enlace en el Chrome del panel (uso local, con ventana visible).
+function runOpenUrl(el) {
+  return run(null, null, async () => { await request("/api/browser/open-url", { method: "POST", body: JSON.stringify({ url: el.dataset.url }) }); toast("Abierto en el perfil conectado de Facebook."); });
+}
+
 const actions = {
   "go-compose": (el) => {
     if (el.dataset.dest) state.composer.destination = el.dataset.dest;
@@ -1588,7 +1593,18 @@ const actions = {
   }),
   "sync-chats": (el) => startSync({ items: ["chats", "chatHistory"] }, el),
 
-  "open-url": (el) => run(null, null, async () => { await request("/api/browser/open-url", { method: "POST", body: JSON.stringify({ url: el.dataset.url }) }); toast("Abierto en el perfil conectado de Facebook."); }),
+  "open-url": (el) => {
+    // En el servidor (ventana remota) el Chrome del panel no se ve: el hilo/publicación se abre en una
+    // pestaña del navegador de la persona, con su propio Facebook. Solo enlaces de Facebook/Messenger.
+    if (state.status?.remoteView) {
+      let target = null;
+      try { target = new URL(el.dataset.url); } catch { /* enlace inválido */ }
+      if (!target || !/(^|\.)(facebook|messenger|instagram)\.com$/i.test(target.hostname)) { toast("Enlace no válido.", { error: true }); return; }
+      window.open(target.href, "_blank", "noopener");
+      return;
+    }
+    return runOpenUrl(el);
+  },
   "open-browser": (el) => run(el, "Conectando…", async () => { closeDropdown(); await request("/api/browser/open", { method: "POST", body: "{}" }); await refresh(); if (state.status?.remoteView) remoteView.open(); else toast("Perfil de Facebook abierto. Iniciá sesión si lo solicita."); }),
   "remote-view": (el) => run(el, "Abriendo…", async () => { closeDropdown(); await request("/api/browser/open", { method: "POST", body: "{}" }); remoteView.open(); }),
   "close-browser": (el) => run(el, null, async () => { closeDropdown(); await request("/api/browser/close", { method: "POST", body: "{}" }); await refresh(); toast("Navegador cerrado. Monitoreo y automatización detenidos."); }),
