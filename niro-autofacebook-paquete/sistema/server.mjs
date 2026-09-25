@@ -3452,6 +3452,7 @@ async function api(request, response, url) {
   if (request.method === "POST" && url.pathname === "/api/browser/close") {
     stopMonitor();
     stopScheduler();
+    await saveAutomation({ monitor: false, scheduler: false });
     await facebook.close();
     return sendJson(response, 200, { ok: true });
   }
@@ -3847,44 +3848,29 @@ async function api(request, response, url) {
   }
 
   if (request.method === "POST" && url.pathname === "/api/monitor/start") {
-    if (!facebook.isOpen) {
-      return sendJson(response, 409, { ok: false, error: "Abrí el perfil separado e iniciá sesión antes de activar el monitoreo." });
-    }
-    if (!monitorTimer) {
-      monitorState.enabled = true;
-      monitorState.lastError = null;
-      monitorTimer = setInterval(async () => {
-        if (scanInProgress) return;
-        scanInProgress = true;
-        try {
-          await withSyncPage(() => performScan({ deep: false }));
-          monitorState.lastError = null;
-        } catch (error) {
-          monitorState.lastError = error.message;
-          console.error("[monitor] revisión falló", error.stack || error.message);
-        } finally {
-          scanInProgress = false;
-        }
-      }, POLL_SECONDS * 1000);
-    }
+    // Abre Chrome solo si hace falta (antes pedía abrirlo a mano primero).
+    try { await facebook.open(); } catch (error) { return sendJson(response, 409, { ok: false, error: `No se pudo abrir Facebook: ${error.message}` }); }
+    startMonitor();
+    await saveAutomation({ monitor: true });
     return sendJson(response, 200, { ok: true, intervalSeconds: POLL_SECONDS });
   }
 
   if (request.method === "POST" && url.pathname === "/api/monitor/stop") {
     stopMonitor();
+    await saveAutomation({ monitor: false });
     return sendJson(response, 200, { ok: true });
   }
 
   if (request.method === "POST" && url.pathname === "/api/scheduler/start") {
-    if (!facebook.isOpen) {
-      return sendJson(response, 409, { ok: false, error: "Abrí el perfil separado e iniciá sesión antes de activar las publicaciones automáticas." });
-    }
+    // Ya no exige Chrome abierto: el programador lo abre solo cuando hay algo para publicar.
     startScheduler();
+    await saveAutomation({ scheduler: true });
     return sendJson(response, 200, { ok: true, intervalSeconds: SCHEDULE_SECONDS });
   }
 
   if (request.method === "POST" && url.pathname === "/api/scheduler/stop") {
     stopScheduler();
+    await saveAutomation({ scheduler: false });
     return sendJson(response, 200, { ok: true });
   }
 
@@ -3947,6 +3933,33 @@ async function api(request, response, url) {
   }
 
   return sendJson(response, 404, { ok: false, error: "Ruta no encontrada." });
+}
+
+// "Monitoreo de avisos" y "Publicación automática" se guardan en la base: siguen prendidos después de
+// un reinicio del servidor (antes quedaban apagados tras cada actualización y lo programado no salía).
+// stopMonitor/stopScheduler NO lo guardan porque también se usan al apagar el servicio.
+async function saveAutomation(patch) {
+  store.meta.automation = { ...(store.meta.automation || {}), ...patch };
+  await persist();
+}
+
+function startMonitor() {
+  if (monitorTimer) return;
+  monitorState.enabled = true;
+  monitorState.lastError = null;
+  monitorTimer = setInterval(async () => {
+    if (scanInProgress || shuttingDown) return;
+    scanInProgress = true;
+    try {
+      await withSyncPage(() => performScan({ deep: false }));
+      monitorState.lastError = null;
+    } catch (error) {
+      monitorState.lastError = error.message;
+      console.error("[monitor] revisión falló", error.stack || error.message);
+    } finally {
+      scanInProgress = false;
+    }
+  }, POLL_SECONDS * 1000);
 }
 
 function stopMonitor() {
@@ -4104,7 +4117,10 @@ server.listen(PORT, HOST, () => {
   console.log(`Niro local disponible en http://${HOST}:${PORT}`);
   console.log(`Perfil separado: ${PROFILE_PATH}`);
   console.log("Modo seguro activo: publicar y responder requieren confirmación explícita; la automatización se activa aparte.");
-  if (SCHEDULER_AUTOSTART) startScheduler();
+  const automation = store.meta.automation || {};
+  if (SCHEDULER_AUTOSTART || automation.scheduler === true) startScheduler();
+  if (automation.monitor === true) startMonitor();
+  if (automation.scheduler || automation.monitor) console.log(`[automation] retomado: publicación automática ${automation.scheduler ? "sí" : "no"}, monitoreo ${automation.monitor ? "sí" : "no"}`);
   ai.start();
   explorer.start();
   crm.start();
