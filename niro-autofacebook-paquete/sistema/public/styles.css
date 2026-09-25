@@ -962,3 +962,5 @@ html.dialog-open { overflow: hidden; }
 @media (max-width: 900px) {
   .conversation { height: 70vh; min-height: 420px; }
 }
+/* Dentro de Niro el logo y el buscador ya están en la barra de Niro: se esconden los del panel. */
+:root[data-embed] .top-left .logo, :root[data-embed] .top-left .search { display: none !important; }
