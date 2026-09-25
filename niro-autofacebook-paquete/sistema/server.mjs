@@ -292,9 +292,102 @@ async function draftFor(event) {
   }
 }
 
+// Vista previa de un chat de Messenger SIN lo que cambia solo con el tiempo ("· 23 h", "· 1 día",
+// "· 3 sem", "· ¿Responder?", "Activo ahora", "Mensaje no leído:", el nombre del contacto, avisos del
+// sistema). Antes esos textos formaban parte del identificador del aviso: cada hora el mismo mensaje
+// volvía a aparecer como aviso nuevo y sin leer.
+const VOLATILE_TAIL = /\s*·\s*(\d+\s*(s|seg|min|h|hs|d|día|días|dia|dias|sem|semana|semanas|m|mes|meses|a|año|años)\.?|ayer|ahora|justo ahora|¿?responder\??|\d+\s*no leídos?)\s*$/i;
+// "Tú: ..." = el último mensaje del chat lo mandaste vos: no es una novedad para avisar.
+const OWN_PREFIX = /^(tú|tu|you)\s*:\s*/i;
+function isOwnMessengerPreview(text, name = "") {
+  let value = String(text || "").replace(/\s+/g, " ").trim();
+  const cleanName = String(name || "").replace(/\s+/g, " ").trim();
+  if (cleanName && value.toLowerCase().startsWith(cleanName.toLowerCase())) value = value.slice(cleanName.length).trim();
+  return OWN_PREFIX.test(value.replace(/^(mensaje no leído|unread message)\s*:\s*/i, ""));
+}
+const SYSTEM_PREVIEW = /^(no se restauró el mensaje|los mensajes y las llamadas están protegidos|messages and calls are secured|este mensaje se eliminó|you (sent|unsent)|enviaste|anulaste)/i;
+function stableMessengerPreview(text, name = "") {
+  let value = String(text || "").replace(/\s+/g, " ").trim();
+  for (let i = 0; i < 6 && VOLATILE_TAIL.test(value); i += 1) value = value.replace(VOLATILE_TAIL, "").trim();
+  const cleanName = String(name || "").replace(/\s+/g, " ").trim();
+  if (cleanName && value.toLowerCase().startsWith(cleanName.toLowerCase())) value = value.slice(cleanName.length).trim();
+  value = value.replace(/^(mensaje no leído|unread message)\s*:\s*/i, "").trim();
+  value = value.replace(OWN_PREFIX, "").trim();
+  // "Activo ahora Nombre": es el estado de la persona, no un mensaje. Avisos del sistema tampoco.
+  if (/^(activo|activa|active)\b/i.test(value) || SYSTEM_PREVIEW.test(value)) return "";
+  return value.slice(0, 240);
+}
+
+// Id del chat a partir del aviso (los viejos traían la URL del chat en vez del id).
+function messengerChatId(event) {
+  if (event.chatId) return String(event.chatId);
+  const raw = String(event.externalId || "");
+  const fromUrl = raw.match(/messenger\.com\/(?:e2ee\/)?t\/(\d+)/);
+  return fromUrl ? fromUrl[1] : raw.split(":")[0];
+}
+
+function messengerEventKey(chatId, preview, name = "") {
+  return `messenger:${chatId}:${stableMessengerPreview(preview, name)}`;
+}
+
+// Avisos visibles (los reemplazados quedan guardados pero ocultos: el CRM y la IA pueden seguir
+// apuntando a su id).
+function visibleEvents() {
+  return store.events.filter((event) => !event.duplicateOf);
+}
+
+// Messenger funciona por chat: se ve UN aviso por chat, el más reciente. Los anteriores quedan
+// ocultos. Si alguna copia del mismo mensaje ya se había abierto, el aviso queda leído.
+function dedupeMessengerEvents() {
+  const chats = new Map();
+  for (const event of store.events) {
+    if (event.source !== "messenger" || event.duplicateOf) continue;
+    const chatId = messengerChatId(event);
+    if (!chats.has(chatId)) chats.set(chatId, []);
+    chats.get(chatId).push(event);
+  }
+  let merged = 0;
+  for (const [chatId, list] of chats) {
+    list.sort((a, b) => String(b.firstSeenAt || "").localeCompare(String(a.firstSeenAt || "")));
+    const [keeper, ...copies] = list;
+    const name = String(keeper.text || "").split(" · ")[0];
+    const preview = String(keeper.externalId || "").startsWith(`${chatId}:`) ? String(keeper.externalId).slice(chatId.length + 1) : "";
+    keeper.chatId = chatId;
+    keeper.key = messengerEventKey(chatId, preview, name);
+    const keeperMessage = stableMessengerPreview(preview, name);
+    if (isOwnMessengerPreview(preview, name)) keeper.read = true;
+    for (const copy of copies) {
+      const copyPreview = String(copy.externalId || "").startsWith(`${chatId}:`) ? String(copy.externalId).slice(chatId.length + 1) : "";
+      if (copy.read === true && stableMessengerPreview(copyPreview, name) === keeperMessage) keeper.read = true;
+      copy.duplicateOf = keeper.id;
+      copy.read = true;
+      copy.key = `${keeper.key}#dup:${copy.id}`;
+      merged += 1;
+    }
+  }
+  const hidden = new Set(store.events.filter((event) => event.duplicateOf).map((event) => event.id));
+  const before = store.drafts.length;
+  store.drafts = store.drafts.filter((draft) => !(hidden.has(draft.eventId) && draft.status === "review"));
+  return { merged, draftsRemoved: before - store.drafts.length };
+}
+
 async function upsertEvent(input) {
-  const key = `${input.source}:${input.externalId}`;
-  const existing = store.events.find((event) => event.key === key);
+  const key = input.source === "messenger" && input.chatId
+    ? messengerEventKey(input.chatId, String(input.externalId || "").slice(String(input.chatId).length + 1), String(input.text || "").split(" · ")[0])
+    : `${input.source}:${input.externalId}`;
+  let existing = store.events.find((event) => event.key === key);
+  // Vista previa sin mensaje (solo "Activo ahora" o un aviso del sistema): no es novedad. Si el chat
+  // ya tiene su aviso, solo se actualiza la fecha; si no, se guarda ya leído.
+  const statusOnly = input.source === "messenger" && input.chatId && key.endsWith(":");
+  const ownMessage = input.source === "messenger" && input.chatId
+    && isOwnMessengerPreview(String(input.externalId || "").slice(String(input.chatId).length + 1), String(input.text || "").split(" · ")[0]);
+  if (!existing && statusOnly) {
+    existing = store.events.find((event) => event.source === "messenger" && !event.duplicateOf && messengerChatId(event) === String(input.chatId));
+    if (existing) {
+      existing.lastSeenAt = now();
+      return { event: existing, isNew: false };
+    }
+  }
   if (existing) {
     existing.lastSeenAt = now();
     existing.text = input.text;
@@ -311,22 +404,38 @@ async function upsertEvent(input) {
     source: input.source,
     kind: classifyEvent(input),
     externalId: input.externalId,
+    chatId: input.chatId || null,
     text: input.text,
     url: input.url,
     avatarUrl: input.avatarUrl || null,
     timeLabel: input.timeLabel || null,
-    read: false,
+    read: statusOnly || ownMessage,
     firstSeenAt: now(),
     lastSeenAt: now(),
   };
+  // Mensaje nuevo en un chat: reemplaza al aviso anterior de ese chat (queda uno por chat, como en
+  // Messenger; al abrirlo se ve toda la conversación).
+  if (event.source === "messenger" && event.chatId) {
+    for (const older of store.events) {
+      if (older.source !== "messenger" || older.duplicateOf || messengerChatId(older) !== String(event.chatId)) continue;
+      older.read = true;
+      older.duplicateOf = event.id;
+      older.key = `${older.key}#dup:${older.id}`;
+    }
+  }
   store.events.unshift(event);
-  store.drafts.unshift({
-    id: randomUUID(),
-    eventId: event.id,
-    body: await draftFor(event),
-    status: "review",
-    createdAt: now(),
-  });
+  if (!statusOnly && !ownMessage) {
+    store.drafts.unshift({
+      id: randomUUID(),
+      eventId: event.id,
+      body: await draftFor(event),
+      status: "review",
+      createdAt: now(),
+    });
+  }
+  // Solo estado ("Activo ahora") o mensaje propio ("Tú: ..."): se guarda para tener el chat al día,
+  // pero no avisa ni pasa a la IA/CRM.
+  if (statusOnly || ownMessage) return { event, isNew: false };
   broadcast("event", { event });
   ai.captureEvent(event).catch((error) => console.error("[ai] captura falló", error.message));
   crm.captureEvent(event).catch((error) => console.error("[crm] captura falló", error.message));
@@ -1898,7 +2007,7 @@ function dashboardSummary() {
       publications: store.publications.filter((item) => item.status === "published").length,
       failedPublications: store.publications.filter((item) => item.status === "failed").length,
       posts: store.posts.length,
-      unread: store.events.filter((event) => event.read !== true).length,
+      unread: visibleEvents().filter((event) => event.read !== true).length,
     },
   };
 }
@@ -2373,7 +2482,7 @@ async function api(request, response, url) {
       browserUrl: facebook.lastUrl,
       profilePath: PROFILE_PATH,
       lastScanAt: store.meta.lastScanAt,
-      eventCount: store.events.length,
+      eventCount: visibleEvents().length,
       draftCount: store.drafts.length,
       groupCount: store.groups.length,
       pageCount: store.pages.length,
@@ -2984,7 +3093,7 @@ async function api(request, response, url) {
 
   if (request.method === "GET" && url.pathname === "/api/events") {
     const limit = Math.max(1, Math.min(2_000, Number(url.searchParams.get("limit") || 100)));
-    return sendJson(response, 200, { events: store.events.slice(0, limit) });
+    return sendJson(response, 200, { events: visibleEvents().slice(0, limit) });
   }
 
   if (request.method === "GET" && url.pathname === "/api/drafts") {
@@ -3949,6 +4058,13 @@ async function serveStatic(request, response, url) {
 }
 
 await loadStore();
+{
+  const { merged, draftsRemoved } = dedupeMessengerEvents();
+  if (merged) {
+    console.log(`[events] ${merged} avisos de Messenger repetidos fusionados (${draftsRemoved} borradores automáticos quitados)`);
+    await persist();
+  }
+}
 const server = http.createServer(async (request, response) => {
   const url = new URL(request.url, `http://${request.headers.host || HOST}`);
   if (BASE_PATH && (url.pathname === BASE_PATH || url.pathname.startsWith(`${BASE_PATH}/`))) {

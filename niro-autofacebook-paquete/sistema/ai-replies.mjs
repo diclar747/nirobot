@@ -852,7 +852,7 @@ export function createAiReplies(deps) {
     const since = Date.now() - Math.max(1, Math.min(168, Number(hours) || 24)) * 3_600_000;
     let added = 0;
     for (const event of [...db().events].reverse()) {
-      if (Date.parse(event.firstSeenAt) < since) continue;
+      if (event.duplicateOf || Date.parse(event.firstSeenAt) < since) continue;
       if (await captureEvent(event)) added += 1;
     }
     return added;
