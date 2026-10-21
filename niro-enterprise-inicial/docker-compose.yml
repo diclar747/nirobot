@@ -24,6 +24,8 @@ services:
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       WEB_ORIGIN: ${WEB_ORIGIN:-http://localhost:3000}
       COOKIE_SECURE: ${COOKIE_SECURE:-false}
+      # "Entrar con Google": si está vacío, el acceso con Google queda desactivado y todo sigue con QR y contraseña.
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
       SEED_SUPERADMIN_EMAIL: ${SEED_SUPERADMIN_EMAIL:-}
       SEED_SUPERADMIN_PASSWORD: ${SEED_SUPERADMIN_PASSWORD:-}
       STORAGE_ROOT: /app/storage/uploads
@@ -47,7 +49,11 @@ services:
     networks: [niro]
 
   web:
-    build: ./apps/web
+    build:
+      context: ./apps/web
+      args:
+        # "Entrar con Google": Vite necesita el Client ID en tiempo de build (no es secreto). Sale del .env de la raíz.
+        VITE_GOOGLE_CLIENT_ID: ${VITE_GOOGLE_CLIENT_ID:-}
     restart: unless-stopped
     depends_on: [api]
     ports:

@@ -4,6 +4,14 @@
 # Uso: /root/nirobot/actualizar-todo.sh
 set -e
 
+echo "==> 0/3 Respaldo de la base de Niro (por si hay que volver atrás)"
+stamp=$(date +%Y%m%d-%H%M%S)
+if docker exec nirobot-db-1 pg_dump -U niro -d niro -Fc > "/root/nirobot/backups/niro-prod-db-$stamp.dump"; then
+  echo "   OK  /root/nirobot/backups/niro-prod-db-$stamp.dump"
+else
+  echo "   MAL no se pudo respaldar la base: no se actualiza nada."; exit 1
+fi
+
 echo "==> 1/3 Panel de Facebook / Instagram"
 cd /root/nirobot/niro-autofacebook-paquete
 docker compose -p niro-facebook --env-file ../secrets/facebook.env up -d --build

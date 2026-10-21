@@ -8,11 +8,12 @@
   --viz-5: #4a3aa7;
   --viz-grid: color-mix(in srgb, var(--text-dim) 28%, transparent);
 }
+/* Pasos para fondo oscuro: verificados (luminosidad, daltonismo y contraste) sobre los dos fondos oscuros de Niro. */
 :root:not([data-theme='light']) {
   --viz-1: #3987e5;
-  --viz-2: #f07a4a;
-  --viz-3: #2ec894;
-  --viz-4: #d69a1f;
+  --viz-2: #d95926;
+  --viz-3: #199e70;
+  --viz-4: #c98500;
   --viz-5: #9085e9;
   --viz-grid: color-mix(in srgb, var(--text-dim) 40%, transparent);
 }
@@ -22,6 +23,7 @@
 .viz-grid { stroke: var(--viz-grid); stroke-width: 1; stroke-dasharray: 3 4; }
 .viz-axis { fill: var(--text-dim); font-size: 10px; }
 .viz-crosshair { stroke: var(--text-dim); stroke-width: 1; stroke-dasharray: 3 3; }
+.viz-band { fill: color-mix(in srgb, var(--text-dim) 12%, transparent); }
 .viz-dot { stroke: var(--bg-surface); stroke-width: 2; }
 .viz-empty { margin: 0; padding: 26px 8px; color: var(--text-dim); font-size: 12.5px; text-align: center; }
 

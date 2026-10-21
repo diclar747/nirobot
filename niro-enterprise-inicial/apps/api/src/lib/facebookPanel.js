@@ -77,4 +77,21 @@ async function runningOrgs() {
   return (await response.json()).orgs || [];
 }
 
-module.exports = { isConfigured, canUse, canUseService, isInternal, loginCookie, runningOrgs, panelUrl, orgHeaders };
+// El superadmin eliminó la organización: el supervisor apaga su panel y borra su base, su carpeta de datos y su
+// perfil de Chrome (su sesión de Facebook). La organización NO viaja en X-Niro-Org: con ese header un supervisor
+// viejo levantaría el panel en vez de borrarlo. Devuelve { ok } o { ok: false, legacy: true } si es el panel
+// original, que comparte carpeta con el resto y no se borra desde acá.
+async function purge(organizationId) {
+  if (!isConfigured()) return { ok: true, skipped: true };
+  const response = await fetch(`${panelUrl()}/__niro/purge`, {
+    method: 'POST',
+    headers: { 'x-niro-internal': String(process.env.FACEBOOK_PANEL_PASSWORD || ''), 'x-niro-purge-org': organizationId },
+    signal: AbortSignal.timeout(45000)
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (response.status === 409 && payload.legacy) return { ok: false, legacy: true };
+  if (!response.ok || !payload.ok) throw new Error(payload.error || `HTTP ${response.status}`);
+  return payload;
+}
+
+module.exports = { isConfigured, canUse, canUseService, isInternal, loginCookie, runningOrgs, purge, panelUrl, orgHeaders };

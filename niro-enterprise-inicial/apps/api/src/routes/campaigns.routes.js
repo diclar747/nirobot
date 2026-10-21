@@ -10,6 +10,7 @@ const { saveFile, deleteFile } = require('../lib/storage');
 const { extensionFor } = require('../lib/attachments');
 const { contactAvatarUrlFor } = require('../lib/avatars');
 const campaigns = require('../lib/campaigns');
+const crmSegments = require('../lib/crmSegments');
 const whatsapp = require('../lib/whatsapp');
 const { findUnknownVariables, realName, PUBLIC_VARIABLES } = require('../lib/campaignVariables');
 const smsText = require('../lib/smsText');
@@ -32,7 +33,8 @@ router.get('/', async (req, res, next) => {
     const withCounts = await Promise.all(
       list.map(async (c) => campaigns.sanitizeCampaign(c, await campaigns.getCounts(c.id)))
     );
-    res.json({ campaigns: withCounts });
+    // Nombre actual de las etapas del CRM usadas como audiencia (se guardan por id, no por nombre).
+    res.json({ campaigns: withCounts, segmentLabels: await crmSegments.labelsFor(req.auth.organizationId, list.flatMap((c) => c.tagFilter)) });
   } catch (err) {
     next(err);
   }
@@ -47,24 +49,21 @@ router.get('/groups', async (req, res, next) => {
   }
 });
 
-// Contactos + etiquetas (del contacto y del CRM/conversaciones) para armar la audiencia.
+// Contactos para armar la audiencia, con sus etiquetas y su lugar en el CRM: en qué etapa de cada tablero están
+// (crmSegments, calculado igual que el tablero) y sus otras etiquetas de conversación (crmTags).
 router.get('/audience', async (req, res, next) => {
   try {
     const organizationId = req.auth.organizationId;
-    const contacts = await prisma.contact.findMany({
-      where: { organizationId, phone: { not: null } },
-      select: {
-        id: true, name: true, phone: true, email: true, tags: true, createdAt: true,
-        conversations: { select: { tags: true } }
-      },
-      orderBy: { createdAt: 'desc' },
-      take: 5000
-    });
-    const rows = contacts.map(({ conversations, ...contact }) => ({
-      ...contact,
-      crmTags: Array.from(new Set(conversations.flatMap((c) => c.tags)))
-    }));
-    res.json({ contacts: rows });
+    const [contacts, crm] = await Promise.all([
+      prisma.contact.findMany({
+        where: { organizationId, phone: { not: null } },
+        select: { id: true, name: true, phone: true, email: true, tags: true, createdAt: true },
+        orderBy: { createdAt: 'desc' },
+        take: 5000
+      }),
+      crmSegments.overview(organizationId)
+    ]);
+    res.json({ contacts: contacts.map((contact) => ({ ...contact, ...crmSegments.presentContact(crm.byContact.get(contact.id)) })), segments: crm.segments });
   } catch (err) {
     next(err);
   }
@@ -139,19 +138,19 @@ async function campaignInput(req, data) {
     groupTargets = data.groupJids.map((jid) => ({ groupJid: jid, groupName: byId.get(jid).name }));
   }
 
-  const recipients = data.contactIds.length === 0 && data.tagFilter.length === 0 ? [] : await prisma.contact.findMany({
-    where: {
-      organizationId: req.auth.organizationId,
-      phone: { not: null },
-      OR: [
-        ...(data.contactIds.length > 0 ? [{ id: { in: data.contactIds } }] : []),
-        ...(data.tagFilter.length > 0
-          ? [{ tags: { hasSome: data.tagFilter } }, { conversations: { some: { tags: { hasSome: data.tagFilter } } } }]
-          : [])
-      ]
-    },
-    select: { id: true }
-  });
+  // La audiencia por etiquetas mezcla dos cosas: etiquetas de texto (del contacto o de sus conversaciones) y etapas
+  // del CRM ("crm:…"), que se resuelven con la misma cuenta que usa el tablero: quién está HOY en esa etapa.
+  const plainTags = data.tagFilter.filter((tag) => !crmSegments.isSegment(tag));
+  const stageContactIds = await crmSegments.contactIdsIn(req.auth.organizationId, data.tagFilter);
+  const pickedIds = [...new Set([...data.contactIds, ...stageContactIds])];
+  const recipients = [];
+  const seenRecipients = new Set();
+  const collect = async (where) => {
+    const rows = await prisma.contact.findMany({ where: { organizationId: req.auth.organizationId, phone: { not: null }, ...where }, select: { id: true } });
+    for (const row of rows) if (!seenRecipients.has(row.id)) { seenRecipients.add(row.id); recipients.push(row); }
+  };
+  for (let i = 0; i < pickedIds.length; i += 5000) await collect({ id: { in: pickedIds.slice(i, i + 5000) } });
+  if (plainTags.length > 0) await collect({ OR: [{ tags: { hasSome: plainTags } }, { conversations: { some: { tags: { hasSome: plainTags } } } }] });
   if (recipients.length === 0 && groupTargets.length === 0 && data.manualRecipients.length === 0) {
     throw new HttpError(400, 'Ningún contacto seleccionado tiene un teléfono registrado');
   }

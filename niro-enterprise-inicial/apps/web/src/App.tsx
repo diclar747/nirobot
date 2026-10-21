@@ -1,6 +1,7 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useEffect } from 'react';
 import { PwaExperience } from './components/PwaExperience';
-import { BrowserRouter, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { captureReferral } from './lib/referral';
 import { AuthProvider } from './context/AuthContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { AlertProvider } from './context/AlertContext';
@@ -10,6 +11,7 @@ import { Layout } from './components/Layout';
 import { Login } from './routes/Login';
 import { ChangePassword } from './routes/ChangePassword';
 import { Home } from './routes/Home';
+import { Landing } from './routes/Landing';
 
 // El resto de las páginas se cargan solo cuando se visitan (en vez de todas de una en el bundle
 // principal): así el primer login no descarga, por ejemplo, el editor de flujos de bot si el
@@ -19,6 +21,7 @@ const SuperadminOrganizations = lazy(() => import('./routes/SuperadminOrganizati
 const OrgUsers = lazy(() => import('./routes/OrgUsers').then((m) => ({ default: m.OrgUsers })));
 const OrgDepartments = lazy(() => import('./routes/OrgDepartments').then((m) => ({ default: m.OrgDepartments })));
 const OrgSettings = lazy(() => import('./routes/OrgSettings').then((m) => ({ default: m.OrgSettings })));
+const Conexiones = lazy(() => import('./routes/Conexiones').then((m) => ({ default: m.Conexiones })));
 const Inbox = lazy(() => import('./routes/Inbox').then((m) => ({ default: m.Inbox })));
 const CrmBoard = lazy(() => import('./routes/CrmBoard').then((m) => ({ default: m.CrmBoard })));
 const Campaigns = lazy(() => import('./routes/Campaigns').then((m) => ({ default: m.Campaigns })));
@@ -32,13 +35,27 @@ const ApiPortal = lazy(() => import('./routes/ApiPortal').then((m) => ({ default
 const AiAgents = lazy(() => import('./routes/AiAgents').then((m) => ({ default: m.AiAgents })));
 const BotFlow = lazy(() => import('./routes/BotFlow').then((m) => ({ default: m.BotFlow })));
 const CallCampaigns = lazy(() => import('./routes/CallCampaigns').then((m) => ({ default: m.CallCampaigns })));
+const MediaLibrary = lazy(() => import('./routes/MediaLibrary').then((m) => ({ default: m.MediaLibrary })));
 const StatusPosts = lazy(() => import('./routes/StatusPosts').then((m) => ({ default: m.StatusPosts })));
 const Billing = lazy(() => import('./routes/Billing').then((m) => ({ default: m.Billing })));
+const Billetera = lazy(() => import('./routes/Billetera').then((m) => ({ default: m.Billetera })));
+const WhatsAppOficial = lazy(() => import('./routes/WhatsAppOficial').then((m) => ({ default: m.WhatsAppOficial })));
 const Contacts = lazy(() => import('./routes/Contacts').then((m) => ({ default: m.Contacts })));
 const Groups = lazy(() => import('./routes/Groups').then((m) => ({ default: m.Groups })));
 const SuperadminPlans = lazy(() => import('./routes/SuperadminPlans').then((m) => ({ default: m.SuperadminPlans })));
 const FacebookPanel = lazy(() => import('./routes/FacebookPanel').then((m) => ({ default: m.FacebookPanel })));
+const ReferralLanding = lazy(() => import('./routes/ReferralLanding').then((m) => ({ default: m.ReferralLanding })));
+const Affiliates = lazy(() => import('./routes/Affiliates').then((m) => ({ default: m.Affiliates })));
+const SuperadminAffiliates = lazy(() => import('./routes/SuperadminAffiliates').then((m) => ({ default: m.SuperadminAffiliates })));
+const SuperadminDemos = lazy(() => import('./routes/SuperadminDemos').then((m) => ({ default: m.SuperadminDemos })));
 const SuperadminBilling = lazy(() => import('./routes/SuperadminBilling').then((m) => ({ default: m.SuperadminBilling })));
+
+// Cualquier enlace con ?ref=CODIGO (además de /r/CODIGO) guarda el socio que trajo al cliente.
+function ReferralFromQuery() {
+  const { search } = useLocation();
+  useEffect(() => { captureReferral(new URLSearchParams(search).get('ref')); }, [search]);
+  return null;
+}
 
 function RouteFallback() {
   return (
@@ -61,13 +78,18 @@ export function App() {
       <AlertProvider>
         <BrowserRouter>
           <PwaExperience />
+          <ReferralFromQuery />
           <AuthProvider>
           <OutcomeProvider>
           <Suspense fallback={<RouteFallback />}>
           <Routes>
-            <Route path="/" element={<Login />} />
-            <Route path="/landing" element={<Login />} />
+            <Route path="/" element={<Landing />} />
+            <Route path="/landing" element={<Landing />} />
             <Route path="/login" element={<Login />} />
+            <Route path="/r/:code" element={<ReferralLanding />} />
+            {/* Nombres viejos del programa (antes "afiliados"): siguen funcionando. */}
+            <Route path="/afiliados" element={<Navigate to="/socios" replace />} />
+            <Route path="/afiliados-admin" element={<Navigate to="/socios-admin" replace />} />
 
           <Route element={<ProtectedRoute />}>
             <Route path="/change-password" element={<ChangePassword />} />
@@ -79,11 +101,14 @@ export function App() {
               <Route element={<ProtectedRoute roles={['SUPERADMIN']} />}>
                 <Route path="/organizations" element={<SuperadminOrganizations />} />
                 <Route path="/clientes" element={<SuperadminBilling />} />
+                <Route path="/socios-admin" element={<SuperadminAffiliates />} />
                 <Route path="/planes" element={<SuperadminPlans />} />
+                <Route path="/demos" element={<SuperadminDemos />} />
               </Route>
 
               <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN', 'SUPERVISOR', 'AGENT']} />}>
                 <Route path="/inbox" element={<Inbox />} />
+                <Route path="/conexiones" element={<Conexiones />} />
               </Route>
 
               <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN', 'SUPERVISOR', 'AGENT']} permission="facebook" />}>
@@ -91,8 +116,13 @@ export function App() {
                 <Route path="/facebook-instagram/:section" element={<FacebookPanel />} />
               </Route>
 
+              <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN', 'SUPERVISOR', 'AGENT']} permission="mediaLibrary" />}>
+                <Route path="/imagenes" element={<MediaLibrary />} />
+              </Route>
+
               <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN']} />}>
                 <Route path="/billing" element={<Billing />} />
+                <Route path="/socios" element={<Affiliates />} />
               </Route>
 
               <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN', 'SUPERVISOR', 'AGENT']} permission="contacts" />}>
@@ -121,6 +151,10 @@ export function App() {
 
               <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN', 'SUPERVISOR']} permission="sms" />}>
                 <Route path="/sms" element={<Sms />} />
+              </Route>
+              <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN', 'SUPERVISOR']} />} >
+                <Route path="/billetera" element={<Billetera />} />
+                <Route path="/whatsapp-oficial" element={<WhatsAppOficial />} />
               </Route>
 
               <Route element={<ProtectedRoute roles={['SUPERADMIN']} />}>

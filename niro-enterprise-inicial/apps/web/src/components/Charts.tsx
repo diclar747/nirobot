@@ -14,9 +14,22 @@ const niceMax = (max: number) => {
   return Math.ceil(max / magnitude) * magnitude;
 };
 
-/** Evolución en el tiempo: una o dos series, con área degradada, guía vertical y globo al pasar el mouse. */
-export function TimeSeriesChart({ series, height = 230, formatValue = (v: number) => v.toLocaleString('es') }: {
+/** Columna con la punta redondeada (4 px) y la base recta, apoyada en la línea de cero. */
+function columnPath(x: number, y: number, width: number, height: number) {
+  const r = Math.min(4, width / 2, height);
+  return `M${x},${y + height} V${y + r} Q${x},${y} ${x + r},${y} H${x + width - r} Q${x + width},${y} ${x + width},${y + r} V${y + height} Z`;
+}
+
+/**
+ * Evolución en el tiempo: una o dos series, con guía vertical y globo al pasar el mouse.
+ * Por defecto dibuja líneas con área (una medida continua). Con `bars` dibuja columnas: es la forma para
+ * totales sueltos por día, semana o mes (ventas, altas), donde una línea sugeriría continuidad entre puntos.
+ */
+export function TimeSeriesChart({ series, height = 230, formatValue = (v: number) => v.toLocaleString('es'), formatAxis, bars = false }: {
   series: Serie[]; height?: number; formatValue?: (value: number) => string;
+  /** Texto corto para el eje (p. ej. «150 mil»); el globo sigue mostrando el valor exacto con formatValue. */
+  formatAxis?: (value: number) => string;
+  bars?: boolean;
 }) {
   const id = useId().replace(/:/g, '');
   const [hover, setHover] = useState<number | null>(null);
@@ -26,9 +39,16 @@ export function TimeSeriesChart({ series, height = 230, formatValue = (v: number
   const innerH = height - pad.top - pad.bottom;
   const length = series[0]?.points.length || 0;
   const max = niceMax(Math.max(1, ...series.flatMap((s) => s.points.map((p) => p.value))));
-  const x = (index: number) => pad.left + (length <= 1 ? innerW / 2 : (index / (length - 1)) * innerW);
+  // Columnas: cada período ocupa una franja y el punto es su centro. Líneas: de borde a borde.
+  const band = innerW / Math.max(1, length);
+  const x = (index: number) => (bars ? pad.left + band * (index + 0.5) : pad.left + (length <= 1 ? innerW / 2 : (index / (length - 1)) * innerW));
   const y = (value: number) => pad.top + innerH - (value / max) * innerH;
-  const ticks = [0, 0.25, 0.5, 0.75, 1].map((ratio) => Math.round(max * ratio));
+  // Cantidades chicas: una marca por unidad (con cuartos, 5 daría 0·1·3·4·5).
+  const ticks = max === 5 ? [0, 1, 2, 3, 4, 5] : [0, 0.25, 0.5, 0.75, 1].map((ratio) => Math.round(max * ratio));
+  // Como mucho 24 px por columna, con 2 px de aire entre las de un mismo período.
+  const gap = 2;
+  const barWidth = Math.max(2, Math.min(24, (band - 6 - gap * (series.length - 1)) / series.length));
+  const groupWidth = barWidth * series.length + gap * (series.length - 1);
   const labelEvery = Math.max(1, Math.ceil(length / 7));
 
   if (length === 0) return <p className="viz-empty">Sin datos en este período.</p>;
@@ -40,7 +60,7 @@ export function TimeSeriesChart({ series, height = 230, formatValue = (v: number
         onMouseMove={(event) => {
           const box = event.currentTarget.getBoundingClientRect();
           const ratio = ((event.clientX - box.left) / box.width) * width;
-          const index = Math.round(((ratio - pad.left) / innerW) * (length - 1));
+          const index = bars ? Math.floor((ratio - pad.left) / band) : Math.round(((ratio - pad.left) / innerW) * (length - 1));
           setHover(Math.max(0, Math.min(length - 1, index)));
         }}>
         <defs>
@@ -55,7 +75,7 @@ export function TimeSeriesChart({ series, height = 230, formatValue = (v: number
         {ticks.map((tick) => (
           <g key={tick}>
             <line className="viz-grid" x1={pad.left} x2={width - pad.right} y1={y(tick)} y2={y(tick)} />
-            <text className="viz-axis" x={pad.left - 8} y={y(tick) + 4} textAnchor="end">{formatValue(tick)}</text>
+            <text className="viz-axis" x={pad.left - 8} y={y(tick) + 4} textAnchor="end">{(formatAxis || formatValue)(tick)}</text>
           </g>
         ))}
 
@@ -63,7 +83,17 @@ export function TimeSeriesChart({ series, height = 230, formatValue = (v: number
           <text key={point.label} className="viz-axis" x={x(index)} y={height - 8} textAnchor="middle">{point.label}</text>
         ))}
 
-        {series.map((serie, index) => {
+        {bars && hover !== null && <rect className="viz-band" x={pad.left + band * hover} y={pad.top} width={band} height={innerH} />}
+        {bars && series.map((serie, index) => (
+          <g key={serie.name}>
+            {serie.points.map((point, i) => point.value > 0 && (
+              <path key={i} d={columnPath(x(i) - groupWidth / 2 + index * (barWidth + gap), y(point.value), barWidth, pad.top + innerH - y(point.value))}
+                fill={serie.color} opacity={hover === null || hover === i ? 1 : 0.55} />
+            ))}
+          </g>
+        ))}
+
+        {!bars && series.map((serie, index) => {
           const line = serie.points.map((point, i) => `${i === 0 ? 'M' : 'L'}${x(i)},${y(point.value)}`).join(' ');
           const area = `${line} L${x(length - 1)},${pad.top + innerH} L${x(0)},${pad.top + innerH} Z`;
           return (
@@ -74,7 +104,7 @@ export function TimeSeriesChart({ series, height = 230, formatValue = (v: number
           );
         })}
 
-        {hover !== null && (
+        {!bars && hover !== null && (
           <g>
             <line className="viz-crosshair" x1={x(hover)} x2={x(hover)} y1={pad.top} y2={pad.top + innerH} />
             {series.map((serie) => (

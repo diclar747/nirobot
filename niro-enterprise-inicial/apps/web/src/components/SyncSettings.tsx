@@ -4,6 +4,8 @@ import { getSocket } from '../lib/socket';
 import { getPushStatus, subscribeToPush, unsubscribeFromPush, type PushSupport } from '../lib/push';
 import { playMessageSound } from '../lib/sounds';
 import { useNotifications } from '../context/NotificationsContext';
+import { useAuth } from '../context/AuthContext';
+import { Link } from 'react-router-dom';
 import { Modal } from './Modal';
 import { Ui } from './Ui';
 import '../styles/sync-settings.css';
@@ -42,6 +44,8 @@ function Switch({ checked, onChange, disabled, label }: { checked: boolean; onCh
 /** Configuración → Notificaciones y sincronización con WhatsApp. Todo viene apagado; el usuario decide qué se importa. */
 export function SyncSettings() {
   const { prefs, updatePrefs } = useNotifications();
+  const { user } = useAuth();
+  const hasFacebook = Boolean(user?.organization?.services?.facebook);
   const [state, setState] = useState<State | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -68,8 +72,8 @@ export function SyncSettings() {
     setBusy(true); setError(null);
     try {
       setState(await apiPatch<State>('/api/org/sync', { [type]: enabled }));
-      if (enabled && CARDS[type].canRun) flash('La función fue activada. ¿Querés iniciar la descarga ahora? Usá “Descargar ahora”.');
-      else if (enabled) flash('Activado. Niro guardará esta información cuando WhatsApp la entregue.');
+      if (enabled && CARDS[type].canRun) flash('Activado. La descarga empezó sola, en segundo plano y de a poco: podés seguir trabajando.');
+      else if (enabled) flash('Activado. Niro guardará esta información cuando WhatsApp la entregue, sin avisos ni sonidos.');
     } catch (err) { setError(err instanceof ApiError ? err.message : 'No se pudo guardar'); }
     finally { setBusy(false); setConfirm(null); }
   }
@@ -135,7 +139,7 @@ export function SyncSettings() {
 
       <div className="card sync-block">
         <h3>Importar información desde WhatsApp</h3>
-        <p className="muted sync-note">Niro descargará toda la información que WhatsApp tenga disponible para dispositivos vinculados. Algunos mensajes antiguos, contactos, avatares o estados pueden no estar disponibles.</p>
+        <p className="muted sync-note">Al activar una opción, la descarga empieza sola, en segundo plano y de a poco: no avisa, no suena y no frena los mensajes nuevos. Niro trae lo que WhatsApp tenga disponible para dispositivos vinculados; algunos mensajes antiguos, contactos, fotos o estados pueden no estar.</p>
         {!state ? <div className="muted">Cargando…</div> : !state.connected && <div className="alert">WhatsApp no está conectado: las descargas se habilitan al conectar el número.</div>}
         <div className="sync-grid">
           {state && ORDER.map((type) => {
@@ -175,6 +179,17 @@ export function SyncSettings() {
           })}
         </div>
       </div>
+
+      {hasFacebook && (
+        <div className="card sync-block">
+          <h3>Facebook e Instagram</h3>
+          <div className="sync-row">
+            <span className="sync-ico"><Ui name="globe" size={18} /></span>
+            <div className="sync-row-text"><b>Qué se descarga de tus cuentas</b><small>Funciona igual: nada se descarga si no lo marcás. Se elige en el panel de Facebook e Instagram (perfil, páginas, grupos, notificaciones, chats, historial de mensajes y de publicaciones), y se puede detener en cualquier momento.</small></div>
+            <Link className="btn secondary small" to="/facebook-instagram/datos">Abrir</Link>
+          </div>
+        </div>
+      )}
 
       {confirm && confirmItem && (
         <Modal title={confirm.kind === 'delete' ? 'Eliminar datos importados' : confirm.kind === 'enable' ? confirmItem.title : 'Cancelar sincronización'} onClose={() => setConfirm(null)}>

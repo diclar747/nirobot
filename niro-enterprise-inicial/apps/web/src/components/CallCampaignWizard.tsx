@@ -4,12 +4,14 @@ import { useAuth } from '../context/AuthContext';
 import { Modal } from './Modal';
 import { Ui } from './Ui';
 import { CRM_STAGES as CRM_STAGE_DEFS, type CrmStage } from '../lib/crmStage';
+import { SegmentChips } from './crm/SegmentChips';
+import { stageNames, type CrmSegment } from './crm/segments';
 import { ContactAvatar } from '../routes/Contacts';
 import type { CallAccount, CallAudio, CallCampaign, Department, OrgUser } from '../types';
 
 interface AudContact {
   id: string; name: string | null; phone: string | null; email: string | null; avatarUrl: string | null;
-  tags: string[]; crmTags: string[]; callConsentStatus: string | null; callOptedOutAt: string | null;
+  tags: string[]; crmTags: string[]; crmSegments?: string[]; callConsentStatus: string | null; callOptedOutAt: string | null;
 }
 
 const STEPS = [
@@ -49,7 +51,6 @@ const DEFAULT_OPTIONS: SurveyOption[] = [
   { key: '3', label: 'Contactarme más adelante', action: 'FOLLOW_UP', replyMessage: '¡Perfecto! Te contactaremos más adelante. Muchas gracias por tu interés.' }
 ];
 
-const CRM_STAGES = ['Abiertas', 'Pendientes', 'Clientes', 'Interesados', 'Cerradas'];
 const isAllowed = (c: AudContact) => c.callConsentStatus === 'GRANTED' && !c.callOptedOutAt;
 const formatPhone = (p: string | null) => (p ? (/^\d{8,}$/.test(p) ? `+${p}` : p) : 'Sin teléfono');
 
@@ -78,6 +79,9 @@ export function CallCampaignWizard({ accounts, audios, onClose, onCreated, mode 
   });
   const [startNow, setStartNow] = useState(false);
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [segments, setSegments] = useState<CrmSegment[]>([]);
+  // Elegido por etiqueta propia, por etiqueta de sus conversaciones o por la etapa del CRM en la que está hoy.
+  const pickedByTag = (c: AudContact) => c.tags.some((t) => selectedTags.includes(t)) || c.crmTags.some((t) => selectedTags.includes(t)) || (c.crmSegments || []).some((id) => selectedTags.includes(id));
   const [attest, setAttest] = useState(false);
   const [consentSource, setConsentSource] = useState('Clientes que aceptaron ser llamados');
   const [granting, setGranting] = useState(false);
@@ -120,7 +124,11 @@ export function CallCampaignWizard({ accounts, audios, onClose, onCreated, mode 
 
   async function loadContacts() {
     setLoading(true);
-    try { setContacts((await apiGet<{ contacts: AudContact[] }>('/api/org/wa-calls/audience')).contacts); }
+    try {
+      const data = await apiGet<{ contacts: AudContact[]; segments?: CrmSegment[] }>('/api/org/wa-calls/audience');
+      setSegments(data.segments || []);
+      setContacts(data.contacts);
+    }
     catch (err) { setError(err instanceof ApiError ? err.message : 'No se pudieron cargar los contactos'); }
     finally { setLoading(false); }
   }
@@ -129,8 +137,7 @@ export function CallCampaignWizard({ accounts, audios, onClose, onCreated, mode 
   const crmTagList = useMemo(() => {
     const counts = new Map<string, number>();
     contacts.forEach((c) => c.crmTags.forEach((t) => counts.set(t, (counts.get(t) || 0) + 1)));
-    const order = (t: string) => { const i = CRM_STAGES.indexOf(t); return i < 0 ? 99 : i; };
-    return Array.from(counts, ([tag, count]) => ({ tag, count })).sort((a, b) => order(a.tag) - order(b.tag) || a.tag.localeCompare(b.tag));
+    return Array.from(counts, ([tag, count]) => ({ tag, count })).sort((a, b) => a.tag.localeCompare(b.tag));
   }, [contacts]);
   const contactTagList = useMemo(() => {
     const counts = new Map<string, number>();
@@ -141,12 +148,13 @@ export function CallCampaignWizard({ accounts, audios, onClose, onCreated, mode 
   const visible = useMemo(() => {
     const q = search.trim().toLowerCase();
     return contacts
-      .filter((c) => (!onlyNamed || c.name?.trim()) && (!onlyAllowed || isAllowed(c)) && (!q || `${c.name || ''} ${c.phone || ''} ${c.tags.join(' ')} ${c.crmTags.join(' ')}`.toLowerCase().includes(q)))
+      .filter((c) => (!onlyNamed || c.name?.trim()) && (!onlyAllowed || isAllowed(c)) && (!q || `${c.name || ''} ${c.phone || ''} ${c.tags.join(' ')} ${c.crmTags.join(' ')} ${stageNames(c.crmSegments, segments).join(' ')}`.toLowerCase().includes(q)))
       .sort((a, b) => Number(Boolean(b.name?.trim())) - Number(Boolean(a.name?.trim())) || (a.name || '').localeCompare(b.name || ''))
       .slice(0, 300);
-  }, [contacts, search, onlyNamed, onlyAllowed]);
+  }, [contacts, search, onlyNamed, onlyAllowed, segments]);
 
-  const audience = useMemo(() => contacts.filter((c) => c.phone && (selectedIds.includes(c.id) || c.tags.some((t) => selectedTags.includes(t)) || c.crmTags.some((t) => selectedTags.includes(t)))), [contacts, selectedIds, selectedTags]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const audience = useMemo(() => contacts.filter((c) => c.phone && (selectedIds.includes(c.id) || pickedByTag(c))), [contacts, selectedIds, selectedTags]);
   const callable = audience.filter(isAllowed);
   const pendingConsent = audience.filter((c) => !c.callOptedOutAt && c.callConsentStatus !== 'GRANTED');
   const optedOut = audience.filter((c) => c.callOptedOutAt);
@@ -285,20 +293,21 @@ export function CallCampaignWizard({ accounts, audios, onClose, onCreated, mode 
               <label className="campaign-only-named"><input type="checkbox" checked={onlyAllowed} onChange={(e) => setOnlyAllowed(e.target.checked)} /> Solo autorizados</label>
               <button type="button" className="btn secondary small campaign-sync-button" onClick={loadContacts} disabled={loading}><Ui name="refresh" size={14} /> Actualizar</button>
             </div>
-            <div className="campaign-tag-group"><span className="campaign-tag-group-label">Etapas del CRM</span><div className="campaign-tags">
+            <SegmentChips segments={segments} contacts={contacts} selected={selectedTags} onToggle={toggleTag} loading={loading} />
+            {crmTagList.length > 0 && <div className="campaign-tag-group"><span className="campaign-tag-group-label">Etiquetas de conversaciones</span><div className="campaign-tags">
               {crmTagList.map(({ tag, count }) => <button type="button" key={`crm-${tag}`} className={`campaign-tag crm ${selectedTags.includes(tag) ? 'active' : ''}`} onClick={() => toggleTag(tag)}><Ui name="tag" size={13} /> {tag} <em>{count}</em></button>)}
-              {crmTagList.length === 0 && !loading && <span className="campaign-field-hint">Todavía no hay conversaciones con etapa en el CRM.</span>}
-            </div></div>
+            </div></div>}
             {contactTagList.length > 0 && <div className="campaign-tag-group"><span className="campaign-tag-group-label">Etiquetas de contactos</span><div className="campaign-tags">{contactTagList.map(({ tag, count }) => <button type="button" key={`t-${tag}`} className={`campaign-tag ${selectedTags.includes(tag) ? 'active' : ''}`} onClick={() => toggleTag(tag)}># {tag} <em>{count}</em></button>)}</div></div>}
             <div className="campaign-contact-picker">
               {loading ? <div className="campaign-picker-loading">Cargando contactos…</div> : visible.length === 0 ? <div className="campaign-picker-loading">{contacts.length === 0 ? 'No hay contactos con teléfono. Sincronizá tu teléfono en Contactos.' : 'No hay contactos con esa búsqueda.'}</div> : visible.map((c) => {
-                const picked = selectedIds.includes(c.id) || c.tags.some((t) => selectedTags.includes(t)) || c.crmTags.some((t) => selectedTags.includes(t));
+                const picked = selectedIds.includes(c.id) || pickedByTag(c);
+                const where = stageNames(c.crmSegments, segments)[0] || c.crmTags[0];
                 const st = c.callOptedOutAt ? { label: 'Excluido', cls: 'bad' } : c.callConsentStatus === 'GRANTED' ? { label: 'Autorizado', cls: 'ok' } : { label: 'Sin consentimiento', cls: 'warn' };
                 return (
                   <button type="button" key={c.id} className={`campaign-contact-row ${picked ? 'selected' : ''}`} onClick={() => toggleId(c.id)} disabled={Boolean(c.callOptedOutAt)}>
                     <span className="campaign-check">{picked ? <Ui name="check" size={12} /> : ''}</span>
                     <ContactAvatar contact={c} size={36} />
-                    <span className="campaign-contact-name"><b>{c.name?.trim() || formatPhone(c.phone)}</b><small>{c.name?.trim() ? formatPhone(c.phone) : 'Sin nombre guardado'}{c.crmTags[0] ? ` · ${c.crmTags[0]}` : ''}</small></span>
+                    <span className="campaign-contact-name"><b>{c.name?.trim() || formatPhone(c.phone)}</b><small>{c.name?.trim() ? formatPhone(c.phone) : 'Sin nombre guardado'}{where ? ` · ${where}` : ''}</small></span>
                     <span className={`cc-badge ${st.cls}`}>{st.label}</span>
                   </button>);
               })}
@@ -349,8 +358,8 @@ export function CallCampaignWizard({ accounts, audios, onClose, onCreated, mode 
                         <select className="input" value={o.action} onChange={(e) => setOptions((cur) => cur.map((x, j) => (j === i ? { ...x, action: e.target.value as SurveyAction } : x)))}>{ACTIONS.map((a) => <option key={a.key} value={a.key}>{a.label}</option>)}</select></label>
                       <label><span>Enviar al embudo de ventas (CRM)</span>
                         <select className="input" value={o.crmStage || ''} onChange={(e) => setOptions((cur) => cur.map((x, j) => (j === i ? { ...x, crmStage: e.target.value as CrmStage | '' } : x)))}>
-                          <option value="">{o.action === 'INTERESTED' ? 'Interesados (por defecto)' : 'No mover'}</option>
-                          {CRM_STAGE_DEFS.map((s) => <option key={s.key} value={s.key}>{s.label}</option>)}
+                          <option value="">{o.action === 'INTERESTED' ? `${segments.find((x) => x.kind === 'funnel' && x.systemKey === 'interesados')?.stageName || 'Interesados'} (por defecto)` : 'No mover'}</option>
+                          {CRM_STAGE_DEFS.map((s) => <option key={s.key} value={s.key}>{segments.find((x) => x.kind === 'funnel' && x.systemKey === s.key)?.stageName || s.label}</option>)}
                         </select></label>
                       <label><span>Respuesta automática por WhatsApp</span>
                         <textarea className="input" rows={2} maxLength={1000} value={o.replyMessage} onChange={(e) => setOptions((cur) => cur.map((x, j) => (j === i ? { ...x, replyMessage: e.target.value } : x)))} placeholder="Si lo dejás vacío se usa un mensaje de agradecimiento por defecto." /></label>

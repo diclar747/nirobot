@@ -34,7 +34,7 @@ router.get('/status', async (req, res, next) => {
 router.get('/plans', requireRole('OWNER', 'ADMIN'), async (_req, res, next) => {
   try {
     const plans = await prisma.plan.findMany({ where: { active: true }, orderBy: [{ sortOrder: 'asc' }, { priceGs: 'asc' }] });
-    res.json({ plans: plans.map((p) => ({ id: p.id, name: p.name, description: p.description, priceGs: p.priceGs, maxAgents: p.maxAgents, features: p.features, popular: p.popular })) });
+    res.json({ plans: plans.map((p) => ({ id: p.id, name: p.name, description: p.description, priceGs: p.priceGs, maxAgents: p.maxAgents, maxLines: p.maxLines, modules: p.modules, features: p.features, popular: p.popular })) });
   } catch (err) { next(err); }
 });
 
@@ -127,6 +127,32 @@ webhook.post('/winsap-sms', async (req, res) => {
     res.json({ ok: true });
   } catch (err) {
     console.error('[sms] webhook de pago error', err);
+    res.status(500).json({ error: 'Error procesando el webhook' });
+  }
+});
+
+// Pago de una recarga de billetera (mismo procesador Winsap): acredita el saldo en ₲ apenas se confirma el pago.
+webhook.post('/winsap-wallet', async (req, res) => {
+  try {
+    const wallet = require('../lib/wallet');
+    const signed = billing.verifySignature(req.rawBody, req.get('x-winsap-signature'));
+    if (req.get('x-winsap-signature') && !signed) return res.status(401).json({ error: 'Firma inválida' });
+    const ref = billing.pickReference(req.body);
+    const topup = await wallet.findTopup(ref);
+    if (!topup) { console.warn('[wallet] webhook de pago sin recarga asociada', JSON.stringify(req.body).slice(0, 300)); return res.status(202).json({ ok: true }); }
+    if (topup.status === 'paid') return res.json({ ok: true });
+    const event = String(req.body?.event || '');
+    const looksPaid = !event || event === 'payment.paid' || ref.status === 'paid';
+    if (!looksPaid) return res.json({ ok: true });
+    if (signed) {
+      await wallet.activateTopup(topup, { winsapPaymentId: ref.paymentId != null ? String(ref.paymentId) : null, paymentMethod: ref.method, raw: req.body });
+    } else {
+      // Sin firma válida no se acredita a ciegas: se confirma contra la API de Winsap.
+      await wallet.syncPendingTopups(topup.organizationId);
+    }
+    res.json({ ok: true });
+  } catch (err) {
+    console.error('[wallet] webhook de pago error', err);
     res.status(500).json({ error: 'Error procesando el webhook' });
   }
 });

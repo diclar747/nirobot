@@ -10,7 +10,8 @@ const KINDS = {
   TRANSCRIPTION: 'transcription',
   SPEECH: 'speech',
   VISION: 'vision',
-  DOCUMENT: 'document'
+  DOCUMENT: 'document',
+  IMAGE: 'image'
 };
 
 const KIND_LABEL = {
@@ -19,7 +20,8 @@ const KIND_LABEL = {
   agent_chat: 'Chat con agentes',
   transcription: 'Transcripción de audio',
   vision: 'Lectura de imágenes/facturas',
-  document: 'Análisis de documentos'
+  document: 'Análisis de documentos',
+  image: 'Imágenes generadas'
 };
 
 /** Nunca debe romper el flujo que la llamó: registrar el uso es best-effort. */

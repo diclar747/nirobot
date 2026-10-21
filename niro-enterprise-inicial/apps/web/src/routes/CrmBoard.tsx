@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, FormEvent } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { DndContext, DragOverlay, PointerSensor, useDraggable, useDroppable, useSensor, useSensors, type DragEndEvent, type DragStartEvent } from '@dnd-kit/core';
 import { apiGet, apiPatch, apiPost, ApiError } from '../lib/api';
@@ -11,9 +11,40 @@ import { IconLayers } from '../components/icons';
 import type { Conversation, OrgUser, Department, Message } from '../types';
 import { Ui } from '../components/Ui';
 import { useOutcome } from '../context/OutcomeContext';
+import { useAlerts } from '../context/AlertContext';
+import { CustomBoard } from '../components/crm/CustomBoard';
+import { AddCardModal, ArchivedModal, BoardSettingsModal, BulkMoveModal, CleanBoardModal, NewBoardModal } from '../components/crm/BoardModals';
+import { StageSettingsModal } from '../components/crm/StageSettingsModal';
+import { NotificationHistory } from '../components/crm/NotificationHistory';
+import { FlagChip, StageHeader } from '../components/crm/StageHeader';
+import { flagKey, useNotificationFlags } from '../components/crm/useFlags';
+import { describeNotification, newMoveId, type Board, type BoardStage, type BoardsResponse, type NotificationFlag, type NotificationSetup, type StageNotification } from '../components/crm/types';
+import '../styles/crm-boards.css';
+
+type Dialog = { kind: 'new' | 'settings' | 'clean' | 'archived' | 'add' } | { kind: 'stage' | 'bulk'; stage: BoardStage };
+type PatchResult = { conversation: Conversation; crmNotification?: StageNotification | null } | null;
+
+const SELECTED_KEY = 'niro.crm.board';
+const MOVE_FAILED = 'No se pudo guardar el cambio de etapa. La tarjeta volvió a donde estaba y no se envió ningún aviso.';
+// Mientras los tableros cargan (o si el servidor no los entrega), el embudo se dibuja con sus cinco etapas de siempre.
+const FALLBACK_STAGES: BoardStage[] = CRM_STAGES.map((stage, index) => ({
+  id: stage.key, name: stage.label, color: stage.color, position: index, systemKey: stage.key, notifyEnabled: false, notifyOnce: false, messageTemplate: '', cards: 0
+}));
+
+/** Estado de los avisos de un tablero, en una línea: los tres interruptores (general, tablero, etapa) y la cuenta que envía. */
+function notifyState(board: Board, setup: NotificationSetup): { tone: 'on' | 'off' | 'warn'; label: string; hint: string } {
+  const stages = board.stages.filter((stage) => stage.notifyEnabled).length;
+  if (!setup.enabled) return { tone: 'off', label: 'Notificaciones del CRM apagadas', hint: 'Se activan en Configuración → «Activar notificaciones del CRM».' };
+  if (!board.notifyEnabled) return { tone: 'off', label: 'Avisos de este tablero apagados', hint: 'Se activan en los ajustes del tablero.' };
+  if (!stages) return { tone: 'off', label: 'Ninguna etapa avisa todavía', hint: 'Abrí el engranaje de una etapa para escribir su mensaje y activarlo.' };
+  const label = `${stages} etapa${stages === 1 ? ' avisa' : 's avisan'} al contacto`;
+  if (!setup.account.connected) return { tone: 'warn', label: `${label} · WhatsApp desconectado`, hint: 'Los avisos quedan pendientes hasta que WhatsApp vuelva a conectarse.' };
+  return { tone: 'on', label, hint: `Se envían por WhatsApp desde ${setup.account.phone || 'la cuenta conectada'}.` };
+}
 
 export function CrmBoard() {
   const navigate = useNavigate();
+  const { notify } = useAlerts();
   const [conversations, setConversations] = useState<Conversation[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -21,8 +52,29 @@ export function CrmBoard() {
   const [moving, setMoving] = useState<string | null>(null);
   const { patchConversation } = useOutcome();
   const [selectedForDetail, setSelectedForDetail] = useState<Conversation | null>(null);
+  const [crm, setCrm] = useState<BoardsResponse | null>(null);
+  const [boardId, setBoardId] = useState<string | null>(() => { try { return localStorage.getItem(SELECTED_KEY); } catch { return null; } });
+  const [dialog, setDialog] = useState<Dialog | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+  // Totales reales de cada columna del embudo: las tarjetas se cargan por páginas, el número no.
+  const [counts, setCounts] = useState<Record<string, number> | null>(null);
+  const [loadingMore, setLoadingMore] = useState<string | null>(null);
 
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 6 } }));
+
+  const funnel = crm?.boards.find((item) => item.kind === 'funnel') || null;
+  const board = crm?.boards.find((item) => item.id === boardId) || funnel;
+  const isFunnel = !board || board.kind === 'funnel';
+  const canManage = Boolean(crm?.canManage);
+  const setup = crm?.notifications || null;
+  const funnelId = useRef<string | null>(null);
+  funnelId.current = funnel?.id || null;
+  const flags = useNotificationFlags(funnel?.id || null);
+
+  const selectBoard = (id: string) => {
+    setBoardId(id);
+    try { localStorage.setItem(SELECTED_KEY, id); } catch { /* sin almacenamiento: se recuerda solo en esta visita */ }
+  };
 
   const upsertConversation = useCallback((conversation: Conversation) => {
     setConversations((prev) => {
@@ -32,42 +84,71 @@ export function CrmBoard() {
     setSelectedForDetail((prev) => (prev?.id === conversation.id ? conversation : prev));
   }, []);
 
-  useEffect(() => {
-    setLoading(true);
-    setError(null);
-    apiGet<{ conversations: Conversation[] }>('/api/org/conversations')
-      .then((data) => setConversations(data.conversations))
-      .catch((err) => setError(err instanceof ApiError ? err.message : 'No se pudo cargar el tablero'))
+  const loadBoards = useCallback(() => apiGet<BoardsResponse>('/api/org/crm/boards').then(setCrm).catch(() => {}), []);
+  // El embudo trae el total real de cada etapa y sus tarjetas más recientes (el resto, con «Ver más»).
+  const loadConversations = useCallback((quiet = false) => {
+    if (!quiet) { setLoading(true); setError(null); }
+    return apiGet<{ conversations: Conversation[]; counts: Record<string, number> }>('/api/org/crm/funnel')
+      .then((data) => { setConversations(data.conversations); setCounts(data.counts); })
+      .catch((err) => { if (!quiet) setError(err instanceof ApiError ? err.message : 'No se pudo cargar el tablero'); })
       .finally(() => setLoading(false));
   }, []);
+  const countsTimer = useRef<number | undefined>(undefined);
+  const refreshCounts = useCallback(() => {
+    window.clearTimeout(countsTimer.current);
+    countsTimer.current = window.setTimeout(() => {
+      apiGet<{ counts: Record<string, number> }>('/api/org/crm/funnel/counts').then((data) => setCounts(data.counts)).catch(() => {});
+    }, 700);
+  }, []);
+  useEffect(() => () => window.clearTimeout(countsTimer.current), []);
+
+  useEffect(() => { loadBoards(); loadConversations(); }, [loadBoards, loadConversations]);
 
   useEffect(() => {
     const socket = getSocket();
-    const onNew = ({ conversation }: { conversation: Conversation }) => upsertConversation(conversation);
-    const onUpdated = ({ conversation }: { conversation: Conversation }) => upsertConversation(conversation);
+    const onNew = ({ conversation }: { conversation: Conversation }) => { upsertConversation(conversation); refreshCounts(); };
+    const onUpdated = ({ conversation }: { conversation: Conversation }) => { upsertConversation(conversation); refreshCounts(); };
+    // Otro usuario movió, limpió o restauró: se actualizan los contadores y, si fue en el embudo, sus tarjetas.
+    let timer: number | undefined;
+    const onCard = (event: { boardId: string; cardId: string | null }) => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(loadBoards, 400);
+      if (!event.cardId && event.boardId === funnelId.current) loadConversations(true);
+    };
     socket.on('conversation:new', onNew);
     socket.on('conversation:updated', onUpdated);
+    socket.on('crm:card', onCard);
     return () => {
+      window.clearTimeout(timer);
       socket.off('conversation:new', onNew);
       socket.off('conversation:updated', onUpdated);
+      socket.off('crm:card', onCard);
     };
-  }, [upsertConversation]);
+  }, [upsertConversation, loadBoards, loadConversations, refreshCounts]);
+
+  // Las conversaciones archivadas con «Limpiar tablero» no se dibujan (siguen intactas en la bandeja).
+  const visible = useMemo(() => conversations.filter((c) => !c.crmArchivedAt), [conversations]);
+
+  const funnelStages = useMemo(() => {
+    const server = CRM_STAGES.map((item) => funnel?.stages.find((stage) => stage.systemKey === item.key)).filter(Boolean) as BoardStage[];
+    return server.length === CRM_STAGES.length ? server : FALLBACK_STAGES;
+  }, [funnel]);
 
   const columns = useMemo(() => {
     const byStage = new Map<CrmStage, Conversation[]>(CRM_STAGES.map((s) => [s.key, []]));
-    for (const c of conversations) {
+    for (const c of visible) {
       byStage.get(deriveStage(c))!.push(c);
     }
     for (const list of byStage.values()) {
       list.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     }
     return byStage;
-  }, [conversations]);
+  }, [visible]);
 
-  const activeConversation = conversations.find((c) => c.id === activeId) || null;
+  const activeConversation = visible.find((c) => c.id === activeId) || null;
 
   async function moveToStage(conversation: Conversation, stage: CrmStage) {
-    if (deriveStage(conversation) === stage) return;
+    if (deriveStage(conversation) === stage) return; // misma columna: no se guarda ni se avisa
     setMoving(conversation.id);
     const nextTags = tagsForStage(conversation.tags, stage);
     const nextStatus = statusForStage(stage);
@@ -75,15 +156,38 @@ export function CrmBoard() {
     const closing = Boolean(nextStatus && ['RESOLVED', 'CLOSED'].includes(nextStatus) && !['RESOLVED', 'CLOSED'].includes(conversation.status));
     if (!closing) upsertConversation({ ...conversation, tags: nextTags, status: nextStatus || conversation.status });
     try {
-      const res = await patchConversation(conversation, { tags: nextTags, ...(nextStatus ? { status: nextStatus } : {}) });
-      if (res) upsertConversation(res.conversation);
+      // crmMoveId identifica este gesto: el servidor guarda primero y recién después encola el aviso de la etapa (una sola vez).
+      const res = await patchConversation(conversation, { tags: nextTags, ...(nextStatus ? { status: nextStatus } : {}), crmMoveId: newMoveId() }) as PatchResult;
+      if (res) {
+        upsertConversation(res.conversation);
+        const outcome = describeNotification(res.crmNotification);
+        if (outcome) notify(outcome.message, { tone: outcome.tone });
+      }
     } catch (err) {
-      console.error(err);
       if (!closing) upsertConversation(conversation);
+      notify(err instanceof ApiError ? err.message : MOVE_FAILED, { tone: 'error' });
     } finally {
       setMoving(null);
+      refreshCounts();
     }
   }
+
+  // «Ver más» de una columna: trae la página siguiente de esa etapa (sin repetir las que ya están).
+  async function loadMore(stage: CrmStage) {
+    setLoadingMore(stage);
+    try {
+      const have = columns.get(stage)?.length || 0;
+      const data = await apiGet<{ conversations: Conversation[] }>(`/api/org/crm/funnel/${stage}?skip=${have}`);
+      setConversations((prev) => { const known = new Set(prev.map((c) => c.id)); return [...prev, ...data.conversations.filter((c) => !known.has(c.id))]; });
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'No se pudieron cargar más tarjetas', { tone: 'error' });
+    } finally {
+      setLoadingMore(null);
+    }
+  }
+  // Total de una columna: el del servidor, nunca menor que lo que ya se ve (un movimiento recién hecho).
+  const totalOf = (stage: CrmStage) => Math.max(counts?.[stage] ?? 0, columns.get(stage)?.length || 0);
+  const funnelTotal = CRM_STAGES.reduce((sum, stage) => sum + totalOf(stage.key), 0);
 
   function handleDragStart(e: DragStartEvent) {
     setActiveId(String(e.active.id));
@@ -93,97 +197,203 @@ export function CrmBoard() {
     setActiveId(null);
     const { active, over } = e;
     if (!over) return;
-    const conversation = conversations.find((c) => c.id === active.id);
+    const conversation = visible.find((c) => c.id === active.id);
     const stage = CRM_STAGES.find((s) => s.key === over.id)?.key;
     if (!conversation || !stage) return;
     moveToStage(conversation, stage);
   }
 
+  const close = () => setDialog(null);
+  const refresh = () => {
+    setRefreshKey((key) => key + 1);
+    loadBoards();
+    if (isFunnel) loadConversations(true);
+  };
+  // En el embudo las tarjetas son conversaciones: la cantidad por etapa sale de lo que se ve en pantalla.
+  const boardForDialogs = board && isFunnel
+    ? { ...board, stages: board.stages.map((stage) => ({ ...stage, cards: totalOf(stage.systemKey as CrmStage) })) }
+    : board;
+  const state = board && setup ? notifyState(board, setup) : null;
+  const notifying = Boolean(setup?.enabled && funnel?.notifyEnabled);
+  const stageOf = (conversation: Conversation) => funnelStages.find((stage) => stage.systemKey === deriveStage(conversation));
+  const flagOf = (conversation: Conversation) => {
+    const flag = flags.get(flagKey(null, conversation.id));
+    return flag && flag.stageId === stageOf(conversation)?.id ? flag : undefined;
+  };
+
   return (
     <div className="crm-board-wrap">
       <div className="crm-board-header">
-        <PageHeader tone="violet" hero={{ eyebrow: 'Embudo de ventas', title: 'Llevá cada oportunidad hasta el cierre.', compact: true }}
+        <PageHeader tone="violet" hero={{ eyebrow: isFunnel ? 'Embudo de ventas' : 'Tablero del CRM', title: isFunnel ? 'Llevá cada oportunidad hasta el cierre.' : `Seguí cada tarjeta de «${board!.name}» etapa por etapa.`, compact: true }}
           icon={<IconLayers />}
-          title="Embudo de ventas (CRM)"
-          subtitle="Arrastrá las tarjetas para cambiar la etapa del cliente. Hacé clic en un contacto para ver notas y detalles."
-          actions={!loading && <Pill tone="primary">{conversations.length} oportunidades</Pill>}
+          title={isFunnel ? 'Embudo de ventas (CRM)' : board!.name}
+          subtitle={isFunnel
+            ? 'Arrastrá las tarjetas para cambiar la etapa del cliente. Hacé clic en un contacto para ver notas y detalles.'
+            : 'Arrastrá las tarjetas para cambiar de etapa. Si la etapa tiene su aviso activado, el contacto recibe el mensaje.'}
+          actions={isFunnel ? !loading && <Pill tone="primary">{funnelTotal.toLocaleString('es-PY')} oportunidades</Pill> : <Pill tone="primary">{board!.stages.reduce((sum, stage) => sum + stage.cards, 0)} tarjetas</Pill>}
         />
       </div>
 
-      {loading && <p style={{ padding: 16, color: 'var(--text-dim)' }}>Cargando tablero...</p>}
-      {!loading && error && <p style={{ padding: 16, color: 'var(--danger)' }}>{error}</p>}
+      {crm && board && (
+        <div className="crm-board-bar">
+          <div className="crm-board-tabs" role="tablist" aria-label="Tableros del CRM">
+            {crm.boards.map((item) => (
+              <button key={item.id} type="button" role="tab" aria-selected={item.id === board.id} className={`crm-board-tab ${item.id === board.id ? 'on' : ''}`} onClick={() => selectBoard(item.id)}>
+                <Ui name={item.kind === 'funnel' ? 'flow' : 'clipboard'} size={15} /> <span className="crm-board-tab-name">{item.name}</span>
+                <span className="crm-board-tab-count">{item.kind === 'funnel' ? funnelTotal : item.stages.reduce((sum, stage) => sum + stage.cards, 0)}</span>
+              </button>
+            ))}
+            {canManage && <button type="button" className="crm-board-tab add" onClick={() => setDialog({ kind: 'new' })}><Ui name="plus" size={15} /> Nuevo tablero</button>}
+          </div>
+          <div className="crm-board-tools">
+            {state && (canManage
+              ? <button type="button" className={`crm-notify-chip ${state.tone}`} title={state.hint} onClick={() => setDialog({ kind: 'settings' })}><Ui name="bell" size={14} /> {state.label}</button>
+              : <span className={`crm-notify-chip ${state.tone}`} title={state.hint}><Ui name="bell" size={14} /> {state.label}</span>)}
+            {!isFunnel && <button type="button" className="btn small" onClick={() => setDialog({ kind: 'add' })}><Ui name="plus" size={14} /> Nueva tarjeta</button>}
+            {canManage && (
+              <>
+                <button type="button" className="btn secondary small" onClick={() => setDialog({ kind: 'settings' })}><Ui name="settings" size={14} /> Ajustes</button>
+                <button type="button" className="btn secondary small" onClick={() => setDialog({ kind: 'clean' })}>Limpiar tablero</button>
+                <button type="button" className="btn secondary small" onClick={() => setDialog({ kind: 'archived' })}>Archivadas{board.archivedCards ? ` (${board.archivedCards})` : ''}</button>
+              </>
+            )}
+          </div>
+        </div>
+      )}
 
-      {!loading && !error && (
-        <DndContext sensors={sensors} onDragStart={handleDragStart} onDragEnd={handleDragEnd}>
+      {isFunnel && loading && <p className="crm-board-message">Cargando tablero...</p>}
+      {isFunnel && !loading && error && <p className="crm-board-message danger">{error}</p>}
+
+      {isFunnel && !loading && !error && (
+        <DndContext sensors={sensors} onDragStart={handleDragStart} onDragEnd={handleDragEnd} onDragCancel={() => setActiveId(null)}>
           <div className="crm-board-columns">
-            {CRM_STAGES.map((stage) => (
+            {funnelStages.map((stage) => (
               <BoardColumn
-                key={stage.key}
-                stageKey={stage.key}
-                label={stage.label}
-                color={stage.color}
-                conversations={columns.get(stage.key) || []}
+                key={stage.id}
+                stage={stage}
+                conversations={columns.get(stage.systemKey as CrmStage) || []}
+                total={totalOf(stage.systemKey as CrmStage)}
+                loadingMore={loadingMore === stage.systemKey}
+                onLoadMore={() => loadMore(stage.systemKey as CrmStage)}
                 movingId={moving}
+                notifying={notifying && stage.notifyEnabled}
+                canManage={canManage}
+                flagOf={flagOf}
+                onEdit={() => setDialog({ kind: 'stage', stage })}
                 onSelectConversation={setSelectedForDetail}
               />
             ))}
           </div>
 
           <DragOverlay>
-            {activeConversation && <BoardCard conversation={activeConversation} dragging />}
+            {activeConversation && <div className="crm-board-card dragging"><ConversationCardBody conversation={activeConversation} flag={flagOf(activeConversation)} /></div>}
           </DragOverlay>
         </DndContext>
+      )}
+
+      {!isFunnel && board && setup && (
+        <CustomBoard key={board.id} board={board} setup={setup} canManage={canManage} refreshKey={refreshKey} onChanged={loadBoards}
+          onEditStage={(stage) => setDialog({ kind: 'stage', stage })} onBulkMove={(stage) => setDialog({ kind: 'bulk', stage })} onAddCard={() => setDialog({ kind: 'add' })} />
       )}
 
       {/* Contact Details & Notes Modal */}
       {selectedForDetail && (
         <ContactDetailModal
           conversation={selectedForDetail}
+          stages={funnelStages}
+          showHistory={Boolean(crm)}
           onClose={() => setSelectedForDetail(null)}
           onConversationChange={upsertConversation}
           onOpenChat={() => {
-            navigate('/inbox');
+            navigate(`/inbox?conversation=${selectedForDetail.id}`);
           }}
         />
+      )}
+
+      {dialog?.kind === 'new' && (
+        <NewBoardModal onClose={close} onCreated={(created) => {
+          close(); selectBoard(created.id); loadBoards();
+          notify(`Tablero «${created.name}» creado: empieza vacío. Tu embudo y los demás tableros siguen igual, en sus pestañas.`, { tone: 'success' });
+        }} />
+      )}
+      {boardForDialogs && setup && dialog?.kind === 'settings' && (
+        <BoardSettingsModal board={boardForDialogs} setup={setup} onClose={close} onChanged={loadBoards}
+          onDeleted={() => { close(); if (funnel) selectBoard(funnel.id); loadBoards(); notify('Tablero eliminado.', { tone: 'success' }); }}
+          onEditStage={(stage) => setDialog({ kind: 'stage', stage })} />
+      )}
+      {board && setup && dialog?.kind === 'stage' && (
+        <StageSettingsModal board={board} stage={dialog.stage} setup={setup} onClose={close} onChanged={loadBoards} onSaved={() => { close(); loadBoards(); notify('Etapa guardada.', { tone: 'success' }); }} />
+      )}
+      {boardForDialogs && dialog?.kind === 'clean' && (
+        <CleanBoardModal board={boardForDialogs} onClose={close} onDone={(archived) => {
+          close(); refresh();
+          notify(`Se archiv${archived === 1 ? 'ó 1 tarjeta' : `aron ${archived} tarjetas`}. No se envió ninguna notificación.`, { tone: 'success' });
+        }} />
+      )}
+      {board && dialog?.kind === 'archived' && <ArchivedModal board={board} onClose={close} onRestored={refresh} />}
+      {board && !isFunnel && dialog?.kind === 'add' && (
+        <AddCardModal board={board} onClose={close} onCreated={(_card, notification) => {
+          close(); refresh();
+          const outcome = describeNotification(notification);
+          notify(outcome ? outcome.message : 'Tarjeta creada.', { tone: outcome ? outcome.tone : 'success' });
+        }} />
+      )}
+      {board && !isFunnel && dialog?.kind === 'bulk' && (
+        <BulkMoveModal board={board} fromStage={dialog.stage} onClose={close} onDone={(moved, notifications) => {
+          close(); refresh();
+          notify(`Se movi${moved === 1 ? 'ó 1 tarjeta' : `eron ${moved} tarjetas`}. ${notifications ? `Avisos en cola: ${notifications}.` : 'No se envió ninguna notificación.'}`, { tone: 'success' });
+        }} />
       )}
     </div>
   );
 }
 
 function BoardColumn({
-  stageKey,
-  label,
-  color,
+  stage,
   conversations,
+  total,
+  loadingMore,
+  onLoadMore,
   movingId,
+  notifying,
+  canManage,
+  flagOf,
+  onEdit,
   onSelectConversation
 }: {
-  stageKey: CrmStage;
-  label: string;
-  color: string;
+  stage: BoardStage;
   conversations: Conversation[];
+  total: number;
+  loadingMore: boolean;
+  onLoadMore: () => void;
   movingId: string | null;
+  notifying: boolean;
+  canManage: boolean;
+  flagOf: (c: Conversation) => NotificationFlag | undefined;
+  onEdit: () => void;
   onSelectConversation?: (c: Conversation) => void;
 }) {
-  const { setNodeRef, isOver } = useDroppable({ id: stageKey });
+  const { setNodeRef, isOver } = useDroppable({ id: stage.systemKey || stage.id });
 
   return (
     <div className={`crm-board-column ${isOver ? 'drag-over' : ''}`} ref={setNodeRef}>
-      <div className="crm-board-column-header">
-        <span className="crm-board-column-dot" style={{ background: color }} />
-        <span>{label}</span>
-        <span className="crm-board-column-count">{conversations.length}</span>
-      </div>
+      <StageHeader stage={stage} count={total} notifying={notifying} canManage={canManage} onEdit={onEdit} />
       <div className="crm-board-column-body">
         {conversations.length === 0 && <p className="crm-board-empty">Sin conversaciones</p>}
         {conversations.map((c) => (
           <BoardCard
             key={c.id}
             conversation={c}
+            flag={flagOf(c)}
             moving={movingId === c.id}
             onClick={() => onSelectConversation?.(c)}
           />
         ))}
+        {total > conversations.length && (
+          <button type="button" className="crm-board-more" onClick={onLoadMore} disabled={loadingMore}>
+            {loadingMore ? 'Cargando…' : `Ver más (${(total - conversations.length).toLocaleString('es-PY')} más)`}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -191,23 +401,19 @@ function BoardColumn({
 
 function BoardCard({
   conversation,
-  dragging,
+  flag,
   moving,
   onClick
 }: {
   conversation: Conversation;
-  dragging?: boolean;
+  flag?: NotificationFlag;
   moving?: boolean;
   onClick?: () => void;
 }) {
-  const { attributes, listeners, setNodeRef, transform } = useDraggable({ id: conversation.id });
+  const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: conversation.id });
   const style = transform
     ? { transform: `translate3d(${transform.x}px, ${transform.y}px, 0)` }
     : undefined;
-
-  const extraTags = conversation.tags.filter((t) => !CRM_STAGES.some((s) => s.tag === t));
-  const contact = conversation.contact;
-  const label = contactLabel(contact);
 
   return (
     <div
@@ -221,8 +427,20 @@ function BoardCard({
           onClick?.();
         }
       }}
-      className={`crm-board-card ${dragging ? 'dragging' : ''} ${moving ? 'moving' : ''}`}
+      className={`crm-board-card ${moving ? 'moving' : ''} ${isDragging ? 'ghost' : ''}`}
     >
+      <ConversationCardBody conversation={conversation} flag={flag} />
+    </div>
+  );
+}
+
+function ConversationCardBody({ conversation, flag }: { conversation: Conversation; flag?: NotificationFlag }) {
+  const extraTags = conversation.tags.filter((t) => !CRM_STAGES.some((s) => s.tag === t));
+  const contact = conversation.contact;
+  const label = contactLabel(contact);
+
+  return (
+    <>
       <div className="crm-board-card-top">
         <div
           className="crm-conv-avatar"
@@ -262,7 +480,7 @@ function BoardCard({
         {conversation.subject || 'Sin asunto'}
       </div>
 
-      {(extraTags.length > 0 || conversation.assignedTo || conversation.department) && (
+      {(extraTags.length > 0 || conversation.assignedTo || conversation.department || flag) && (
         <div className="crm-board-card-tags" style={{ marginTop: 6, display: 'flex', gap: 4, flexWrap: 'wrap' }}>
           {conversation.assignedTo && (
             <span className="crm-board-card-chip agent" style={{ fontSize: 10.5, padding: '2px 6px' }}>
@@ -279,9 +497,10 @@ function BoardCard({
               {t}
             </span>
           ))}
+          <FlagChip flag={flag} />
         </div>
       )}
-    </div>
+    </>
   );
 }
 
@@ -290,11 +509,15 @@ function BoardCard({
    ========================================================= */
 function ContactDetailModal({
   conversation,
+  stages,
+  showHistory,
   onClose,
   onConversationChange,
   onOpenChat
 }: {
   conversation: Conversation;
+  stages: BoardStage[];
+  showHistory: boolean;
   onClose: () => void;
   onConversationChange: (c: Conversation) => void;
   onOpenChat: () => void;
@@ -306,6 +529,7 @@ function ContactDetailModal({
   const [savingNote, setSavingNote] = useState(false);
   const [updating, setUpdating] = useState(false);
   const { patchConversation } = useOutcome();
+  const { notify } = useAlerts();
 
   const contact = conversation.contact;
   const currentStage = deriveStage(conversation);
@@ -343,10 +567,15 @@ function ContactDetailModal({
     const nextTags = tagsForStage(conversation.tags, stage);
     const nextStatus = statusForStage(stage);
     try {
-      const res = await patchConversation(conversation, { tags: nextTags, ...(nextStatus ? { status: nextStatus } : {}) });
-      if (res) onConversationChange(res.conversation);
+      // Cambiar la etapa desde la ficha equivale a arrastrar la tarjeta: mismo aviso, con las mismas reglas.
+      const res = await patchConversation(conversation, { tags: nextTags, ...(nextStatus ? { status: nextStatus } : {}), crmMoveId: newMoveId() }) as PatchResult;
+      if (res) {
+        onConversationChange(res.conversation);
+        const outcome = describeNotification(res.crmNotification);
+        if (outcome) notify(outcome.message, { tone: outcome.tone });
+      }
     } catch (err) {
-      console.error(err);
+      notify(err instanceof ApiError ? err.message : MOVE_FAILED, { tone: 'error' });
     } finally {
       setUpdating(false);
     }
@@ -470,9 +699,9 @@ function ContactDetailModal({
               disabled={updating}
               onChange={(e) => handleStageChange(e.target.value as CrmStage)}
             >
-              {CRM_STAGES.map((s) => (
-                <option key={s.key} value={s.key}>
-                  {s.label}
+              {stages.map((s) => (
+                <option key={s.id} value={s.systemKey || s.id}>
+                  {s.name}
                 </option>
               ))}
             </select>
@@ -567,6 +796,15 @@ function ContactDetailModal({
             </button>
           </form>
         </div>
+
+        {showHistory && (
+          <div style={{ borderTop: '1px solid var(--border-color)', paddingTop: 14 }}>
+            <div style={{ fontSize: 13, fontWeight: 700, color: 'var(--text-main)', marginBottom: 8 }}>
+              <Ui name="bell" size={16} /> Avisos por cambio de etapa
+            </div>
+            <NotificationHistory conversationId={conversation.id} />
+          </div>
+        )}
 
         {/* Direct Action Button */}
         <div style={{ display: 'flex', gap: 10, marginTop: 6, borderTop: '1px solid var(--border-color)', paddingTop: 14 }}>

@@ -16,6 +16,31 @@ const aiBot = require('./aiBot');
  */
 async function handleBotTurn({ organizationId, conversation, contact, content = '', isNewConversation = false, settings, organizationName = null, deliver = null }) {
   if (!settings) return null;
+
+  // Guarda la respuesta y la manda por el canal. El id que devuelve WhatsApp se guarda en el mismo mensaje: sin eso,
+  // cuando WhatsApp devuelve el eco del mensaje enviado se guardaba otra vez y la respuesta aparecía duplicada en el chat.
+  const say = async (text, kind) => {
+    const message = await sendBotMessage(conversation.id, organizationId, text, kind);
+    if (!deliver) return;
+    const waMessageId = await deliver(text).catch((err) => {
+      console.error('[bot] no se pudo enviar la respuesta:', err.message || err);
+      return null;
+    });
+    if (!waMessageId || !message) return;
+    const updated = await prisma.message.update({ where: { id: message.id }, data: { waMessageId, deliveryStatus: 'sent' }, include: MESSAGE_INCLUDE }).catch(() => null);
+    if (updated) emitToOrg(organizationId, 'message:updated', { conversationId: conversation.id, message: sanitizeMessage(updated) });
+  };
+
+  // Fuera del horario de atención: un solo aviso por conversación (cada 12 h como máximo) y, si la empresa lo eligió,
+  // el bot no sigue contestando hasta que vuelva a abrir. Si un agente ya tomó el chat, no se avisa nada.
+  if (!conversation.assignedToId) {
+    const hours = await require('./businessHours').checkInbound(settings, conversation.id);
+    if (!hours.open) {
+      if (hours.away) await say(hours.away, 'bot');
+      if (hours.pauseBot) return hours.away ? { result: { replies: [hours.away], outOfHours: true }, conversation } : null;
+    }
+  }
+
   // Lo último que el bot le dijo a esta persona, si fue hace poco: distingue "recién llega" de "está contestando el menú".
   const RECENT_BOT_REPLY_MS = 2 * 60 * 60 * 1000;
   const previous = await prisma.message.findFirst({
@@ -31,20 +56,6 @@ async function handleBotTurn({ organizationId, conversation, contact, content = 
   if (Object.keys(flowData).length > 0) {
     updated = await prisma.conversation.update({ where: { id: conversation.id }, data: flowData, include: CONVERSATION_INCLUDE });
   }
-
-  // Guarda la respuesta y la manda por el canal. El id que devuelve WhatsApp se guarda en el mismo mensaje: sin eso,
-  // cuando WhatsApp devuelve el eco del mensaje enviado se guardaba otra vez y la respuesta aparecía duplicada en el chat.
-  const say = async (text, kind) => {
-    const message = await sendBotMessage(conversation.id, organizationId, text, kind);
-    if (!deliver) return;
-    const waMessageId = await deliver(text).catch((err) => {
-      console.error('[bot] no se pudo enviar la respuesta:', err.message || err);
-      return null;
-    });
-    if (!waMessageId || !message) return;
-    const updated = await prisma.message.update({ where: { id: message.id }, data: { waMessageId, deliveryStatus: 'sent' }, include: MESSAGE_INCLUDE }).catch(() => null);
-    if (updated) emitToOrg(organizationId, 'message:updated', { conversationId: conversation.id, message: sanitizeMessage(updated) });
-  };
 
   for (const reply of result.replies) await say(reply, 'bot');
 

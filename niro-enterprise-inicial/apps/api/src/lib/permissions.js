@@ -6,6 +6,7 @@
 const PERMISSIONS = [
   { key: 'campaigns',      group: 'Envíos',     label: 'Campañas de WhatsApp',      description: 'Crear, iniciar y ver campañas masivas y a grupos.' },
   { key: 'statuses',       group: 'Envíos',     label: 'Estados de WhatsApp',       description: 'Publicar y programar estados.' },
+  { key: 'mediaLibrary',   group: 'Envíos',     label: 'Imágenes con IA',           description: 'Crear imágenes con IA, subir imágenes a la biblioteca y usarlas en estados y redes.' },
   { key: 'calls',          group: 'Envíos',     label: 'Llamadas',                  description: 'Campañas de llamadas y audios.' },
   { key: 'sms',            group: 'Envíos',     label: 'SMS',                       description: 'Enviar SMS masivos, ver el saldo y comprar recargas.' },
   { key: 'contacts',       group: 'Contactos',  label: 'Contactos',                 description: 'Ver el directorio de contactos y sincronizar el teléfono.' },

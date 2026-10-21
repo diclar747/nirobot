@@ -22,7 +22,7 @@ function FacebookGlyph({ size }: { size: number }) {
 function Item({ n, onOpen }: { n: AppNotification; onOpen: (n: AppNotification) => void }) {
   return (
     <button type="button" className={`nc-item ${n.read ? '' : 'unread'} ${n.type}`} onClick={() => onOpen(n)}>
-      <span className="nc-icon">{n.type === 'facebook' ? <FacebookGlyph size={18} /> : <Ui name={n.type === 'transfer' ? 'transfer' : 'chat'} size={18} />}</span>
+      <span className="nc-icon">{n.type === 'facebook' ? <FacebookGlyph size={18} /> : <Ui name={n.type === 'transfer' || n.type === 'internal-transfer' ? 'transfer' : n.type === 'internal' ? 'lock' : 'chat'} size={18} />}</span>
       <span className="nc-body"><b>{n.title}</b><small>{n.body}</small></span>
       <span className="nc-time">{timeAgo(n.at)}</span>
     </button>
@@ -81,9 +81,9 @@ export function NotificationToasts() {
     <div className="nt-stack" aria-live="polite">
       {toasts.map(({ id, notification: n }) => (
         <div key={id} className={`nt-toast ${n.type}`} role="alert">
-          <span className="nt-icon">{n.type === 'facebook' ? <FacebookGlyph size={20} /> : <Ui name={n.type === 'transfer' ? 'transfer' : 'chat'} size={20} />}</span>
+          <span className="nt-icon">{n.type === 'facebook' ? <FacebookGlyph size={20} /> : <Ui name={n.type === 'transfer' || n.type === 'internal-transfer' ? 'transfer' : n.type === 'internal' ? 'lock' : 'chat'} size={20} />}</span>
           <div className="nt-body"><b>{n.title}</b><small>{n.body}</small>
-            <div className="nt-actions"><button type="button" className="nt-primary" onClick={() => open(n)}>{n.type === 'transfer' ? 'Ver chat' : n.type === 'facebook' ? 'Ver en Facebook' : 'Abrir'}</button><button type="button" onClick={() => dismissToast(id)}>Cerrar</button></div>
+            <div className="nt-actions"><button type="button" className="nt-primary" onClick={() => open(n)}>{n.type === 'transfer' ? 'Ver chat' : n.type === 'internal-transfer' ? 'Ver transferencia' : n.type === 'facebook' ? 'Ver en Facebook' : 'Abrir'}</button><button type="button" onClick={() => dismissToast(id)}>Cerrar</button></div>
           </div>
           <button type="button" className="nt-x" onClick={() => dismissToast(id)} aria-label="Cerrar aviso"><Ui name="x" size={16} /></button>
         </div>

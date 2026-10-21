@@ -37,6 +37,10 @@ function buildSystemPrompt(settings, organizationName) {
   const custom = settings && typeof settings.systemPrompt === 'string' ? settings.systemPrompt.trim() : '';
   parts.push(custom || DEFAULT_PERSONA);
   if (organizationName) parts.push(`Trabajás para la empresa "${organizationName}".`);
+  // Regla fija, aunque la empresa haya escrito sus propias instrucciones: la IA no inventa datos.
+  if (custom) parts.push('Regla fija: nunca inventes precios, promociones, plazos, stock, horarios ni datos que no estén en estas instrucciones o en la conversación. Si no lo sabés, decilo y ofrecé pasar con una persona del equipo.');
+  const hours = require('./businessHours').describe(settings && settings.businessHours);
+  if (hours) parts.push(`${hours} Si te preguntan el horario, usá exactamente este.`);
 
   const options = settings && Array.isArray(settings.menuOptions) ? settings.menuOptions : [];
   if (options.length > 0) {

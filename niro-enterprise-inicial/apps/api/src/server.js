@@ -18,6 +18,8 @@ const io = attachSocketServer(server);
 
 server.listen(port, () => console.log(`[NIRO API] escuchando en ${port}`));
 require('./lib/facebookBridge').start();
+// Avisos del CRM que quedaron en cola (WhatsApp desconectado, reinicio): se retoman solos.
+require('./lib/crmNotifications').start();
 
 if (process.env.WHATSAPP_RESUME_SESSIONS !== 'false') {
   whatsapp.resumeSessions().catch((err) => console.error('[whatsapp] resumeSessions failed', err));

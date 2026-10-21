@@ -68,6 +68,42 @@ describe('Sincronización con WhatsApp (todo apagado por defecto)', () => {
     expect(await prisma.whatsappGroupMember.count()).toBe(1);
   });
 
+  test('activar una opción arranca la descarga sola si WhatsApp está conectado; si no, espera sin dar error', async () => {
+    const groups = [{ jid: '9@g.us', name: 'Clientes', description: null, ownerJid: null, ownerPhone: null, groupCreatedAt: null, announce: false, members: [{ jid: '595981000009@s.whatsapp.net', lid: null, phone: '595981000009', name: 'Ana', role: null, isSelf: false }] }];
+    jest.spyOn(whatsapp, 'fetchGroupsDetailed').mockResolvedValue(groups);
+    const status = jest.spyOn(whatsapp, 'getStatus').mockReturnValue({ status: 'connected', phone: '595985000000' });
+    const { org, agent, csrfToken } = await setup();
+    const item = async (type) => (await agent.get('/api/org/sync')).body.items.find((i) => i.type === type);
+
+    await agent.patch('/api/org/sync').set('X-CSRF-Token', csrfToken).send({ groups: true });
+    await wait(800);
+    expect((await item('groups')).job).toMatchObject({ status: 'COMPLETED' }); // nadie apretó «Descargar ahora»
+    expect(await prisma.whatsappGroup.count({ where: { organizationId: org.id } })).toBe(1);
+    // Contactos: WhatsApp todavía no entregó la libreta → queda activado, sin trabajo fallido.
+    await agent.patch('/api/org/sync').set('X-CSRF-Token', csrfToken).send({ contacts: true });
+    await wait(300);
+    expect(await item('contacts')).toMatchObject({ enabled: true, job: null });
+    // WhatsApp desconectado: la opción se guarda y la descarga arranca cuando se conecte.
+    status.mockReturnValue({ status: 'disconnected', phone: null });
+    const res = await agent.patch('/api/org/sync').set('X-CSRF-Token', csrfToken).send({ avatars: true });
+    expect(res.status).toBe(200);
+    expect(await item('avatars')).toMatchObject({ enabled: true, job: null });
+  });
+
+  test('una cuenta nueva todavía no eligió; elegir (o decir que no) queda registrado y no se vuelve a preguntar', async () => {
+    const { org, agent, csrfToken } = await setup();
+    expect((await agent.get('/api/org/sync')).body.decided).toBe(false);
+    const no = await agent.patch('/api/org/sync').set('X-CSRF-Token', csrfToken).send({ decided: true });
+    expect(no.body.decided).toBe(true);
+    expect(no.body.items.every((i) => i.enabled === false)).toBe(true); // «no importar nada» no activa nada
+    const first = (await prisma.organizationSettings.findUnique({ where: { organizationId: org.id } })).syncChoiceAt;
+    await agent.patch('/api/org/sync').set('X-CSRF-Token', csrfToken).send({ statuses: true });
+    expect((await prisma.organizationSettings.findUnique({ where: { organizationId: org.id } })).syncChoiceAt.getTime()).toBe(first.getTime());
+    const other = await setup();
+    await other.agent.patch('/api/org/sync').set('X-CSRF-Token', other.csrfToken).send({ contacts: true });
+    expect((await other.agent.get('/api/org/sync')).body.decided).toBe(true);
+  });
+
   test('desactivar no borra lo importado; “Eliminar datos importados” sí, con auditoría', async () => {
     const { org, agent, csrfToken } = await setup();
     await prisma.whatsappGroup.create({ data: { organizationId: org.id, jid: '9@g.us', name: 'X' } });

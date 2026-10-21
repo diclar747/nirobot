@@ -60,6 +60,37 @@ async function assertCanAddUser(organizationId) {
   return info;
 }
 
+// ---------- Líneas de WhatsApp permitidas según plan (multicanal) ----------
+// Durante la prueba y sin plan al día, el tope es 1 línea (el comportamiento histórico de una sola línea).
+const TRIAL_MAX_LINES = 1;
+function planMaxLines(plan) {
+  const value = Number(plan?.maxLines);
+  return Number.isInteger(value) && value > 0 ? value : 1;
+}
+
+async function lineLimitInfo(organizationId) {
+  const org = await prisma.organization.findUnique({ where: { id: organizationId }, include: { plan: true } });
+  if (!org) return null;
+  const access = accessFor(org);
+  const linesUsed = await prisma.whatsappLine.count({ where: { organizationId } });
+  let maxLines;
+  let planName = null;
+  if (access.state === 'active' && org.plan) { maxLines = planMaxLines(org.plan); planName = org.plan.name; }
+  else if (access.state === 'trial') { maxLines = TRIAL_MAX_LINES; planName = 'Prueba gratuita'; }
+  else { maxLines = planMaxLines(org.plan); planName = org.plan?.name || null; } // sin cargo / plan otorgado a mano: lo que diga el plan (o 1)
+  return { state: access.state, planId: org.plan?.id || null, planName, maxLines, linesUsed, full: linesUsed >= maxLines };
+}
+
+// Lanza 409 si la organización ya llegó al tope de líneas de su plan. La línea por defecto cuenta como una.
+async function assertCanAddLine(organizationId) {
+  const info = await lineLimitInfo(organizationId);
+  if (info && info.full) {
+    const howMany = info.maxLines === 1 ? '1 línea de WhatsApp' : `${info.maxLines} líneas de WhatsApp`;
+    throw new HttpError(409, `${info.planName ? `Tu plan ${info.planName}` : 'Tu plan'} permite ${howMany} y ya la${info.maxLines === 1 ? '' : 's'} usaste. Mejorá tu plan en «Mi plan» para conectar más números.`);
+  }
+  return info;
+}
+
 // ---------- Winsap ----------
 function winsapBase() { return (process.env.WINSAP_BASE_URL || 'https://winsap.com.py').replace(/\/$/, ''); }
 function winsapConfigured() { return Boolean(process.env.WINSAP_API_KEY); }
@@ -147,19 +178,39 @@ async function isBlocked(organizationId) {
   blockedCache.set(organizationId, { at: Date.now(), blocked });
   return blocked;
 }
-function clearBlockedCache(organizationId) { if (organizationId) blockedCache.delete(organizationId); else blockedCache.clear(); }
+function clearBlockedCache(organizationId) {
+  if (organizationId) blockedCache.delete(organizationId); else blockedCache.clear();
+  require('./authCache').clearAll();
+}
 
 async function activatePayment(payment, extra = {}) {
   if (payment.status === 'paid') return payment;
   const org = await prisma.organization.findUnique({ where: { id: payment.organizationId } });
   if (!org) return payment;
-  const base = org.paidUntil && new Date(org.paidUntil) > new Date() ? new Date(org.paidUntil) : new Date();
-  const paidUntil = new Date(base.getTime() + payment.periodDays * 24 * HOUR);
-  const [updated] = await prisma.$transaction([
-    prisma.billingPayment.update({ where: { id: payment.id }, data: { status: 'paid', paidAt: new Date(), ...extra } }),
-    prisma.organization.update({ where: { id: org.id }, data: { paidUntil, ...(payment.planId ? { planId: payment.planId } : {}) } })
-  ]);
+  // Dos avisos del mismo pago (webhook + "Ya pagué", o un webhook repetido) pueden llegar a la vez: solo el
+  // primero que logra pasar el pago a "paid" suma los días; el resto no hace nada (ni días ni comisión extra).
+  const result = await prisma.$transaction(async (tx) => {
+    const claimed = await tx.billingPayment.updateMany({ where: { id: payment.id, status: { not: 'paid' } }, data: { status: 'paid', paidAt: new Date(), ...extra } });
+    if (claimed.count === 0) return null;
+    const fresh = await tx.organization.findUnique({ where: { id: org.id } });
+    const base = fresh.paidUntil && new Date(fresh.paidUntil) > new Date() ? new Date(fresh.paidUntil) : new Date();
+    const until = new Date(base.getTime() + payment.periodDays * 24 * HOUR);
+    // El plan pagado habilita sus módulos (nunca apaga uno que el cliente ya tenía).
+    const plan = payment.planId ? await tx.plan.findUnique({ where: { id: payment.planId }, select: { modules: true } }) : null;
+    const modules = plan ? { ...(plan.modules !== 'social' ? { whatsappEnabled: true } : {}), ...(plan.modules !== 'whatsapp' ? { facebookEnabled: true } : {}) } : {};
+    await tx.organization.update({ where: { id: org.id }, data: { paidUntil: until, ...(payment.planId ? { planId: payment.planId } : {}), ...modules } });
+    return { updated: await tx.billingPayment.findUnique({ where: { id: payment.id } }), paidUntil: until };
+  });
+  if (!result) return prisma.billingPayment.findUnique({ where: { id: payment.id } });
+  const { updated, paidUntil } = result;
   clearBlockedCache(org.id);
+  require('./orgServices').clearServicesCache(org.id);
+  // Comisión para el socio que trajo a este cliente (si tiene). Un fallo acá nunca debe frenar la activación del plan.
+  try {
+    await require('./affiliates').onPaymentPaid(updated);
+  } catch (err) {
+    console.error('[affiliates] no se pudo registrar la comisión', err.message);
+  }
   try {
     require('./realtime').emitToOrg(org.id, 'billing:updated', { state: 'active', paidUntil });
   } catch { /* sin socket no pasa nada */ }
@@ -215,4 +266,4 @@ async function syncPendingPayments(organizationId) {
   return activated;
 }
 
-module.exports = { seatInfo, assertCanAddUser, TRIAL_MAX_AGENTS, isBlocked, clearBlockedCache, webhookSecret, accessFor, PLAN_PRICE_GS, PLAN_DAYS, PLAN_NAME, TRIAL_HOURS, winsap, winsapConfigured, createCheckout, activatePayment, verifySignature, pickReference, findPending, syncPendingPayments, trialEndOf, HOUR };
+module.exports = { seatInfo, assertCanAddUser, lineLimitInfo, assertCanAddLine, TRIAL_MAX_LINES, planMaxLines, TRIAL_MAX_AGENTS, isBlocked, clearBlockedCache, webhookSecret, accessFor, PLAN_PRICE_GS, PLAN_DAYS, PLAN_NAME, TRIAL_HOURS, winsap, winsapConfigured, createCheckout, activatePayment, verifySignature, pickReference, findPending, syncPendingPayments, trialEndOf, HOUR };

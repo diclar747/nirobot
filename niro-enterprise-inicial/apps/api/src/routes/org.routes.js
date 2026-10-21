@@ -20,16 +20,20 @@ const router = express.Router();
 
 router.use(requireAuth, requireOrgContext);
 
-function sanitizeOrgUser(user, whatsappProfile = null) {
+function sanitizeOrgUser(user, whatsappProfile = null, organization = null) {
   return {
     id: user.id,
     name: user.name,
     email: user.email,
     phone: user.phone || null,
     role: user.role,
+    avatarUrl: require('../lib/userAvatars').userAvatarUrl(user, organization),
+    hasOwnAvatar: Boolean(user.avatarKey),
+    partnerVerified: Boolean(user.partnerVerifiedAt),
     active: user.active,
     mustChangePassword: user.mustChangePassword,
     autoChat: Boolean(user.autoChat),
+    lineIds: Array.isArray(user.lineIds) ? user.lineIds : [],
     createdAt: user.createdAt,
     permissions: require('../lib/permissions').effectivePermissions(user),
     departments: (user.memberships || []).map((m) => ({ id: m.department.id, name: m.department.name })),
@@ -55,9 +59,13 @@ function sanitizeSettings(settings) {
     systemPrompt: settings.systemPrompt,
     aiEnabled: settings.aiEnabled,
     autoTranscribeAudio: Boolean(settings.autoTranscribeAudio),
+    crmNotificationsEnabled: Boolean(settings.crmNotificationsEnabled),
+    allowInboundApps: Boolean(settings.allowInboundApps),
+    inboundFileMaxMb: require('../lib/attachments').INBOUND_EXTRA_MAX_MB,
     niroAiConfigured: require('../lib/niroAi').isConfigured(),
     menuOptions: settings.menuOptions,
-    botFlow: settings.botFlow || null
+    botFlow: settings.botFlow || null,
+    businessHours: require('../lib/businessHours').normalize(settings.businessHours)
   };
 }
 
@@ -124,10 +132,15 @@ router.patch('/settings', requireRole('OWNER', 'ADMIN'), requireCsrf, async (req
       if (new Set(keys).size !== keys.length) throw new HttpError(400, 'Las opciones del menú no pueden repetir la misma clave');
     }
 
+    if (data.businessHours) data.businessHours = require('../lib/businessHours').normalize(data.businessHours);
     const settings = await prisma.organizationSettings.update({
       where: { organizationId: req.auth.organizationId },
       data
     });
+    // Apagar los avisos del CRM corta también los que todavía estaban en cola.
+    if (data.crmNotificationsEnabled === false) {
+      await require('../lib/crmNotifications').cancelPending({ organizationId: req.auth.organizationId }, 'Se desactivaron las notificaciones del CRM.');
+    }
     await audit(prisma, {
       organizationId: req.auth.organizationId,
       actorUserId: req.auth.userId,
@@ -159,13 +172,15 @@ router.get('/users', requireRole('OWNER', 'ADMIN', 'SUPERVISOR'), async (req, re
       })
     ]);
     const status = whatsapp.getStatus(req.auth.organizationId);
+    const organization = await prisma.organization.findUnique({ where: { id: req.auth.organizationId }, select: { whatsappAvatarKey: true } });
     const whatsappProfile = {
       name: status.profileName || null,
       phone: status.phone || callAccount?.phoneNumber || null,
-      avatarUrl: status.avatarUrl || null
+      // La copia guardada no vence; el link de WhatsApp sí.
+      avatarUrl: require('../lib/userAvatars').whatsappAvatarUrl(organization) || status.avatarUrl || null
     };
     res.json({
-      users: users.map((user) => sanitizeOrgUser(user, user.role === 'OWNER' ? whatsappProfile : null))
+      users: users.map((user) => sanitizeOrgUser(user, user.role === 'OWNER' ? whatsappProfile : null, organization))
     });
   } catch (err) {
     next(err);
@@ -228,7 +243,8 @@ router.post('/users', requireRole('OWNER', 'ADMIN'), requireCsrf, async (req, re
           role: data.role,
           passwordHash,
           mustChangePassword: true,
-          autoChat: data.role === 'AGENT' && data.autoChat === true
+          autoChat: data.role === 'AGENT' && data.autoChat === true,
+          lineIds: data.role === 'AGENT' && Array.isArray(data.lineIds) ? data.lineIds : []
         }
       });
     } catch (err) {
@@ -553,6 +569,14 @@ router.post('/presence/status', requireCsrf, async (req, res, next) => {
 
 router.get('/dashboard-stats', async (req, res, next) => {
   try {
+    // Estadísticas de toda la organización: se comparten unos segundos entre quienes las abren (ver lib/microCache.js).
+    res.json(await require('../lib/microCache').cached(`dashboard:${req.auth.organizationId}`, 15000, () => dashboardStats(req)));
+  } catch (err) {
+    next(err);
+  }
+});
+
+async function dashboardStats(req) {
     const organizationId = req.auth.organizationId;
     const now = new Date();
     const PY_OFFSET_MS = -3 * 60 * 60 * 1000; // America/Asuncion (UTC-3)
@@ -710,7 +734,7 @@ router.get('/dashboard-stats', async (req, res, next) => {
     const awayCount = fullAgentList.filter((a) => a.status === 'away').length;
     const offlineCount = fullAgentList.length - onlineCount;
 
-    res.json({
+    return ({
       kpis: {
         messages: {
           total: totalMessages,
@@ -789,10 +813,7 @@ router.get('/dashboard-stats', async (req, res, next) => {
       })),
       channels: conversationsByChannel.map((c) => ({ channel: c.channel, count: c._count }))
     });
-  } catch (err) {
-    next(err);
-  }
-});
+}
 
 // Si esta organización/usuario tiene el panel de Facebook/Instagram (decide si se muestra el menú).
 router.get('/facebook/status', (req, res) => {

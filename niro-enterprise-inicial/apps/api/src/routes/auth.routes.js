@@ -16,14 +16,24 @@ const {
 } = require('../lib/tokens');
 const { audit } = require('../lib/audit');
 const { requireAuth, requireCsrf } = require('../middleware/auth');
-const { loginSchema, changePasswordSchema, whatsappQrCompleteSchema } = require('../validation/auth.validation');
+const { loginSchema, changePasswordSchema, whatsappQrCompleteSchema, googleLoginSchema } = require('../validation/auth.validation');
 const { HttpError } = require('../lib/errors');
 const whatsapp = require('../lib/whatsapp');
 const whatsappQr = require('../lib/whatsappQr');
+const googleAuth = require('../lib/googleAuth');
 
 const router = express.Router();
 
 const loginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  standardHeaders: true,
+  legacyHeaders: false
+});
+
+// "Entrar con Google" permite registrarse (alta abierta): se limita igual que el login para
+// que nadie pueda crear organizaciones en ráfaga ni probar tokens sin parar.
+const googleLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 20,
   standardHeaders: true,
@@ -160,12 +170,15 @@ function sanitizeUser(user) {
     role: user.role,
     organizationId: user.organizationId,
     mustChangePassword: user.mustChangePassword,
+    avatarUrl: require('../lib/userAvatars').userAvatarUrl(user, user.organization),
+    // Estrella «Socio verificado»: titular de una solicitud de socio aprobada (y con el programa sin suspender).
+    partnerVerified: Boolean(user.partnerVerifiedAt),
     permissions: require('../lib/permissions').effectivePermissions(user),
     organization: user.organization
       ? {
           id: user.organization.id, name: user.organization.name, slug: user.organization.slug,
           // Qué módulos ve: WhatsApp, Facebook/Instagram o ambos (lo define el superadmin).
-          services: { whatsapp: user.organization.whatsappEnabled !== false, facebook: Boolean(user.organization.facebookEnabled) }
+          services: { whatsapp: user.organization.whatsappEnabled !== false, facebook: Boolean(user.organization.facebookEnabled), affiliate: Boolean(user.organization.affiliateEnabled) }
         }
       : null
   };
@@ -215,6 +228,10 @@ async function createQrFlow(req) {
     && hashToken(browserBinding) === browserFlow.bindingHash
   ) {
     const currentStatus = whatsappQr.getStatus(browserFlowId);
+    // Ese QR ya estaba abierto antes de que llegara con el enlace del socio: se le suma el referido si aún es un alta nueva.
+    if (req.body && req.body.ref && browserFlow.pendingOrganization) {
+      await require('../lib/affiliates').attachReferral(browserFlow.organizationId, req.body.ref, { pendingOnly: true }).catch(() => {});
+    }
     if (currentStatus.status !== 'disconnected') {
       const currentOrganization = await prisma.organization.findUnique({
         where: { id: browserFlow.organizationId },
@@ -245,10 +262,18 @@ async function createQrFlow(req) {
       name: 'Nueva empresa Niro',
       slug: `niro-${flowId.toLowerCase()}`,
       active: false,
+      // Toda cuenta nueva arranca con los servicios disponibles habilitados (WhatsApp y Facebook/Instagram).
+      // El superadmin puede apagar alguno después por cliente.
+      facebookEnabled: true,
       settings: { create: {} }
     },
     include: { users: { where: { role: 'OWNER', active: true }, select: { id: true } } }
   });
+  // Llegó con el enlace de un socio (/r/CODIGO): queda ligado a él. Si el número resulta ser de una organización
+  // que ya existía, este espacio temporal se descarta y no cambia nada (un cliente actual no se vuelve referido).
+  if (req.body && req.body.ref) {
+    await require('../lib/affiliates').attachReferral(flowId, req.body.ref, { pendingOnly: true }).catch((err) => console.error('[affiliates] referido no guardado', err.message));
+  }
   // The QR login is deliberately independent from the persistent organization
   // socket. This is the WhatsApp Web behavior: every browser gets a new QR and
   // cannot inherit a connected session from another browser.
@@ -517,6 +542,112 @@ router.post('/login', loginLimiter, async (req, res, next) => {
     });
 
     res.json({ user: sanitizeUser(user) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+// "Entrar con Google": el navegador envía el id_token (credential) de Google Identity Services.
+// Se verifica la firma contra el JWKS de Google (ver lib/googleAuth). Sin GOOGLE_CLIENT_ID
+// configurado la ruta se comporta como si no existiera (404) y todo sigue igual que hoy con QR y contraseña.
+router.post('/google', googleLimiter, async (req, res, next) => {
+  try {
+    if (!googleAuth.isEnabled()) throw new HttpError(404, 'El acceso con Google no está habilitado');
+    const { credential } = googleLoginSchema.parse(req.body);
+
+    let profile;
+    try {
+      profile = await googleAuth.verifyIdToken(credential);
+    } catch {
+      // Nunca se registra ni se devuelve el token ni el detalle de por qué falló la validación.
+      throw new HttpError(401, 'No se pudo validar el acceso con Google');
+    }
+
+    const existing = await prisma.user.findUnique({ where: { email: profile.email }, include: { organization: true } });
+
+    if (existing) {
+      // Mismas reglas que /login: un usuario inactivo o de una organización inactiva no entra.
+      // Google no puede cambiar el rol ni la organización de una cuenta que ya existe.
+      if (!existing.active) throw new HttpError(401, 'Credenciales inválidas');
+      if (existing.organizationId && (!existing.organization || !existing.organization.active)) {
+        throw new HttpError(401, 'Credenciales inválidas');
+      }
+
+      let user = existing;
+      // Vincular el Google a la cuenta la primera vez (y guardar la foto si no tiene una propia).
+      if (!existing.googleId) {
+        user = await prisma.user.update({
+          where: { id: existing.id },
+          data: {
+            googleId: profile.sub,
+            googleAvatarUrl: existing.googleAvatarUrl || (profile.picture || null)
+          },
+          include: { organization: true }
+        }).catch(async (err) => {
+          // El googleId es único: si ese Google ya está vinculado a otra cuenta, no se toca nada y se entra igual.
+          if (err && err.code === 'P2002') return existing;
+          throw err;
+        });
+      }
+
+      await issueSession(res, user, req);
+      await audit(prisma, {
+        organizationId: user.organizationId,
+        actorUserId: user.id,
+        action: 'auth.login.success',
+        entityType: 'User',
+        entityId: user.id,
+        metadata: { method: 'google' }
+      });
+      return res.json({ user: sanitizeUser(user) });
+    }
+
+    // Alta abierta: cualquiera con un Gmail verificado crea su cuenta con su propia organización.
+    const suffix = crypto.randomBytes(6).toString('hex');
+    const adminName = profile.name || profile.email.split('@')[0];
+    const companyName = profile.name ? `Empresa de ${profile.name}` : `Empresa de ${profile.email.split('@')[0]}`;
+    const randomPassword = crypto.randomBytes(32).toString('base64url');
+    const passwordHash = await hashPassword(randomPassword);
+
+    const owner = await prisma.$transaction(async (tx) => {
+      const organization = await tx.organization.create({
+        data: {
+          name: companyName,
+          slug: `niro-g-${suffix}`,
+          active: true,
+          trialEndsAt: new Date(Date.now() + 24 * 3600 * 1000),
+          // La cuenta nueva arranca con todos los servicios disponibles (WhatsApp y Facebook/Instagram).
+          facebookEnabled: true,
+          settings: { create: {} }
+        }
+      });
+      return tx.user.create({
+        data: {
+          organizationId: organization.id,
+          name: adminName,
+          email: profile.email,
+          passwordHash,
+          role: 'OWNER',
+          active: true,
+          mustChangePassword: false,
+          googleId: profile.sub,
+          googleAvatarUrl: profile.picture || null
+        },
+        include: { organization: true }
+      });
+    });
+
+    await issueSession(res, owner, req);
+    await audit(prisma, {
+      organizationId: owner.organizationId,
+      actorUserId: owner.id,
+      action: 'auth.login.success',
+      entityType: 'User',
+      entityId: owner.id,
+      metadata: { method: 'google', registered: true }
+    });
+    // needsWhatsapp: el front lo lleva a conectar su WhatsApp por QR desde Conexiones.
+    return res.json({ user: sanitizeUser(owner), needsWhatsapp: true });
   } catch (err) {
     next(err);
   }

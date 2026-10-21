@@ -53,7 +53,9 @@ const updateConversationSchema = z
     subject: z.string().max(200).nullable().optional(),
     tags: z.array(z.string().min(1).max(30)).max(15).optional(),
     // Cómo terminó la conversación: obligatorio al cerrarla/resolverla (ver lib/outcomes.js).
-    outcome: outcomeInput.optional()
+    outcome: outcomeInput.optional(),
+    // Movimiento hecho desde el tablero del CRM: identifica el gesto para el aviso de etapa (no se duplica al reintentar).
+    crmMoveId: z.string().min(4).max(80).optional()
   })
   .refine((data) => Object.keys(data).length > 0, { message: 'No hay cambios para aplicar' });
 

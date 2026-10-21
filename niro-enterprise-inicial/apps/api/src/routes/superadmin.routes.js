@@ -169,6 +169,23 @@ router.patch('/organizations/:id', requireCsrf, async (req, res, next) => {
   }
 });
 
+// Eliminar un cliente con TODOS sus datos (lib/orgDeletion.js). Primero se consulta qué se va a borrar; para
+// borrarlo hay que escribir el nombre o el número de la cuenta. No se puede deshacer.
+router.get('/organizations/:id/deletion', async (req, res, next) => {
+  try {
+    res.json({ deletion: await require('../lib/orgDeletion').summary(req.params.id) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.post('/organizations/:id/delete', requireCsrf, async (req, res, next) => {
+  try {
+    res.json(await require('../lib/orgDeletion').remove(req.params.id, { actorUserId: req.auth.userId, confirm: req.body && req.body.confirm }));
+  } catch (err) {
+    next(err);
+  }
+});
 
 // ---------- Facturación / clientes ----------
 router.get('/billing/overview', async (_req, res, next) => {
@@ -177,6 +194,7 @@ router.get('/billing/overview', async (_req, res, next) => {
       orderBy: { createdAt: 'desc' },
       include: {
         plan: { select: { id: true, name: true, maxAgents: true } },
+        referredBy: { select: { name: true } },
         _count: { select: { users: true, contacts: true } },
         users: { where: { role: 'OWNER' }, select: { name: true, email: true }, take: 1 },
         billingPayments: { where: { status: { in: ['paid', 'pending'] } }, orderBy: { createdAt: 'desc' }, take: 5 },
@@ -192,6 +210,9 @@ router.get('/billing/overview', async (_req, res, next) => {
       return {
         id: o.id, name: o.name, active: o.active, createdAt: o.createdAt,
         services: { whatsapp: o.whatsappEnabled !== false, facebook: Boolean(o.facebookEnabled) },
+        affiliate: { enabled: o.affiliateEnabled, requested: Boolean(o.affiliateRequestedAt), code: o.affiliateCode },
+        referredBy: o.referredBy?.name || null,
+        referredById: o.referredByOrgId || null,
         phone: o.callAccounts[0]?.phoneNumber || null,
         owner: o.users[0] || null,
         users: o._count.users, contacts: o._count.contacts,
@@ -331,10 +352,21 @@ function parsePlan(body, { partial = false } = {}) {
     if (!Number.isInteger(agents) || agents < 0 || agents > 1000) throw new HttpError(400, 'Los agentes permitidos deben ser un número entero entre 0 y 1000');
     data.maxAgents = agents;
   }
+  if (!partial || has('maxLines')) {
+    // Líneas de WhatsApp (números) del plan. Mínimo 1: todo plan tiene al menos una línea.
+    const lines = has('maxLines') ? Number(body?.maxLines) : 1;
+    if (!Number.isInteger(lines) || lines < 1 || lines > 1000) throw new HttpError(400, 'Las líneas de WhatsApp deben ser un número entero entre 1 y 1000');
+    data.maxLines = lines;
+  }
   if (has('description')) data.description = String(body.description ?? '').trim().slice(0, 200) || null;
   if (has('features')) {
     if (!Array.isArray(body.features)) throw new HttpError(400, 'Las características deben ser una lista');
     data.features = body.features.map((f) => String(f).trim().slice(0, 80)).filter(Boolean).slice(0, 12);
+  }
+  if (!partial || has('modules')) {
+    const modules = has('modules') ? String(body.modules) : 'whatsapp';
+    if (!['whatsapp', 'social', 'combined'].includes(modules)) throw new HttpError(400, 'Elegí qué incluye el plan: WhatsApp, redes sociales o combinado');
+    data.modules = modules;
   }
   if (has('active')) data.active = Boolean(body.active);
   if (has('popular')) data.popular = Boolean(body.popular);
@@ -385,6 +417,29 @@ router.delete('/plans/:id', requireCsrf, async (req, res, next) => {
     await prisma.plan.delete({ where: { id: plan.id } });
     await audit(prisma, { organizationId: null, actorUserId: req.auth.userId, action: 'plan.deleted', entityType: 'Plan', entityId: plan.id, metadata: { name: plan.name } });
     res.json({ ok: true });
+  } catch (err) { next(err); }
+});
+
+// ---- Pedidos de demostración (formulario de la página pública) ----
+router.get('/demo-requests', async (req, res, next) => {
+  try {
+    const status = ['new', 'contacted', 'closed'].includes(req.query.status) ? req.query.status : undefined;
+    const [requests, counts] = await Promise.all([
+      prisma.demoRequest.findMany({ where: status ? { status } : {}, orderBy: { createdAt: 'desc' }, take: 300 }),
+      prisma.demoRequest.groupBy({ by: ['status'], _count: true })
+    ]);
+    res.json({ requests: requests.map(({ ip, ...r }) => r), counts: Object.fromEntries(counts.map((c) => [c.status, c._count])) });
+  } catch (err) { next(err); }
+});
+
+router.patch('/demo-requests/:id', requireCsrf, async (req, res, next) => {
+  try {
+    const body = require('zod').z.object({ status: require('zod').z.enum(['new', 'contacted', 'closed']).optional(), note: require('zod').z.string().max(1000).optional() }).parse(req.body || {});
+    const existing = await prisma.demoRequest.findUnique({ where: { id: req.params.id } });
+    if (!existing) throw new HttpError(404, 'Solicitud no encontrada');
+    const updated = await prisma.demoRequest.update({ where: { id: existing.id }, data: body });
+    await audit(prisma, { organizationId: null, actorUserId: req.auth.userId, action: 'demo_request.updated', entityType: 'DemoRequest', entityId: updated.id, metadata: body });
+    res.json({ request: updated });
   } catch (err) { next(err); }
 });
 

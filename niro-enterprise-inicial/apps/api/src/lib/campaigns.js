@@ -201,6 +201,32 @@ async function recordCampaignMessage(organizationId, campaign, contactId, waMess
   });
 }
 
+// Multicanal: resuelve las líneas CONECTADAS por las que puede salir una campaña.
+//   'all'        → round-robin entre todas las líneas conectadas (orden: por defecto primero, luego por posición);
+//                  si no hay filas, cae a la línea por defecto (organizationId) si está conectada.
+//   id puntual   → esa línea, solo si está conectada.
+//   vacío/null   → la línea por defecto (organizationId) — retrocompatible con campañas de antes del multicanal.
+// Devuelve [] si no hay ninguna conectada (la campaña se pausa). WhatsappLine.id === sessionKey.
+async function campaignSendKeys(organizationId, sendLine) {
+  const whatsapp = require('./whatsapp');
+  const connected = (key) => whatsapp.getStatus(key).status === 'connected';
+  const value = String(sendLine || '').trim();
+  // Vacío → línea por defecto (retrocompatible).
+  if (!value) return connected(organizationId) ? [organizationId] : [];
+  // 'all' → todas las líneas conectadas (por defecto primero, luego por posición).
+  if (value === 'all') {
+    const lines = await prisma.whatsappLine.findMany({ where: { organizationId }, orderBy: [{ isDefault: 'desc' }, { position: 'asc' }] });
+    const keys = lines.map((l) => l.sessionKey).filter(connected);
+    if (keys.length) return keys;
+    return connected(organizationId) ? [organizationId] : [];
+  }
+  // Uno o varios ids separados por coma (subconjunto elegido con checkboxes): se rota SOLO entre esas,
+  // intersectadas con las conectadas, ordenadas por defecto→posición. WhatsappLine.id === sessionKey.
+  const wanted = [...new Set(value.split(',').map((s) => s.trim()).filter(Boolean))];
+  const lines = await prisma.whatsappLine.findMany({ where: { organizationId, id: { in: wanted } }, orderBy: [{ isDefault: 'desc' }, { position: 'asc' }] });
+  return lines.map((l) => l.sessionKey).filter(connected);
+}
+
 async function processNext(organizationId, campaignId) {
   const whatsapp = require('./whatsapp');
   const campaign = await prisma.campaign.findUnique({ where: { id: campaignId }, include: { attachment: true } });
@@ -218,15 +244,19 @@ async function processNext(organizationId, campaignId) {
     return;
   }
 
-  // Without a live WhatsApp session every send would throw and burn through the recipient list
-  // as FAILED. Pause instead, so the operator can reconnect and resume where it stopped.
-  if (whatsapp.getStatus(organizationId).status !== 'connected') {
+  // Multicanal: línea(s) por las que sale esta campaña (según campaign.sendLine). Sin ninguna conectada,
+  // cada envío fallaría y quemaría la lista como FAILED: se pausa para reconectar y retomar donde quedó.
+  const sendKeys = await campaignSendKeys(organizationId, campaign.sendLine);
+  if (sendKeys.length === 0) {
     await prisma.campaign.update({ where: { id: campaignId }, data: { status: 'PAUSED' } });
     activeTimers.delete(campaignId);
-    console.warn(`[campaigns] campaña ${campaignId} pausada: WhatsApp no está conectado`);
+    console.warn(`[campaigns] campaña ${campaignId} pausada: no hay línea de WhatsApp conectada para enviar`);
     await emitCampaignUpdate(organizationId, campaignId);
     return;
   }
+  // Round-robin cuando es "Todas (rotando)": el índice avanza con cada destinatario ya procesado (enviado o fallado).
+  const processed = await prisma.campaignRecipient.count({ where: { campaignId, status: { in: ['SENT', 'FAILED'] } } });
+  const sessionKey = sendKeys[processed % sendKeys.length];
 
   const next = await prisma.campaignRecipient.findFirst({
     where: { campaignId, status: 'PENDING' },
@@ -251,14 +281,14 @@ async function processNext(organizationId, campaignId) {
     let waMessageId;
     if (campaign.attachment) {
       const buffer = await readAttachmentBuffer(campaign.attachment);
-      waMessageId = await whatsapp.sendMedia(organizationId, target, {
+      waMessageId = await whatsapp.sendMedia(sessionKey, target, {
         buffer,
         mimetype: campaign.attachment.mimeType,
         fileName: campaign.attachment.fileName,
         caption: renderedMessage
       });
     } else {
-      waMessageId = await whatsapp.sendText(organizationId, target, renderedMessage);
+      waMessageId = await whatsapp.sendText(sessionKey, target, renderedMessage);
     }
     await prisma.campaignRecipient.update({
       where: { id: next.id },
@@ -361,6 +391,7 @@ async function resendCampaign(organizationId, campaignId) {
 
 module.exports = {
   processNext,
+  campaignSendKeys,
   sanitizeCampaign,
   getCounts,
   startCampaign,

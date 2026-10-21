@@ -6,18 +6,22 @@ import { Modal } from '../components/Modal';
 import { PageHeader, PageShell, StatCard, StatGrid } from '../components/PageKit';
 import '../styles/contacts.css';
 import { Ui } from '../components/Ui';
+import { groupSegments, type CrmSegment } from '../components/crm/segments';
+import { ImportContactsModal } from '../components/ImportContactsModal';
+import { describeNotification, newMoveId, type StageNotification } from '../components/crm/types';
 
 interface DirContact {
   id: string; name: string | null; phone: string | null; email: string | null; avatarUrl: string | null;
-  tags: string[]; createdAt: string; conversationId: string | null; crmStage: string | null;
+  tags: string[]; createdAt: string; conversationId: string | null;
+  /** Etapa del embudo de ventas, calculada igual que el tablero (aunque la conversación no tenga etiqueta). */
+  crmStage: { key: string; name: string; color: string } | null;
+  /** Tarjetas del contacto en tableros propios. */
+  crmBoards?: { boardId: string; boardName: string; stageId: string; stageName: string; color: string }[];
 }
-interface Directory { contacts: DirContact[]; total: number; page: number; pages: number; tags: string[]; stats: { total: number; withName: number; withPhone: number } }
+interface Directory { contacts: DirContact[]; total: number; page: number; pages: number; tags: string[]; segments?: CrmSegment[]; stats: { total: number; withName: number; withPhone: number } }
+// Multicanal: línea de WhatsApp para filtrar contactos por el número conectado (igual que en Historial).
+interface WaLineLite { id: string; name: string; phone: string | null; isDefault: boolean }
 
-const CRM_STAGES = [
-  { key: 'Abiertas', color: '#0284c7' }, { key: 'Pendientes', color: '#f59e0b' }, { key: 'Clientes', color: '#10b981' },
-  { key: 'Interesados', color: '#8b5cf6' }, { key: 'Cerradas', color: '#64748b' }
-];
-const stageColor = (stage: string | null) => CRM_STAGES.find((s) => s.key === stage)?.color || '#64748b';
 
 function formatPhone(phone: string | null) {
   if (!phone) return 'Sin teléfono';
@@ -50,10 +54,13 @@ export function Contacts() {
   const [tag, setTag] = useState('');
   const [stage, setStage] = useState('');
   const [named, setNamed] = useState(false);
+  const [line, setLine] = useState('');
+  const [lines, setLines] = useState<WaLineLite[]>([]);
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [edit, setEdit] = useState<DirContact | null>(null);
   const [remove, setRemove] = useState<DirContact | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [importing, setImporting] = useState(false);
   const toastTimer = useRef<number | undefined>(undefined);
 
   useEffect(() => { const t = window.setTimeout(() => { setDebounced(query); setPage(1); }, 300); return () => window.clearTimeout(t); }, [query]);
@@ -68,12 +75,16 @@ export function Contacts() {
       if (tag) params.set('tag', tag);
       if (stage) params.set('stage', stage);
       if (named) params.set('named', '1');
+      if (line) params.set('line', line);
       setData(await apiGet<Directory>(`/api/org/contacts/directory?${params}`));
       setError(null);
     } catch (err) { setError(err instanceof ApiError ? err.message : 'No se pudieron cargar los contactos'); }
     finally { setLoading(false); }
-  }, [page, debounced, tag, stage, named]);
+  }, [page, debounced, tag, stage, named, line]);
   useEffect(() => { load(); }, [load]);
+
+  // Las líneas conectadas: el selector "Número" solo aparece cuando hay más de una.
+  useEffect(() => { apiGet<{ lines: WaLineLite[] }>('/api/org/whatsapp/lines').then((d) => setLines(d.lines || [])).catch(() => {}); }, []);
 
   useEffect(() => {
     if (!menuFor) return;
@@ -93,11 +104,22 @@ export function Contacts() {
     finally { setSyncing(false); }
   }
 
-  async function sendToCrm(contact: DirContact, target: string) {
+  // Enviar a una etapa es un movimiento hecho a mano: si esa etapa tiene su aviso activado, el contacto lo recibe
+  // (igual que arrastrar la tarjeta en el tablero). El menú marca con «· avisa» las etapas que envían mensaje.
+  async function sendToCrm(contact: DirContact, target: CrmSegment) {
     setMenuFor(null);
-    try { await apiPost(`/api/org/contacts/${contact.id}/crm`, { stage: target }); flash(`${contact.name || formatPhone(contact.phone)}: enviado a ${target}`); await load(); }
-    catch (err) { flash(err instanceof ApiError ? err.message : 'No se pudo enviar al CRM'); }
+    const who = contact.name || formatPhone(contact.phone);
+    try {
+      const res = target.kind === 'funnel'
+        ? await apiPost<{ crmNotification?: StageNotification | null }>(`/api/org/contacts/${contact.id}/crm`, { stage: target.systemKey, moveId: newMoveId() })
+        : { crmNotification: (await apiPost<{ notification: StageNotification | null }>(`/api/org/crm/boards/${target.boardId}/place`, { contactId: contact.id, conversationId: contact.conversationId, stageId: target.stageId, moveId: newMoveId() })).notification };
+      const outcome = describeNotification(res.crmNotification);
+      flash(`${who}: enviado a ${target.kind === 'funnel' ? target.stageName : `${target.boardName} · ${target.stageName}`}.${outcome ? ` ${outcome.message}` : ''}`);
+      await load();
+    } catch (err) { flash(err instanceof ApiError ? err.message : 'No se pudo enviar al CRM'); }
   }
+  const segmentGroups = useMemo(() => groupSegments(data?.segments || []), [data?.segments]);
+  const firstStage = segmentGroups.find((group) => group.kind === 'funnel')?.stages[0];
 
   async function confirmRemove() {
     if (!remove) return;
@@ -106,7 +128,7 @@ export function Contacts() {
   }
 
   const stats = data?.stats;
-  const filtersActive = Boolean(tag || stage || named || debounced);
+  const filtersActive = Boolean(tag || stage || named || debounced || line);
   const pageNumbers = useMemo(() => {
     if (!data) return [];
     const pages: number[] = [];
@@ -119,6 +141,7 @@ export function Contacts() {
       <PageHeader tone="sky" icon={<Ui name="contact" size={22} />} hero={{ eyebrow: 'Libreta de contactos', title: 'Toda tu agenda, lista para vender.', text: 'Buscá, etiquetá y llevá cada contacto al CRM o a una campaña en un clic.', features: [{ icon: 'refresh', label: 'Sincronizado con tu teléfono' }, { icon: 'tag', label: 'Etiquetas' }, { icon: 'download', label: 'Exportación a Excel' }], art: ['user', 'contact', 'tag'] }} title="Contactos" subtitle="Todos los contactos de tu WhatsApp en un solo lugar: editá, etiquetá y enviá al CRM."
         actions={<>
           <button className="btn secondary" onClick={sync} disabled={syncing}>{syncing ? 'Sincronizando…' : <><Ui name="refresh" size={16} /> Sincronizar teléfono</>}</button>
+          <button className="btn secondary" onClick={() => setImporting(true)}><Ui name="plus" size={16} /> Importar contactos</button>
           <a className="btn" href="/api/org/contacts/export.csv" download><Ui name="download" size={16} /> Descargar contactos</a>
         </>} />
 
@@ -132,11 +155,18 @@ export function Contacts() {
       <div className="contacts-toolbar">
         <input className="input contacts-search" placeholder="Buscar por nombre, teléfono o email…" value={query} onChange={(e) => setQuery(e.target.value)} />
         <select className="input" value={stage} onChange={(e) => { setStage(e.target.value); setPage(1); }}>
-          <option value="">Todas las etapas CRM</option>{CRM_STAGES.map((s) => <option key={s.key} value={s.key}>{s.key}</option>)}
+          <option value="">Todas las etapas CRM</option>
+          {segmentGroups.map((group) => <optgroup key={group.boardId} label={group.boardName}>{group.stages.map((s) => <option key={s.id} value={s.id}>{s.stageName}</option>)}</optgroup>)}
         </select>
         <select className="input" value={tag} onChange={(e) => { setTag(e.target.value); setPage(1); }}>
           <option value="">Todas las etiquetas</option>{data?.tags.map((t) => <option key={t} value={t}>{t}</option>)}
         </select>
+        {lines.length > 1 && (
+          <select className="input" value={line} onChange={(e) => { setLine(e.target.value); setPage(1); }} title="Filtrar por número conectado">
+            <option value="">Todos los números</option>
+            {lines.map((l) => <option key={l.id} value={l.isDefault ? 'default' : l.id}>{l.phone ? `${l.name} · ${formatPhone(l.phone)}` : l.name}</option>)}
+          </select>
+        )}
         <label className="contacts-check"><input type="checkbox" checked={named} onChange={(e) => { setNamed(e.target.checked); setPage(1); }} /> Solo con nombre</label>
       </div>
 
@@ -160,21 +190,31 @@ export function Contacts() {
                     <div className="contact-menu" onClick={(e) => e.stopPropagation()}>
                       <button type="button" onClick={() => { setMenuFor(null); setEdit(c); }}><Ui name="edit" size={16} /> Editar contacto</button>
                       {c.conversationId && <button type="button" onClick={() => navigate(`/inbox?conversation=${c.conversationId}`)}><Ui name="chat" size={16} /> Abrir chat</button>}
-                      <div className="contact-menu-label">Enviar al CRM</div>
-                      {CRM_STAGES.map((s) => <button type="button" key={s.key} onClick={() => sendToCrm(c, s.key)}><i style={{ background: s.color }} /> {s.key}{c.crmStage === s.key && <Ui name="check" size={14} style={{ marginLeft: 'auto' }} />}</button>)}
+                      {segmentGroups.map((group) => (
+                        <div key={group.boardId} className="contact-menu-group">
+                          <div className="contact-menu-label">{group.kind === 'funnel' ? 'Enviar al CRM' : `Enviar a «${group.boardName}»`}</div>
+                          {group.stages.map((s) => {
+                            const here = s.kind === 'funnel' ? c.crmStage?.key === s.systemKey : Boolean(c.crmBoards?.some((item) => item.stageId === s.stageId));
+                            return <button type="button" key={s.id} onClick={() => sendToCrm(c, s)}><i style={{ background: s.color }} /> {s.stageName}{s.notifies && !here ? ' · avisa' : ''}{here && <Ui name="check" size={14} style={{ marginLeft: 'auto' }} />}</button>;
+                          })}
+                        </div>
+                      ))}
                       {canDelete && <><div className="contact-menu-sep" /><button type="button" className="danger" onClick={() => { setMenuFor(null); setRemove(c); }}><Ui name="trash" size={16} /> Eliminar contacto</button></>}
                     </div>
                   )}
                 </div>
               </div>
               <div className="contact-card-tags">
-                {c.crmStage && <span className="contact-chip crm" style={{ borderColor: stageColor(c.crmStage), color: stageColor(c.crmStage) }}><Ui name="tag" size={12} /> {c.crmStage}</span>}
+                {c.crmStage && <span className="contact-chip crm" style={{ borderColor: c.crmStage.color }} title="Etapa en el embudo de ventas"><i className="contact-chip-dot" style={{ background: c.crmStage.color }} /> {c.crmStage.name}</span>}
+                {c.crmBoards?.map((item) => <span key={item.stageId} className="contact-chip crm" style={{ borderColor: item.color }} title={`Tablero «${item.boardName}»`}><i className="contact-chip-dot" style={{ background: item.color }} /> {item.boardName} · {item.stageName}</span>)}
                 {c.tags.slice(0, 3).map((t) => <span key={t} className="contact-chip"># {t}</span>)}
                 {c.tags.length > 3 && <span className="contact-chip more">+{c.tags.length - 3}</span>}
               </div>
               <div className="contact-card-actions">
                 <button type="button" className="btn secondary small" onClick={() => setEdit(c)}>Editar</button>
-                <button type="button" className="btn small" onClick={() => sendToCrm(c, c.crmStage || 'Abiertas')}>{c.crmStage ? 'Ver en CRM' : 'Enviar a CRM'}</button>
+                {c.crmStage || c.crmBoards?.length
+                  ? <button type="button" className="btn small" onClick={() => navigate('/board')}>Ver en CRM</button>
+                  : <button type="button" className="btn small" disabled={!firstStage} onClick={() => firstStage && sendToCrm(c, firstStage)}>Enviar a CRM</button>}
               </div>
             </article>
           ))}
@@ -198,6 +238,7 @@ export function Contacts() {
         </Modal>
       )}
       {toast && <div className="contacts-toast">{toast}</div>}
+      {importing && <ImportContactsModal segments={data?.segments || []} tagOptions={data?.tags || []} onClose={() => setImporting(false)} onImported={() => { setPage(1); load(); }} />}
     </PageShell>
   );
 }

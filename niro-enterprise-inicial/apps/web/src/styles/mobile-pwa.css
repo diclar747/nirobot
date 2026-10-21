@@ -8,7 +8,7 @@ button:focus-visible, a:focus-visible { outline: 3px solid #38bdf8; outline-offs
 .modern-main-area > main { display: flex; flex-direction: column; }
 .modern-main-area > main > .crm-inbox-grid { flex: 1; min-height: 0; }
 .modern-main-area, .modern-main-area > main { min-width: 0; min-height: 0; }
-.mobile-menu-toggle, .mobile-brand, .mobile-menu-backdrop, .mobile-chat-navigation, .mobile-info-backdrop { display: none; }
+.mobile-menu-toggle, .mobile-brand, .mobile-menu-backdrop, .mobile-chat-navigation, .mobile-info-backdrop, .mobile-bottom-nav { display: none; }
 .pwa-install { position: fixed; bottom: max(16px, env(safe-area-inset-bottom)); left: 16px; z-index: 35; display: flex; align-items: center; gap: 7px; padding: 7px 13px 7px 7px; border: 1px solid #334b70; border-radius: 24px; background: #0b1329; color: #f8fafc; font: 600 12px inherit; box-shadow: 0 4px 20px #0003; cursor: pointer; }
 .pwa-install img { width: 30px; height: 30px; }
 .pwa-status { position: fixed; top: env(safe-area-inset-top, 0px); left: 50%; transform: translateX(-50%); max-width: calc(100% - 24px); z-index: 1200; padding: 10px 16px; border-radius: 0 0 14px 14px; background: #0b1329; color: #fff; box-shadow: 0 4px 20px #0004; font-size: 13px; }
@@ -34,7 +34,12 @@ button:focus-visible, a:focus-visible { outline: 3px solid #38bdf8; outline-offs
   .topbar-user-pill { padding: 3px; }
   .topbar-user-pill > svg { display: none; }
   .modern-sidebar, .modern-sidebar.collapsed { display: none; }
-  .mobile-menu-open .modern-sidebar { display: flex; position: fixed; left: 0; top: env(safe-area-inset-top); bottom: 0; width: min(300px, 85vw); z-index: 110; padding-bottom: calc(80px + env(safe-area-inset-bottom)); box-shadow: 12px 0 40px #0004; }
+  .mobile-menu-open .modern-sidebar { display: flex; position: fixed; right: 0; left: auto; top: env(safe-area-inset-top); bottom: 0; width: min(330px, 90vw); z-index: 110; padding: 8px 10px calc(16px + env(safe-area-inset-bottom)); border-radius: 22px 0 0 22px; box-shadow: -20px 0 60px #0007; overflow-y: auto; animation: nw-drawer-in 0.24s cubic-bezier(.22, 1, .36, 1); }
+  @keyframes nw-drawer-in { from { transform: translateX(100%); } to { transform: translateX(0); } }
+  .mobile-menu-open .modern-sidebar .sidebar-nav-item { min-height: 52px; border-radius: 14px; margin: 2px 0; font-size: 15px; }
+  .mobile-menu-open .modern-sidebar .sidebar-nav-item-content { gap: 14px; }
+  .mobile-menu-open .modern-sidebar .sidebar-nav-item-content svg { width: 22px; height: 22px; }
+  .mobile-menu-open .modern-sidebar .sidebar-mascot-promo-card { display: none; }
   .mobile-menu-open .modern-sidebar.collapsed .sidebar-nav-item-content span, .mobile-menu-open .modern-sidebar.collapsed .sidebar-brand-box > div { display: block; }
   .mobile-menu-open .modern-sidebar.collapsed .sidebar-nav-item-content { justify-content: flex-start; }
   .sidebar-collapse-toggle { display: none; }
@@ -65,6 +70,12 @@ button:focus-visible, a:focus-visible { outline: 3px solid #38bdf8; outline-offs
   .chat-bubble { max-width: 100%; overflow-wrap: anywhere; border-radius: 17px; }
   .chat-bubble-container { max-width: 90%; }
   .chat-bubble-container.note { max-width: 100%; }
+  .chat-bubble-container.inbound, .chat-bubble-container.outbound { max-width: calc(100% - 46px); }
+  .chat-bubble-container.inbound { margin-left: 36px; }
+  .chat-bubble-container.outbound { margin-right: 36px; }
+  .chat-msg-avatar { width: 26px; height: 26px; }
+  .chat-bubble-container.inbound .chat-msg-avatar { left: -34px; }
+  .chat-bubble-container.outbound .chat-msg-avatar { right: -34px; }
   .crm-chat-composer { flex-shrink: 0; flex-wrap: wrap; gap: 4px; padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); }
   .crm-chat-textarea { min-width: 100%; order: -1; font-size: 16px; min-height: 46px; max-height: 120px; border-radius: 16px; }
   .composer-action-btn { min-width: 40px; min-height: 40px; }
@@ -125,6 +136,43 @@ button:focus-visible, a:focus-visible { outline: 3px solid #38bdf8; outline-offs
   .crm-chat-header, .crm-chat-header-actions, .crm-chat-composer { flex-wrap: wrap; }
   .crm-chat-header-actions { gap: 5px; }
   .crm-chat-textarea { min-width: 100%; order: -1; }
+}
+
+/* ---- Navegación inferior tipo app (solo celular) ---- */
+@media (max-width: 860px) {
+  .mobile-bottom-nav {
+    display: flex;
+    position: fixed;
+    left: 0; right: 0; bottom: 0;
+    z-index: 100;
+    background: var(--bg-surface);
+    border-top: 1px solid var(--border-color);
+    padding: 4px 4px calc(4px + env(safe-area-inset-bottom));
+    justify-content: space-around;
+    align-items: stretch;
+    box-shadow: 0 -6px 20px #0002;
+  }
+  .mbn-item {
+    flex: 1;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 3px;
+    background: transparent; border: 0; cursor: pointer;
+    color: var(--text-dim); font: inherit; font-size: 11px; font-weight: 600;
+    padding: 6px 2px; min-height: 52px; text-decoration: none;
+    border-radius: 12px;
+  }
+  .mbn-item svg { width: 23px; height: 23px; flex-shrink: 0; }
+  .mbn-item.active { color: var(--primary-glow); }
+  .mbn-item:active { background: var(--bg-hover, #ffffff10); }
+  /* Que la barra no tape el último chat de la lista ni la última tarjeta del tablero */
+  .crm-conv-list-items { padding-bottom: calc(66px + env(safe-area-inset-bottom)) !important; }
+  .crm-board-column-body { padding-bottom: calc(62px + env(safe-area-inset-bottom)); }
+  .crm-board-wrap { padding-bottom: calc(66px + env(safe-area-inset-bottom)); }
+  /* Como WhatsApp: al abrir un chat o el menú, la barra inferior se oculta para dar lugar al composer/teclado */
+  body:has(.crm-inbox-grid.mobile-chat-open) .mobile-bottom-nav,
+  body:has(.mobile-menu-open) .mobile-bottom-nav { display: none; }
+  /* Filtros de Contactos: controles a todo el ancho, prolijos */
+  .contacts-toolbar .contacts-search, .contacts-toolbar select.input { flex: 1 1 100%; width: 100%; min-width: 0; }
+  .contacts-toolbar .contacts-check { flex: 1 1 100%; }
 }
 
 .pwa-install { cursor: default; }

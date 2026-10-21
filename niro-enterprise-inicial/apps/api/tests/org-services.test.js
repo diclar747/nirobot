@@ -35,7 +35,7 @@ async function superadmin() {
 describe('servicios por cliente', () => {
   test('por defecto un cliente nuevo tiene solo WhatsApp', async () => {
     const { agent, user } = await client();
-    expect(user.organization.services).toEqual({ whatsapp: true, facebook: false });
+    expect(user.organization.services).toEqual({ whatsapp: true, facebook: false, affiliate: false });
     expect((await agent.get('/api/org/contacts')).status).toBe(200);
     expect((await agent.get('/api/org/facebook/status')).body).toEqual({ enabled: false });
     expect((await agent.get('/api/facebook/authz')).status).toBe(403);
@@ -43,7 +43,7 @@ describe('servicios por cliente', () => {
 
   test('solo Facebook: WhatsApp bloqueado (403 SERVICE_DISABLED), cuenta y Facebook abiertos', async () => {
     const { agent, user } = await client({ whatsappEnabled: false, facebookEnabled: true });
-    expect(user.organization.services).toEqual({ whatsapp: false, facebook: true });
+    expect(user.organization.services).toEqual({ whatsapp: false, facebook: true, affiliate: false });
     for (const path of ['/api/org/contacts', '/api/org/conversations', '/api/org/campaigns', '/api/org/dashboard-stats']) {
       const res = await agent.get(path);
       expect([path, res.status, res.body.code]).toEqual([path, 403, 'SERVICE_DISABLED']);

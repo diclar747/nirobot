@@ -9,10 +9,10 @@ import type { Conversation, Message } from '../types';
 
 export interface AppNotification {
   id: string;
-  type: 'message' | 'transfer' | 'facebook';
+  type: 'message' | 'transfer' | 'facebook' | 'internal' | 'internal-transfer';
   title: string;
   body: string;
-  /** Para 'facebook' no hay chat: se abre la sección del panel (section). */
+  /** Para 'facebook' no hay chat: se abre la sección del panel (section). Para 'internal' es la persona del chat interno. */
   conversationId: string;
   section?: string;
   at: number;
@@ -50,7 +50,10 @@ function preview(m: Message) {
 }
 
 function targetOf(n: Pick<AppNotification, 'type' | 'conversationId' | 'section'>) {
-  return n.type === 'facebook' ? `/facebook-instagram/${n.section || 'notificaciones'}` : `/inbox?conversation=${n.conversationId}`;
+  if (n.type === 'facebook') return `/facebook-instagram/${n.section || 'notificaciones'}`;
+  // Chat interno: ?internal=<persona> abre ese chat; ?internal=transfers, las transferencias pendientes.
+  if (n.type === 'internal' || n.type === 'internal-transfer') return `/inbox?internal=${encodeURIComponent(n.conversationId)}`;
+  return `/inbox?conversation=${n.conversationId}`;
 }
 
 export function NotificationsProvider({ children }: { children: ReactNode }) {
@@ -99,15 +102,16 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
     document.title = unread > 0 ? `(${unread}) ${baseTitle.current}` : baseTitle.current;
   }, [unread]);
 
-  const push = useCallback((n: Omit<AppNotification, 'id' | 'at' | 'read'>) => {
+  const push = useCallback((n: Omit<AppNotification, 'id' | 'at' | 'read'>, opts: { toast?: boolean } = {}) => {
     const notification: AppNotification = { ...n, id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`, at: Date.now(), read: false };
     setItems((cur) => [notification, ...cur].slice(0, MAX_ITEMS));
     const p = prefsRef.current;
-    if (n.type === 'transfer' ? p.soundTransfers : p.soundMessages) (n.type === 'transfer' ? playTransferSound : playMessageSound)(p.volume);
-    if (p.popups) {
+    const isTransfer = n.type === 'transfer' || n.type === 'internal-transfer';
+    if (isTransfer ? p.soundTransfers : p.soundMessages) (isTransfer ? playTransferSound : playMessageSound)(p.volume);
+    if (p.popups && opts.toast !== false) {
       const toast = { id: notification.id, notification };
       setToasts((cur) => [toast, ...cur].slice(0, 3));
-      window.setTimeout(() => setToasts((cur) => cur.filter((t) => t.id !== toast.id)), n.type === 'transfer' ? 15000 : 6500);
+      window.setTimeout(() => setToasts((cur) => cur.filter((t) => t.id !== toast.id)), isTransfer ? 15000 : 6500);
     }
     if (p.desktop && typeof Notification !== 'undefined' && Notification.permission === 'granted' && document.hidden) {
       try {
@@ -136,11 +140,15 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
 
     const onTransfer = ({ conversation, fromAgent, note }: { conversation: Conversation; fromAgent: string; note: string | null }) => {
       conversationCache.current.delete(conversation.id);
-      push({ type: 'transfer', conversationId: conversation.id, title: `${fromAgent} te transfirió un chat`, body: `${contactLabel(conversation.contact)}${note ? ` — ${note}` : ''}` });
+      // En la bandeja ya aparece el aviso con Aceptar/Rechazar: acá solo queda en la campana (sin otra tarjeta flotante).
+      const onInbox = window.location.pathname.startsWith('/inbox');
+      push({ type: 'transfer', conversationId: conversation.id, title: `${fromAgent} te transfirió un chat`, body: `${contactLabel(conversation.contact)}${note ? ` — ${note}` : ''}` }, { toast: !onInbox });
     };
 
     const onMessage = async ({ conversationId, message }: { conversationId: string; message: Message }) => {
       if (message.direction !== 'INBOUND') return;
+      // El historial importado de WhatsApp no es un mensaje nuevo: no avisa, no suena y no suma a la campana.
+      if (message.imported) return;
       const watching = activeConversation.current === conversationId && document.hasFocus() && !document.hidden;
       if (watching) return;
       const conversation = await fetchConversation(conversationId);
@@ -158,11 +166,33 @@ export function NotificationsProvider({ children }: { children: ReactNode }) {
 
     const onConversationUpdated = ({ conversation }: { conversation: Conversation }) => { conversationCache.current.set(conversation.id, { at: Date.now(), conversation }); };
 
+    // Chat interno: mensajes de compañeros (salvo el chat que estoy mirando) y transferencias que me llegan.
+    const onInternalMessage = ({ message, sender, peerId }: { message: { senderUserId: string; kind?: string; content: string; attachment: { mimeType: string } | null; voice?: boolean; transfer?: { acceptedBy: { id: string } | null } | null }; sender: { id: string; name: string }; peerId?: string }) => {
+      if (message.senderUserId === userId || !peerId) return;
+      // Quien acepta una transferencia ya sabe que la tomó: el aviso de la tarjeta es para la otra persona.
+      if (message.kind === 'transfer' && message.transfer?.acceptedBy?.id === userId) return;
+      const watching = activeConversation.current === `internal:${peerId}` && document.hasFocus() && !document.hidden;
+      if (watching) return;
+      const body = message.kind === 'transfer' ? 'Te pasó esta conversación con su historial'
+        : message.attachment ? (message.voice ? 'Nota de voz' : message.attachment.mimeType.startsWith('image/') ? 'Foto' : message.attachment.mimeType.startsWith('video/') ? 'Video' : 'Archivo')
+        : (message.content || 'Nuevo mensaje').replace(/\s+/g, ' ').slice(0, 110);
+      push({ type: 'internal', conversationId: peerId, title: `🔒 ${sender.name} · chat interno`, body });
+    };
+    const onInternalTransfer = ({ transfer, action }: { transfer: { from: { id: string; name: string }; requester: { name: string }; to: { id: string } | null; department: { name: string } | null; note: string | null }; action: string }) => {
+      if (action !== 'created' || transfer.from.id === userId) return;
+      const onInbox = window.location.pathname.startsWith('/inbox');
+      push({ type: 'internal-transfer', conversationId: 'transfers', title: `🔄 ${transfer.from.name} te transfirió un chat interno`, body: `Conversación con ${transfer.requester.name}${transfer.department && !transfer.to ? ` (área ${transfer.department.name})` : ''}${transfer.note ? ` — ${transfer.note}` : ''}` }, { toast: !onInbox });
+    };
+
     socket.on('transfer:incoming', onTransfer);
     socket.on('message:new', onMessage);
     socket.on('conversation:updated', onConversationUpdated);
     socket.on('facebook:notification', onFacebook);
-    return () => { socket.off('transfer:incoming', onTransfer); socket.off('message:new', onMessage); socket.off('conversation:updated', onConversationUpdated); socket.off('facebook:notification', onFacebook); };
+    socket.on('internal:message', onInternalMessage);
+    socket.on('internal:transfer', onInternalTransfer);
+    return () => {
+      socket.off('internal:message', onInternalMessage);
+      socket.off('internal:transfer', onInternalTransfer); socket.off('transfer:incoming', onTransfer); socket.off('message:new', onMessage); socket.off('conversation:updated', onConversationUpdated); socket.off('facebook:notification', onFacebook); };
   }, [enabled, userId, push, fetchConversation]);
 
   const markRead = useCallback((id: string) => setItems((cur) => cur.map((n) => (n.id === id ? { ...n, read: true } : n))), []);

@@ -67,11 +67,15 @@ function dateRange(req) {
 
 async function buildWhere(req) {
   const { organizationId } = req.auth;
-  const { q, direction, status, type, origin, agentId, departmentId } = req.query;
+  const { q, direction, status, type, origin, agentId, departmentId, line } = req.query;
+  // Filtro por línea de WhatsApp (multicanal): 'all'/vacío = todas; 'default' = la línea por defecto
+  // (conversaciones con lineId null, incluido todo el historial previo al multicanal); otro valor = ese lineId.
+  const lineWhere = !line || line === 'all' ? {} : (line === 'default' ? { lineId: null } : { lineId: String(line) });
   return {
     conversation: {
       organizationId,
       ...(await conversationScopeWhere(req)),
+      ...lineWhere,
       ...(departmentId ? { departmentId: String(departmentId) } : {})
     },
     direction: direction && ['INBOUND', 'OUTBOUND'].includes(String(direction)) ? String(direction) : { in: ['INBOUND', 'OUTBOUND'] },

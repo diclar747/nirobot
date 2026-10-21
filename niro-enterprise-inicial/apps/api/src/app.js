@@ -59,11 +59,14 @@ app.get('/api/health', async (_req, res) => {
 });
 
 app.use(publicRoutes);
+app.use('/api/public/site', require('./routes/public-site.routes'));
 app.use('/api/auth', authRoutes);
+app.use('/api/superadmin/affiliates', require('./routes/affiliates-admin.routes'));
 app.use('/api/superadmin', superadminRoutes);
 const billingRoutes = require('./routes/billing.routes');
 const { subscriptionGate } = require('./middleware/subscription');
 app.use('/api/billing/webhook', billingRoutes.webhook);
+app.use('/api/wa-official/webhook', require('./routes/waofficial.routes').webhook);
 // nginx (auth_request) consulta esto en cada pedido a /facebook/: el panel solo se usa con sesión de
 // Niro viva, organización habilitada y prueba/plan al día. Solo 204/401/403 (auth_request no acepta otros).
 app.get('/api/facebook/authz', require('./middleware/auth').requireAuth, async (req, res) => {
@@ -92,10 +95,16 @@ app.post('/api/facebook/internal/plan-status', async (req, res) => {
   }
   res.json({ blocked });
 });
+// Panel de Facebook/Instagram → WhatsApp de Niro (Estado y grupos desde "Crear publicación"). Interno, con la contraseña técnica.
+app.use('/api/facebook/internal/whatsapp', require('./routes/facebook-whatsapp.routes'));
+app.use('/api/facebook/internal/media', require('./routes/facebook-media.routes'));
+app.use('/api/facebook/internal/contacts', require('./routes/facebook-contacts.routes'));
 app.use('/api/org', subscriptionGate);
 // Cliente sin WhatsApp habilitado (solo Facebook): las funciones de WhatsApp responden 403 SERVICE_DISABLED.
 app.use('/api/org', require('./lib/orgServices').whatsappServiceGate);
 app.use('/api/org/billing', billingRoutes.router);
+app.use('/api/org/affiliate', require('./routes/affiliate.routes'));
+app.use('/api/org/crm', require('./routes/crm.routes'));
 app.use('/api/org', orgRoutes);
 app.use('/api/org/contacts', contactsRoutes);
 app.use('/api/org/groups', require('./routes/groups.routes'));
@@ -105,10 +114,14 @@ app.use('/api/org/conversations', conversationsRoutes);
 app.use('/api/org/orders', ordersRoutes);
 app.use('/api/org/reports', reportsRoutes);
 app.use('/api/org/sms', require('./routes/sms.routes'));
+app.use('/api/org/wallet', require('./routes/wallet.routes'));
+app.use('/api/org/wa-official', require('./routes/waofficial.routes').router);
 app.use('/api/org/management', require('./routes/management.routes'));
 app.use('/api/org/whatsapp', whatsappRoutes);
 app.use('/api/org/campaigns', campaignsRoutes);
 app.use('/api/org/quick-replies', require('./routes/quick-replies.routes'));
+app.use('/api/org/internal-chat', require('./routes/internal-chat.routes'));
+app.use('/api/org/profile', require('./routes/profile.routes'));
 app.use('/api/org/ai', aiRoutes);
 app.use('/api/org/bot-flow', botFlowRoutes);
 app.use('/api/org/push', pushRoutes);
@@ -117,6 +130,7 @@ app.use('/api/org/wa-calls', callRoutes);
 app.use('/api/org/statuses', statusesRoutes);
 app.use('/api/org/status-posts', statusPostsRoutes);
 app.use('/api/org/status-campaigns', statusCampaignsRoutes);
+app.use('/api/org/media-library', require('./routes/media-library.routes'));
 app.use('/api/v1', apiRoutes);
 app.use(WIDGET_PATH_PREFIX, widgetRoutes);
 

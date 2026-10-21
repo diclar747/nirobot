@@ -1,0 +1,67 @@
+/* Foto de perfil del equipo (Mi perfil y edición de usuarios). */
+.avatar-editor {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  margin: 4px 0 14px;
+}
+
+.avatar-editor-photo {
+  position: relative;
+  width: 84px;
+  height: 84px;
+  border-radius: 50%;
+  overflow: hidden;
+  flex-shrink: 0;
+  background: var(--primary-soft, var(--bg-surface-2));
+  color: var(--primary, var(--text-main));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 28px;
+  font-weight: 800;
+}
+
+.avatar-editor-photo img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.avatar-editor-busy {
+  position: absolute;
+  inset: 0;
+  background: color-mix(in srgb, #000 40%, transparent);
+}
+
+.avatar-editor-busy::after {
+  content: '';
+  position: absolute;
+  inset: calc(50% - 12px);
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  border: 3px solid #fff8;
+  border-top-color: #fff;
+  animation: avatar-editor-spin 0.8s linear infinite;
+}
+
+@keyframes avatar-editor-spin { to { transform: rotate(360deg); } }
+
+.avatar-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.avatar-editor-actions small {
+  flex-basis: 100%;
+  color: var(--text-dim);
+  font-size: 11.5px;
+}
+
+.avatar-editor-actions .avatar-editor-error {
+  color: var(--danger, #ef4444);
+}

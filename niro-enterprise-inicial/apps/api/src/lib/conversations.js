@@ -21,7 +21,11 @@ function sanitizeConversation(conversation) {
     status: conversation.status,
     priority: conversation.priority,
     channel: conversation.channel,
+    // Línea de WhatsApp del chat (multicanal). null = línea por defecto de la organización (historial previo).
+    lineId: conversation.lineId || null,
     tags: conversation.tags,
+    // Archivada del embudo del CRM con "Limpiar tablero" (sigue en la bandeja; el tablero no la muestra).
+    crmArchivedAt: conversation.crmArchivedAt || null,
     createdAt: conversation.createdAt,
     updatedAt: conversation.updatedAt,
     contact: conversation.contact ? { ...conversation.contact, avatarUrl: contactAvatarUrlFor(conversation.contact.avatarUrl) } : null,
@@ -48,6 +52,7 @@ function sanitizeMessage(message) {
     transcription: message.transcription || null,
     reactions: Array.isArray(message.reactions) ? message.reactions : [],
     staffOnly: Boolean(message.staffOnly),
+    imported: Boolean(message.imported),
     createdAt: message.createdAt,
     sender: message.sender ? { id: message.sender.id, name: message.sender.name } : null,
     attachment: sanitizeAttachment(message.attachment)
@@ -61,12 +66,14 @@ function sanitizeMessage(message) {
 function broadcastMessage(organizationId, conversationId, message) {
   const payload = sanitizeMessage(message);
   // Integraciones externas: un mensaje entrante es el evento más pedido de la API.
-  if (message.direction === 'INBOUND') {
+  // El historial importado no es un mensaje que acaba de llegar: no dispara webhooks.
+  if (message.direction === 'INBOUND' && !message.imported) {
     require('./apiWebhooks').emitWebhook(organizationId, 'message.received', { conversationId, message: payload }).catch(() => {});
   }
   // Las notas internas de administración no llegan a los agentes ni al chat del cliente.
   if (message.staffOnly) {
-    require('./realtime').emitToOrgStaff(organizationId, 'message:new', { conversationId, message: payload });
+    // Quien escribió la nota también la ve (ej. el agente que aceptó la transferencia): así su aviso se cierra solo.
+    require('./realtime').emitToOrgStaffAndUser(organizationId, message.senderUserId, 'message:new', { conversationId, message: payload });
     return payload;
   }
   emitToOrg(organizationId, 'message:new', { conversationId, message: payload });

@@ -30,7 +30,8 @@ function getOrgPresenceList(orgId) {
         role: data.user?.role || 'AGENT',
         status: data.status || 'available', // 'available' | 'busy' | 'away' | 'offline'
         online: true,
-        lastSeen: data.lastSeen
+        lastSeen: data.lastSeen,
+        avatarUrl: data.user?.avatarUrl || null
       });
     }
   }
@@ -70,13 +71,16 @@ function attachSocketServer(httpServer) {
 
       const dbUser = await prisma.user.findUnique({
         where: { id: payload.sub },
-        select: { id: true, name: true, email: true, role: true, active: true, organizationId: true, organization: { select: { active: true } } }
+        select: { id: true, name: true, email: true, role: true, active: true, organizationId: true, avatarKey: true, googleAvatarUrl: true, organization: { select: { active: true } } }
       });
       if (!dbUser?.active || (dbUser.organizationId && !dbUser.organization?.active)
         || dbUser.organizationId !== (payload.organizationId ?? null)) return next(new Error('unauthorized'));
+      // Avatar para la lista de presencia (lo que ven los agentes, no solo el admin). Sin fallback de la org
+      // (el propietario igual recibe su foto por /users); acá basta la foto subida o la de Google.
+      const avatarUrl = require('./userAvatars').userAvatarUrl({ avatarKey: dbUser.avatarKey, role: dbUser.role, googleAvatarUrl: dbUser.googleAvatarUrl }, null);
       socket.data.auth = {
         userId: dbUser.id, organizationId: dbUser.organizationId, role: dbUser.role,
-        user: { id: dbUser.id, name: dbUser.name, email: dbUser.email, role: dbUser.role }
+        user: { id: dbUser.id, name: dbUser.name, email: dbUser.email, role: dbUser.role, avatarUrl }
       };
       next();
     } catch {
@@ -97,6 +101,8 @@ function attachSocketServer(httpServer) {
       if (socket.data.auth?.role !== 'AGENT') socket.join(`org:${organizationId}:staff`);
       if (userId) {
         socket.join(`user:${userId}`);
+        // Chat interno: con la app abierta, lo que le mandaron queda entregado (✓✓ gris para quien lo envió).
+        require('./internalChat').markDelivered(organizationId, userId).catch(() => {});
 
         // Al conectarse la persona queda "en línea" con el último estado que eligió (o Disponible).
         registerPresence(organizationId, userId, user, socket.id);
@@ -131,9 +137,13 @@ const orgQueues = new Map();
 
 async function emitConversationScoped(organizationId, event, payload) {
   const conversationId = payload?.conversation?.id || payload?.conversationId;
-  const conversation = conversationId
-    ? await prisma.conversation.findUnique({ where: { id: conversationId }, select: { assignedToId: true, departmentId: true } })
+  // Si el evento ya trae la conversación (conversation:new/updated), no hace falta volver a buscarla en la base.
+  const fromPayload = payload?.conversation && 'assignedTo' in payload.conversation && 'department' in payload.conversation
+    ? { assignedToId: payload.conversation.assignedTo?.id || null, departmentId: payload.conversation.department?.id || null }
     : null;
+  const conversation = fromPayload || (conversationId
+    ? await prisma.conversation.findUnique({ where: { id: conversationId }, select: { assignedToId: true, departmentId: true } })
+    : null);
   // Propietario, administrador y supervisor: siempre.
   io.to(`org:${organizationId}:staff`).emit(event, payload);
   if (!conversation) return;
@@ -156,6 +166,14 @@ function emitToOrg(organizationId, event, payload) {
 function emitToOrgStaff(organizationId, event, payload) {
   if (!io || !organizationId) return;
   io.to(`org:${organizationId}:staff`).emit(event, payload);
+}
+
+// Administración + un usuario puntual en UNA emisión: si esa persona también es administración, le llega una sola vez.
+function emitToOrgStaffAndUser(organizationId, userId, event, payload) {
+  if (!io || !organizationId) return;
+  let target = io.to(`org:${organizationId}:staff`);
+  if (userId) target = target.to(`user:${userId}`);
+  target.emit(event, payload);
 }
 
 function emitToConversation(conversationId, event, payload) {
@@ -207,8 +225,17 @@ function setAgentPresenceStatus(organizationId, userId, status) {
   broadcastPresence(organizationId);
   return true;
 }
+// La organización se eliminó: se cortan sus pestañas abiertas y no queda su presencia en memoria.
+function disconnectOrg(organizationId) {
+  if (!organizationId) return;
+  orgPresence.delete(organizationId);
+  orgQueues.delete(organizationId);
+  if (io) io.in(`org:${organizationId}`).disconnectSockets(true);
+}
 
 module.exports = {
+  disconnectOrg,
+  emitToOrgStaffAndUser,
   attachSocketServer,
   emitToOrg,
   emitToOrgStaff,

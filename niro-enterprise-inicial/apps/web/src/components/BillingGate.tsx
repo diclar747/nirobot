@@ -74,7 +74,10 @@ export function BillingGate({ children }: { children: ReactNode }) {
   }
 
   if (!enabled) return <>{children}</>;
-  if (locked || status?.access.blocked) {
+  // Con el plan vencido toda la cuenta queda detrás del muro de pago, salvo el menú «Socios»: el socio sigue
+  // consultando sus referidos, movimientos y ganancias (la pantalla le avisa que no genera comisiones nuevas).
+  const partnerArea = admin && location.pathname === '/socios';
+  if ((locked || status?.access.blocked) && !partnerArea) {
     // Solo el administrador compra el plan: el resto ve un aviso simple, sin precios ni pagos.
     if (!admin) {
       return (

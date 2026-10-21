@@ -1,4 +1,5 @@
 import type { ReactNode } from 'react';
+import { PartnerBadge } from './partner/PartnerBadge';
 import { Ui, type UiIconName } from './Ui';
 import '../styles/page-kit.css';
 
@@ -135,7 +136,7 @@ export function Pill({ tone = 'neutral', children, dot }: { tone?: Tone; childre
   );
 }
 
-export function PersonCell({ name, detail, avatarUrl }: { name: string; detail?: ReactNode; avatarUrl?: string | null }) {
+export function PersonCell({ name, detail, avatarUrl, verified }: { name: string; detail?: ReactNode; avatarUrl?: string | null; /** Estrella «Socio verificado» sobre el avatar. */ verified?: boolean }) {
   const letters = name
     .split(/\s+/)
     .filter(Boolean)
@@ -146,6 +147,7 @@ export function PersonCell({ name, detail, avatarUrl }: { name: string; detail?:
     <div className="page-person">
       <span className={`page-person-avatar${avatarUrl ? ' has-image' : ''}`}>
         {avatarUrl ? <img src={avatarUrl} alt="" referrerPolicy="no-referrer" /> : letters || '?'}
+        {verified && <PartnerBadge overlay size={10} />}
       </span>
       <div className="page-person-text">
         <div className="page-person-name">{name}</div>

@@ -25,7 +25,7 @@ const { HANDOFF_TAG } = require('./botFlow');
 const aiBot = require('./aiBot');
 const push = require('./push');
 const { saveFile } = require('./storage');
-const { isAllowedMimeType, extensionFor, normalizeMimeType } = require('./attachments');
+const { isAllowedMimeType, extensionFor, normalizeMimeType, inboundPolicy } = require('./attachments');
 const { convertToWhatsAppVoiceNote } = require('./voiceNote');
 const { CONVERSATION_INCLUDE, MESSAGE_INCLUDE, sanitizeConversation, sanitizeMessage, broadcastMessage, sendBotMessage } = require('./conversations');
 
@@ -36,6 +36,16 @@ const SESSION_ROOT = process.env.WHATSAPP_SESSION_ROOT || path.join(__dirname, '
 const NIRO_BROWSER = ['Niro', 'Niro Bot', '1.0.0'];
 
 const sessions = new Map();
+// Multicanal: cada carpeta de sesión (sessionKey) pertenece a una organización y a una línea de WhatsApp.
+// Para la LÍNEA POR DEFECTO, sessionKey === organizationId; por eso ctxOf cae a
+// { organizationId: sessionKey, lineId: sessionKey, isDefault: true } cuando no hay registro, y el caso de
+// una sola línea se comporta EXACTAMENTE como antes del multicanal. Las líneas nuevas registran su contexto
+// (organizationId distinto del sessionKey) para que el scope de datos y los eventos vayan a la organización correcta.
+const sessionContexts = new Map(); // sessionKey -> { organizationId, lineId, isDefault }
+function ctxOf(sessionKey) {
+  return sessionContexts.get(sessionKey) || { organizationId: sessionKey, lineId: sessionKey, isDefault: true };
+}
+function orgOf(sessionKey) { return ctxOf(sessionKey).organizationId; }
 const callOwnership = new Set();
 const messageQueues = new Map();
 const connectionPromises = new Map();
@@ -73,7 +83,7 @@ function scheduleReconnect(organizationId) {
   reconnectAttempts.set(organizationId, attempt);
   const timer = setTimeout(() => {
     reconnectTimers.delete(organizationId);
-    connect(organizationId, { auto: true })
+    connect(organizationId, { auto: true, ...ctxOf(organizationId) })
       .then((status) => {
         if (status.status === 'connected') reconnectAttempts.delete(organizationId);
       })
@@ -203,7 +213,9 @@ function publicStatus(organizationId) {
     }
     return hasStoredSession(organizationId)
       ? { status: 'connecting', qr: null, phone: null, avatarUrl, profileName, lastError: lastDisconnectErrors.get(organizationId) || null }
-      : { status: 'disconnected', qr: null, phone: null, avatarUrl, profileName, lastError: lastDisconnectErrors.get(organizationId) || null };
+      // Nunca se vinculó un número (cuenta nueva, p. ej. alta por Google): no es una sesión que se cayó. La UI la deja
+      // adentro para conectar el WhatsApp desde Conexiones, en vez de expulsarla al login como a una sesión perdida.
+      : { status: 'disconnected', qr: null, phone: null, avatarUrl, profileName, neverConnected: true, lastError: lastDisconnectErrors.get(organizationId) || null };
   }
   return { status: entry.status, qr: entry.qr, phone: entry.phone, avatarUrl, profileName, lastError: entry.lastError || null };
 }
@@ -213,6 +225,8 @@ function publicStatus(organizationId) {
 // background: WhatsApp rate-limits profile lookups, so never burst.
 const AVATAR_BACKFILL_DELAY_MS = Math.max(300, Number(process.env.WHATSAPP_AVATAR_BACKFILL_DELAY_MS || 800));
 const avatarBackfills = new Set();
+// Sin foto pedida todavía, o con un link del CDN de WhatsApp de versiones anteriores (ya vencido).
+const STALE_OR_MISSING_AVATAR = { OR: [{ avatarUrl: null }, { avatarUrl: { contains: 'whatsapp.net/' } }] };
 
 // `sock.profilePictureUrl()` da un link firmado al CDN de WhatsApp que vence a las pocas horas —
 // si se guarda tal cual en la base, la foto termina rota. Se descarga la imagen y se guarda en
@@ -245,7 +259,7 @@ async function backfillContactAvatars(organizationId, sock, { onProgress } = {})
       if (!entry || entry.sock !== sock || entry.status !== 'connected' || entry.pausedForCall) break;
       // Most recently active chats first: those are the ones the agent is looking at.
       const batch = await prisma.contact.findMany({
-        where: { organizationId, avatarUrl: null, id: { notIn: [...skipped] }, OR: [{ phone: { not: null } }, { externalId: { not: null } }] },
+        where: { organizationId, id: { notIn: [...skipped] }, AND: [STALE_OR_MISSING_AVATAR, { OR: [{ phone: { not: null } }, { externalId: { not: null } }] }] },
         orderBy: [{ conversations: { _count: 'desc' } }, { createdAt: 'desc' }],
         take: 25,
         select: { id: true, phone: true, externalId: true }
@@ -298,12 +312,29 @@ async function backfillContactAvatars(organizationId, sock, { onProgress } = {})
   }
 }
 
-async function refreshSessionAvatar(organizationId, entry, sock) {
+// Copia guardada de la foto de la cuenta conectada (Organization.whatsappAvatarKey): es la foto del propietario
+// en el equipo (chat interno, usuarios, barra superior). Se baja de nuevo solo si WhatsApp entrega otra imagen.
+const storedSessionAvatarPath = new Map();
+async function storeSessionAvatar(organizationId, url) {
+  let imagePath;
+  try { imagePath = new URL(url).pathname; } catch { return; }
+  if (storedSessionAvatarPath.get(organizationId) === imagePath) return;
+  const key = await downloadAvatarToStorage(organizationId, url);
+  if (!key) return;
+  storedSessionAvatarPath.set(organizationId, imagePath);
+  await prisma.organization.update({ where: { id: organizationId }, data: { whatsappAvatarKey: key } });
+}
+
+// sessionKey identifica la sesión; el avatar en vivo se cachea por sessionKey. La copia persistida en
+// Organization.whatsappAvatarKey (foto del "dueño" en el equipo) la actualiza SOLO la línea por defecto,
+// para que una línea adicional no pise la foto de la organización.
+async function refreshSessionAvatar(sessionKey, entry, sock) {
+  const ctx = ctxOf(sessionKey);
   const jid = sock?.user?.id;
   const fallback = typeof sock?.user?.imgUrl === 'string' ? sock.user.imgUrl : null;
   if (!jid || typeof sock.profilePictureUrl !== 'function') {
     entry.avatarUrl = fallback;
-    if (fallback) sessionAvatars.set(organizationId, fallback);
+    if (fallback) sessionAvatars.set(sessionKey, fallback);
     return;
   }
 
@@ -320,10 +351,11 @@ async function refreshSessionAvatar(organizationId, entry, sock) {
       ? profileUrl
       : fallback;
     entry.avatarUrl = avatarUrl || null;
-    if (entry.avatarUrl) sessionAvatars.set(organizationId, entry.avatarUrl);
+    if (entry.avatarUrl) sessionAvatars.set(sessionKey, entry.avatarUrl);
+    if (avatarUrl && ctx.isDefault) storeSessionAvatar(ctx.organizationId, avatarUrl).catch(() => {});
   } catch {
     entry.avatarUrl = fallback;
-    if (fallback) sessionAvatars.set(organizationId, fallback);
+    if (fallback) sessionAvatars.set(sessionKey, fallback);
   }
 }
 
@@ -331,7 +363,12 @@ async function refreshSessionAvatar(organizationId, entry, sock) {
 // The UI can read the live status, but other screens and background jobs read
 // CallAccount from the database. Without this sync, a healthy phone session can
 // remain stuck as RECONNECTING after a restart.
-function syncCallAccountState(organizationId, status, phone = null, lastError = null) {
+function syncCallAccountState(sessionKey, status, phone = null, lastError = null) {
+  const ctx = ctxOf(sessionKey);
+  // CallAccount es la cuenta de LLAMADAS de la organización, ligada a su número principal (la línea por defecto).
+  // Las líneas adicionales no tocan ese estado.
+  if (!ctx.isDefault) return;
+  const organizationId = ctx.organizationId;
   prisma.callAccount.findFirst({
     where: { organizationId },
     orderBy: { createdAt: 'asc' }
@@ -372,8 +409,19 @@ function listSessions(organizationId) {
   }];
 }
 
-function emitStatus(organizationId) {
-  emitToOrg(organizationId, 'whatsapp:status', publicStatus(organizationId));
+// Emite el estado de una línea. La LÍNEA POR DEFECTO sigue disparando el evento histórico 'whatsapp:status'
+// (lo escuchan el modal de conexión y el guard de login, sin cambios). TODAS las líneas disparan además
+// 'whatsapp:line_status' con su lineId para el Dashboard de Conexiones (fase 2+). payload opcional: si no se
+// pasa, se usa el estado público en vivo de la sesión.
+function emitLineStatus(sessionKey, payload) {
+  const ctx = ctxOf(sessionKey);
+  const status = payload || publicStatus(sessionKey);
+  if (ctx.isDefault) emitToOrg(ctx.organizationId, 'whatsapp:status', status);
+  emitToOrg(ctx.organizationId, 'whatsapp:line_status', { lineId: ctx.lineId, ...status });
+}
+
+function emitStatus(sessionKey) {
+  emitLineStatus(sessionKey);
 }
 
 async function resolveBaileysVersion() {
@@ -489,11 +537,12 @@ async function backfillGroupAvatarsWithSock(organizationId, sock, { onProgress, 
     if (onProgress) await onProgress({ processed });
   }
 
-  const members = await prisma.whatsappGroupMember.findMany({ where: { avatarUrl: null, phone: { not: null }, group: { organizationId } } });
+  const members = await prisma.whatsappGroupMember.findMany({ where: { ...STALE_OR_MISSING_AVATAR, phone: { not: null }, group: { organizationId } } });
   for (const member of members) {
     if (!stillConnected()) return { started: true, fetched, processed, interrupted: true };
     const contact = await prisma.contact.findFirst({ where: { organizationId, phone: member.phone, avatarUrl: { not: null } }, select: { avatarUrl: true } });
-    const key = contact && contact.avatarUrl ? contact.avatarUrl : await pictureFor(jidFromPhone(member.phone));
+    const reusable = contact && contact.avatarUrl && !isStaleWhatsAppAvatar(contact.avatarUrl) ? contact.avatarUrl : null;
+    const key = reusable || await pictureFor(jidFromPhone(member.phone));
     await prisma.whatsappGroupMember.update({ where: { id: member.id }, data: { avatarUrl: key || '' } });
     if (key) fetched += 1;
     processed += 1;
@@ -580,6 +629,7 @@ async function rememberPhoneContacts(organizationId, contacts) {
   if (!entry || !Array.isArray(contacts)) return;
   // La libreta se recuerda en memoria (para poder importarla luego), pero solo se guarda en la base si el usuario lo autorizó.
   const persist = (await require('./whatsappSync').getFlags(organizationId)).syncContactsEnabled;
+  let seen = 0;
   for (const contact of contacts) {
     const rawJid = contact && contact.id;
     if (!rawJid || !isRealPersonJid(rawJid)) continue;
@@ -588,11 +638,16 @@ async function rememberPhoneContacts(organizationId, contacts) {
     if (!/^\d{6,}$/.test(phone)) continue;
     const previous = entry.phoneContacts.get(phone);
     const name = contact.name || contact.notify || contact.verifiedName || (previous && previous.name) || null;
-    entry.phoneContacts.set(phone, { phone, name });
-    if (!persist) continue;
+    // WhatsApp reenvía la libreta entera en cada vinculación: lo que ya se guardó igual no vuelve a consultar la base.
+    const saved = Boolean(previous && previous.saved && previous.name === name);
+    entry.phoneContacts.set(phone, { phone, name, saved });
+    if (!persist || saved) continue;
+    seen += 1;
+    if (seen % 100 === 0) await new Promise((resolve) => setImmediate(resolve));
     const existing = await prisma.contact.findFirst({ where: { organizationId, OR: [{ phone }, { externalId: rawJid }] } });
     if (!existing) await prisma.contact.create({ data: { organizationId, phone, externalId: rawJid, name, tags: [require('./whatsappSync').IMPORTED_TAG] } });
     else if (((!existing.name || existing.name.replace(/\D/g, '') === phone) && name) || !existing.phone) await prisma.contact.update({ where: { id: existing.id }, data: { phone, ...((!existing.name || existing.name.replace(/\D/g, '') === phone) && name ? { name } : {}) } });
+    entry.phoneContacts.set(phone, { phone, name, saved: true });
   }
 }
 
@@ -637,32 +692,65 @@ function extractMedia(waMessage) {
     if (!node) continue;
     const mimeType = normalizeMime(node.mimetype, entry.fallbackMime);
     const fileName = node.fileName || `${entry.kind}-${Date.now()}${extensionFor(mimeType) || ''}`;
+    // Tamaño que declara WhatsApp (puede venir como Long): sirve para no bajar a memoria algo enorme.
+    const length = node.fileLength && typeof node.fileLength === 'object' && typeof node.fileLength.toNumber === 'function' ? node.fileLength.toNumber() : Number(node.fileLength);
     return {
       kind: entry.kind,
       label: entry.label,
       mimeType,
       fileName: String(fileName).slice(0, 180),
       isVoiceNote: entry.kind === 'audio' && !!node.ptt,
-      seconds: node.seconds || null
+      seconds: node.seconds || null,
+      size: Number.isFinite(length) && length > 0 ? length : null
     };
   }
   return null;
 }
 
+// Los mensajes de cada empresa se procesan de a uno: si uno se queda esperando, no entra ningún chat más.
+// Baileys espera la re-subida del adjunto por parte del teléfono (link vencido) SIN límite de tiempo.
+const MEDIA_DOWNLOAD_TIMEOUT_MS = Math.max(1000, Number(process.env.WHATSAPP_MEDIA_DOWNLOAD_TIMEOUT_MS || 45000));
+const MEDIA_REUPLOAD_TIMEOUT_MS = Math.max(1000, Number(process.env.WHATSAPP_MEDIA_REUPLOAD_TIMEOUT_MS || 20000));
+const INBOUND_MESSAGE_TIMEOUT_MS = Math.max(2000, Number(process.env.WHATSAPP_INBOUND_TIMEOUT_MS || 120000));
+
+function withTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(Object.assign(new Error(`${label}: sin respuesta en ${Math.round(ms / 1000)} s`), { code: 'ETIMEDOUT' })), ms);
+    timer.unref?.();
+  });
+  return Promise.race([Promise.resolve(promise), timeout]).finally(() => clearTimeout(timer));
+}
+
+// Por qué no se guardó un adjunto recibido, dicho con el nombre del archivo: el agente tiene que saber qué le
+// mandaron y qué hacer, no ver un genérico "no se pudo descargar".
+function describeMediaProblem(problem, media, maxBytes) {
+  const name = `«${String(media.fileName || 'archivo').slice(0, 90)}»`;
+  const megabytes = (bytes) => (bytes / (1024 * 1024)).toFixed(bytes < 10 * 1024 * 1024 ? 1 : 0).replace('.', ',');
+  if (problem === 'apps') return `📎 ${name} no se guardó: es una aplicación Android (.apk) y esta empresa desactivó recibirlas. Un administrador puede volver a activarlo en Configuración → «Archivos recibidos por WhatsApp». El archivo sigue en el teléfono.`;
+  if (problem === 'size') return `📎 ${name}${media.size ? ` (${megabytes(media.size)} MB)` : ''} no se guardó: supera el máximo de ${megabytes(maxBytes)} MB para este tipo de archivo. Sigue disponible en el teléfono.`;
+  return `📎 ${name} no se guardó: por seguridad no se reciben archivos de este tipo. Sigue disponible en el teléfono.`;
+}
+
 async function downloadInboundMedia(sock, waMessage, media) {
-  if (!isAllowedMimeType(media.mimeType)) {
+  // media.accepted lo marca handleInboundMessage cuando el tipo pasó la política de archivos recibidos
+  // (comprimidos, y aplicaciones si la empresa las activó); el resto usa la lista corta de siempre.
+  if (!media.accepted && !isAllowedMimeType(media.mimeType)) {
     console.warn('[whatsapp] adjunto entrante con tipo no permitido:', media.mimeType);
     return null;
   }
   try {
-    const buffer = await downloadMediaMessage(waMessage, 'buffer', {}, {
+    const reuploadRequest = typeof sock?.updateMediaMessage === 'function'
+      ? (message) => withTimeout(sock.updateMediaMessage(message), MEDIA_REUPLOAD_TIMEOUT_MS, 'el teléfono no volvió a subir el adjunto')
+      : undefined;
+    const buffer = await withTimeout(downloadMediaMessage(waMessage, 'buffer', {}, {
       logger: pino({ level: 'silent' }),
-      reuploadRequest: sock.updateMediaMessage
-    });
+      reuploadRequest
+    }), MEDIA_DOWNLOAD_TIMEOUT_MS, 'descarga del adjunto');
     if (!buffer || !buffer.length) return null;
     return buffer;
   } catch (err) {
-    console.error('[whatsapp] no se pudo descargar el adjunto entrante', err.message || err);
+    console.error(`[whatsapp] no se pudo descargar el adjunto entrante (${media.kind}):`, err.message || err);
     return null;
   }
 }
@@ -680,71 +768,99 @@ function extractQuoted(waMessage) {
   };
 }
 
-// Fetches and stores a contact's WhatsApp profile picture URL, best-effort. Many users have no
-// picture or a private one, so a failure here is expected/routine, not an error worth surfacing.
-async function ensureContactAvatar(sock, contact, jid) {
-  if (contact.avatarUrl) return contact;
-  try {
-    // Profile pictures are optional enrichment. A slow/unreachable WhatsApp
-    // profile endpoint must never delay the inbound message event reaching the
-    // inbox in real time.
-    const timeout = new Promise((resolve) => {
-      const timer = setTimeout(() => resolve(null), 2500);
-      timer.unref?.();
-    });
-    const url = await Promise.race([
-      sock.profilePictureUrl(jid, 'image').catch(() => null),
-      timeout
-    ]);
-    if (!url) return contact;
-    return await prisma.contact.update({ where: { id: contact.id }, data: { avatarUrl: url } });
-  } catch {
-    return contact;
-  }
+// Links del CDN de WhatsApp guardados por versiones anteriores: vencen a las pocas horas y quedan rotos.
+function isStaleWhatsAppAvatar(value) {
+  return typeof value === 'string' && /^https?:\/\/[^/]*whatsapp\.net\//i.test(value);
 }
 
-function connect(organizationId, options = {}) {
-  if (callOwnership.has(organizationId)) return Promise.resolve(publicStatus(organizationId));
-  const pending = connectionPromises.get(organizationId);
+// Foto de perfil del contacto de un mensaje en vivo: se baja al storage (nunca el link, que vence) y en segundo
+// plano, para no demorar la llegada del mensaje. Sin foto o privada es lo normal; se reintenta cada tanto.
+const AVATAR_LIVE_RETRY_MS = 6 * 3600 * 1000;
+const liveAvatarAttempts = new Map();
+function refreshContactAvatarInBackground(organizationId, sock, contact, jid, conversationId) {
+  if (!jid || typeof sock?.profilePictureUrl !== 'function') return;
+  if (contact.avatarUrl && !isStaleWhatsAppAvatar(contact.avatarUrl)) return;
+  const last = liveAvatarAttempts.get(contact.id) || 0;
+  if (Date.now() - last < AVATAR_LIVE_RETRY_MS) return;
+  if (liveAvatarAttempts.size > 20000) liveAvatarAttempts.clear();
+  liveAvatarAttempts.set(contact.id, Date.now());
+  (async () => {
+    let url = null;
+    try {
+      url = await withTimeout(sock.profilePictureUrl(jid, 'image'), 8000, 'foto de perfil');
+    } catch (err) {
+      if (/item-not-found|not-authorized|forbidden|404|401/i.test(String(err?.message || err)) && contact.avatarUrl) {
+        await prisma.contact.update({ where: { id: contact.id }, data: { avatarUrl: '' } });
+      }
+      return;
+    }
+    const key = typeof url === 'string' && /^https?:\/\//i.test(url) ? await downloadAvatarToStorage(organizationId, url) : null;
+    if (!key) return;
+    await prisma.contact.update({ where: { id: contact.id }, data: { avatarUrl: key } });
+    const conversation = await prisma.conversation.findUnique({ where: { id: conversationId }, include: CONVERSATION_INCLUDE });
+    if (conversation) emitToOrg(organizationId, 'conversation:updated', { conversation: sanitizeConversation(conversation) });
+  })().catch(() => {});
+}
+
+// connect(sessionKey, options). `sessionKey` es la carpeta de sesión; para la línea por defecto es el organizationId
+// (compatibilidad: todos los llamadores actuales pasan el organizationId y funcionan igual). options puede traer
+// { organizationId, lineId, isDefault } para una línea concreta; si no vienen, se asume la línea por defecto.
+function connect(sessionKey, options = {}) {
+  if (callOwnership.has(sessionKey)) return Promise.resolve(publicStatus(sessionKey));
+  const pending = connectionPromises.get(sessionKey);
   if (pending) return pending;
 
-  const promise = connectSession(organizationId, options);
-  connectionPromises.set(organizationId, promise);
+  const promise = connectSession(sessionKey, options);
+  connectionPromises.set(sessionKey, promise);
   promise.finally(() => {
-    if (connectionPromises.get(organizationId) === promise) connectionPromises.delete(organizationId);
+    if (connectionPromises.get(sessionKey) === promise) connectionPromises.delete(sessionKey);
   }).catch(() => {});
   return promise;
 }
 
-async function connectSession(organizationId, options = {}) {
-  const existing = sessions.get(organizationId);
+async function connectSession(sessionKey, options = {}) {
+  // Identidad de la sesión (Map/carpeta) = sessionKey. Scope de datos y eventos = organizationId.
+  // Para la línea por defecto ambos son iguales, así que el comportamiento de una sola línea no cambia.
+  const organizationId = options.organizationId || sessionKey;
+  const lineId = options.lineId || sessionKey;
+  const isDefault = options.isDefault !== undefined ? options.isDefault : (sessionKey === organizationId);
+  sessionContexts.set(sessionKey, { organizationId, lineId, isDefault });
+  // Diagnóstico multicanal: se ve en el log cada intento de arranque de una línea (incluidas las adicionales y los resume).
+  console.log(`[whatsapp] iniciando sesión org=${organizationId} línea=${lineId} default=${isDefault} auto=${!!options.auto} fresh=${!!options.fresh}`);
+
+  const existing = sessions.get(sessionKey);
   if (existing && ['connecting', 'qr', 'connected'].includes(existing.status)) {
-    return publicStatus(organizationId);
+    return publicStatus(sessionKey);
   }
 
   if (!options.auto) {
-    stalledSessions.delete(organizationId);
-    consecutiveFailures.delete(organizationId);
-    authRejections.delete(organizationId);
+    stalledSessions.delete(sessionKey);
+    consecutiveFailures.delete(sessionKey);
+    authRejections.delete(sessionKey);
   }
-  if (relinkRequired.has(organizationId) && !hasStoredSession(organizationId)) relinkRequired.delete(organizationId);
-  if (options.fresh) rotatePartialSession(organizationId);
-  const dir = sessionDir(organizationId);
+  if (relinkRequired.has(sessionKey) && !hasStoredSession(sessionKey)) relinkRequired.delete(sessionKey);
+  if (options.fresh) rotatePartialSession(sessionKey);
+  const dir = sessionDir(sessionKey);
   fs.mkdirSync(dir, { recursive: true });
   const authState = await useMultiFileAuthState(dir);
   const state = authState.state;
   const saveCreds = authState.saveCreds;
   const versionInfo = await resolveBaileysVersion();
 
-  const entry = { sock: null, status: 'connecting', qr: null, phone: null, avatarUrl: sessionAvatars.get(organizationId) || null, profileName: sessionProfileNames.get(organizationId) || null, lastError: null, phoneContacts: new Map(), pausedForCall: false };
-  sessions.set(organizationId, entry);
-  emitStatus(organizationId);
+  const entry = { sock: null, organizationId, lineId, isDefault, status: 'connecting', qr: null, phone: null, avatarUrl: sessionAvatars.get(sessionKey) || null, profileName: sessionProfileNames.get(sessionKey) || null, lastError: null, phoneContacts: new Map(), pausedForCall: false };
+  sessions.set(sessionKey, entry);
+  emitStatus(sessionKey);
 
   const sockOptions = {
     auth: state,
     logger: pino({ level: 'silent' }),
     printQRInTerminal: false,
-    browser: NIRO_BROWSER,
+    // Identidad del dispositivo (lo que WhatsApp muestra en "Dispositivos vinculados"). La LÍNEA POR DEFECTO
+    // conserva EXACTAMENTE la identidad histórica (no re-registra el dispositivo del cliente en producción).
+    // Cada línea ADICIONAL usa un nombre de dispositivo ÚNICO: así WhatsApp las trata como dispositivos distintos
+    // y dos sockets de la misma organización no colisionan por el mismo "slot" (evita el conflict/device_removed
+    // que tumbaba la línea principal al conectar una segunda).
+    browser: isDefault ? NIRO_BROWSER : ['Niro', `Niro · ${String(lineId).slice(0, 8)}`, '1.0.0'],
     // Solo se pide el historial completo si el usuario autorizó importarlo.
     syncFullHistory: process.env.WHATSAPP_SYNC_FULL_HISTORY !== 'false' && (await require('./whatsappSync').getFlags(organizationId)).syncMessageHistoryEnabled
   };
@@ -755,22 +871,25 @@ async function connectSession(organizationId, options = {}) {
 
   sock.ev.on('creds.update', saveCreds);
 
+  // FASE 3: cada línea (por defecto o adicional) ingiere SUS mensajes y los ata a su línea (sessionKey), y el
+  // bot/IA responde por esa misma línea. Una cuenta de una sola línea sigue igual: su sessionKey = organizationId.
+
   sock.ev.on('messaging-history.set', async (payload) => {
     // Los chats individuales también traen el nombre guardado en la libreta.
     const chatNames = (payload?.chats || []).map((chat) => ({ id: chat.id, name: chat.name }));
     // Sin autorización no se guarda ningún mensaje histórico (los contactos solo quedan en memoria; ver rememberPhoneContacts).
     const allowHistory = (await require('./whatsappSync').getFlags(organizationId)).syncMessageHistoryEnabled;
-    enqueueMessages(organizationId, sock, allowHistory ? (payload?.messages || []) : [], true, [...chatNames, ...(payload?.contacts || [])])
+    enqueueMessages(organizationId, sock, allowHistory ? (payload?.messages || []) : [], true, [...chatNames, ...(payload?.contacts || [])], sessionKey)
       .catch(err => console.error('[whatsapp] history sync failed:', err.message));
   });
 
   sock.ev.on('contacts.upsert', (contacts) => {
-    enqueueMessages(organizationId, sock, [], true, contacts)
+    enqueueMessages(organizationId, sock, [], true, contacts, sessionKey)
       .catch((err) => console.error('[whatsapp] contact mapping failed', err));
   });
 
   sock.ev.on('contacts.update', (contacts) => {
-    enqueueMessages(organizationId, sock, [], true, contacts)
+    enqueueMessages(organizationId, sock, [], true, contacts, sessionKey)
       .catch((err) => console.error('[whatsapp] contact mapping failed', err));
   });
 
@@ -783,43 +902,64 @@ async function connectSession(organizationId, options = {}) {
       try {
         entry.qr = await QRCode.toDataURL(qr);
         entry.status = 'qr';
-        syncCallAccountState(organizationId, 'WAITING_AUTH');
-        console.log(`[whatsapp] QR listo para la organización ${organizationId}`);
-        emitStatus(organizationId);
+        syncCallAccountState(sessionKey, 'WAITING_AUTH');
+        console.log(`[whatsapp] QR listo para la organización ${organizationId} (línea ${lineId})`);
+        emitStatus(sessionKey);
       } catch (err) {
         console.error('[whatsapp] failed to render QR', err);
       }
     }
 
     if (connection === 'open') {
-      consecutiveFailures.delete(organizationId);
-      authRejections.delete(organizationId);
-      stalledSessions.delete(organizationId);
-      relinkRequired.delete(organizationId);
+      consecutiveFailures.delete(sessionKey);
+      authRejections.delete(sessionKey);
+      stalledSessions.delete(sessionKey);
+      relinkRequired.delete(sessionKey);
       entry.status = 'connected';
       entry.qr = null;
       entry.lastError = null;
-      lastDisconnectErrors.delete(organizationId);
+      lastDisconnectErrors.delete(sessionKey);
       entry.phone = (sock.user && sock.user.id) ? phoneFromJid(sock.user.id) : null;
+      // Diagnóstico multicanal: deja rastro de qué línea quedó en línea e ingiriendo (útil para líneas adicionales).
+      console.log(`[whatsapp] línea conectada org=${organizationId} línea=${lineId} default=${isDefault} número=${entry.phone || '?'}`);
+      // Guarda: una línea ADICIONAL vinculada con el MISMO número que otra línea conectada de la org duplicaría la
+      // ingestión (dos chats por contacto). Se corta esta sesión y se avisa; el número ya quedó vinculado en el
+      // teléfono, pero Niro no la usa. (No aplica a la línea por defecto ni a un reconnect de la misma línea.)
+      if (!isDefault && entry.phone) {
+        const dup = [...sessions.entries()].find(([k, e]) => k !== sessionKey && e.organizationId === organizationId && e.status === 'connected' && e.phone === entry.phone);
+        if (dup) {
+          console.error(`[whatsapp] línea ${lineId}: número ${entry.phone} ya está conectado en otra línea (${dup[0]}); se descarta la duplicada`);
+          entry.pausedForCall = true; // el cierre no reconecta
+          relinkRequired.set(sessionKey, `El número +${entry.phone} ya está conectado en otra línea de esta cuenta. Usá un número distinto para cada línea.`);
+          emitLineStatus(sessionKey, { status: 'disconnected', qr: null, phone: entry.phone, needsRelink: true, lastError: `El número +${entry.phone} ya está en otra línea.` });
+          try { if (typeof sock.end === 'function') sock.end(undefined); } catch { /* ya cerrado */ }
+          if (sessions.get(sessionKey) === entry) sessions.delete(sessionKey);
+          return;
+        }
+      }
       const profileName = [sock.user?.name, sock.user?.verifiedName]
         .map((value) => (typeof value === 'string' ? value.trim() : ''))
         .find(Boolean) || null;
-      entry.profileName = profileName || sessionProfileNames.get(organizationId) || null;
-      if (entry.profileName) sessionProfileNames.set(organizationId, entry.profileName);
-      await refreshSessionAvatar(organizationId, entry, sock);
-      reconnectAttempts.delete(organizationId);
-      fs.writeFileSync(linkedMarkerPath(organizationId), JSON.stringify({
+      entry.profileName = profileName || sessionProfileNames.get(sessionKey) || null;
+      if (entry.profileName) sessionProfileNames.set(sessionKey, entry.profileName);
+      await refreshSessionAvatar(sessionKey, entry, sock);
+      reconnectAttempts.delete(sessionKey);
+      fs.writeFileSync(linkedMarkerPath(sessionKey), JSON.stringify({
         phone: entry.phone,
         linkedAt: new Date().toISOString()
       }));
-      syncCallAccountState(organizationId, 'CONNECTED', entry.phone);
+      syncCallAccountState(sessionKey, 'CONNECTED', entry.phone);
+      // Persistir el número en la línea para mostrarlo en el Dashboard de Conexiones aunque luego esté offline.
+      require('./whatsappLines').markLineConnected(sessionKey, { phone: entry.phone }).catch(() => {});
       restoreQrHistory(organizationId, sock).catch(err => console.error('[whatsapp] restore history:', err.message));
-      emitStatus(organizationId);
-      // Let the history import settle first, then fetch profile pictures in the background.
-      // Baja los grupos (con integrantes) una vez que la conexión se asentó.
-      setTimeout(async () => { if (await require('./whatsappSync').isEnabled(organizationId, 'groups')) require('./whatsappGroups').syncGroups(organizationId).catch((err) => console.warn('[whatsapp] grupos no sincronizados:', err.message || err)); }, 12000);
-      const avatarTimer = setTimeout(async () => { if (await require('./whatsappSync').isEnabled(organizationId, 'avatars')) backfillContactAvatars(organizationId, sock).catch(() => {}); }, 20000);
-      avatarTimer.unref?.();
+      emitStatus(sessionKey);
+      // Grupos y avatares: solo la línea por defecto los sincroniza (son del espacio de la organización); así una
+      // línea adicional no duplica ni mezcla datos ni usa su privacidad para pedir fotos de contactos ajenos.
+      if (isDefault) {
+        setTimeout(async () => { if (await require('./whatsappSync').isEnabled(organizationId, 'groups')) require('./whatsappGroups').syncGroups(organizationId).catch((err) => console.warn('[whatsapp] grupos no sincronizados:', err.message || err)); }, 12000);
+        const avatarTimer = setTimeout(async () => { if (await require('./whatsappSync').isEnabled(organizationId, 'avatars')) backfillContactAvatars(organizationId, sock).catch(() => {}); }, 20000);
+        avatarTimer.unref?.();
+      }
     }
 
     if (connection === 'close') {
@@ -833,7 +973,7 @@ async function connectSession(organizationId, options = {}) {
       const explicitLogout = /logged[ -]?out|device[ _-]?removed|device[ _-]?revoked|session[ _-]?invalid/i.test(disconnectMessage);
       const loggedOut = statusCode === DisconnectReason.loggedOut && !socketConflict && explicitLogout;
       entry.lastError = disconnectMessage;
-      lastDisconnectErrors.set(organizationId, disconnectMessage);
+      lastDisconnectErrors.set(sessionKey, disconnectMessage);
       // WhatsApp explains a stream error in the payload (e.g. conflict type="replaced" when another
       // client took the session, or "device_removed" when it was unlinked from the phone).
       let reasonData = '';
@@ -841,94 +981,98 @@ async function connectSession(organizationId, options = {}) {
         const data = lastDisconnect?.error?.data;
         if (data) reasonData = `; datos=${JSON.stringify(data, (_k, v) => (v && v.type === 'Buffer' ? '[bin]' : v)).slice(0, 300)}`;
       } catch { /* diagnostic only */ }
-      console.warn(`[whatsapp] conexión cerrada para ${organizationId}; código=${statusCode || 'desconocido'}; logout=${loggedOut}; detalle=${disconnectMessage}${reasonData}`);
+      console.warn(`[whatsapp] conexión cerrada para ${organizationId} (línea ${lineId}); código=${statusCode || 'desconocido'}; logout=${loggedOut}; detalle=${disconnectMessage}${reasonData}`);
 
       // Calls use baileys-caller, which must temporarily own the WhatsApp
       // socket. Do not treat this intentional hand-off as a network failure
       // and, more importantly, do not start a reconnect while the call socket
       // is using the same persisted credentials.
       if (entry.pausedForCall) {
-        if (sessions.get(organizationId) === entry) sessions.delete(organizationId);
-        emitToOrg(organizationId, 'whatsapp:status', { status: 'connecting', qr: null, phone: null, avatarUrl: entry.avatarUrl || sessionAvatars.get(organizationId) || null });
+        if (sessions.get(sessionKey) === entry) sessions.delete(sessionKey);
+        emitLineStatus(sessionKey, { status: 'connecting', qr: null, phone: null, avatarUrl: entry.avatarUrl || sessionAvatars.get(sessionKey) || null });
         return;
       }
 
-      sessions.delete(organizationId);
+      sessions.delete(sessionKey);
 
       // WhatsApp says explicitly that this linked device was removed, or keeps rejecting the stored
       // credentials with 401: they are dead. Retrying only hammers the server (and the number), so stop,
       // archive them and ask for a new QR.
       const rejected = statusCode === 401 && /connection failure/i.test(disconnectMessage);
-      const rejections = rejected ? (authRejections.get(organizationId) || 0) + 1 : 0;
-      if (rejected) authRejections.set(organizationId, rejections);
+      const rejections = rejected ? (authRejections.get(sessionKey) || 0) + 1 : 0;
+      if (rejected) authRejections.set(sessionKey, rejections);
       const revoked = !loggedOut && (isDeviceRemoved(lastDisconnect?.error) || rejections >= AUTH_REJECT_LIMIT);
       if (revoked) {
-        const pendingTimer = reconnectTimers.get(organizationId);
+        const pendingTimer = reconnectTimers.get(sessionKey);
         if (pendingTimer) clearTimeout(pendingTimer);
-        reconnectTimers.delete(organizationId);
-        reconnectAttempts.delete(organizationId);
-        consecutiveFailures.delete(organizationId);
-        authRejections.delete(organizationId);
-        stalledSessions.delete(organizationId);
-        archiveSession(organizationId, 'removed');
-        relinkRequired.set(organizationId, RELINK_MESSAGE);
-        console.error(`[whatsapp] ${organizationId}: WhatsApp revocó la sesión (${isDeviceRemoved(lastDisconnect?.error) ? 'device_removed' : `${rejections} rechazos 401`}); credenciales archivadas, hace falta un QR nuevo`);
-        syncCallAccountState(organizationId, 'DISCONNECTED', null, RELINK_MESSAGE);
-        emitToOrg(organizationId, 'whatsapp:status', { status: 'disconnected', qr: null, phone: null, needsRelink: true, lastError: RELINK_MESSAGE });
+        reconnectTimers.delete(sessionKey);
+        reconnectAttempts.delete(sessionKey);
+        consecutiveFailures.delete(sessionKey);
+        authRejections.delete(sessionKey);
+        stalledSessions.delete(sessionKey);
+        archiveSession(sessionKey, 'removed');
+        relinkRequired.set(sessionKey, RELINK_MESSAGE);
+        console.error(`[whatsapp] ${organizationId} (línea ${lineId}): WhatsApp revocó la sesión (${isDeviceRemoved(lastDisconnect?.error) ? 'device_removed' : `${rejections} rechazos 401`}); credenciales archivadas, hace falta un QR nuevo`);
+        syncCallAccountState(sessionKey, 'DISCONNECTED', null, RELINK_MESSAGE);
+        emitLineStatus(sessionKey, { status: 'disconnected', qr: null, phone: null, needsRelink: true, lastError: RELINK_MESSAGE });
         return;
       }
 
       if (loggedOut) {
-        reconnectAttempts.delete(organizationId);
-        const pendingTimer = reconnectTimers.get(organizationId);
+        reconnectAttempts.delete(sessionKey);
+        const pendingTimer = reconnectTimers.get(sessionKey);
         if (pendingTimer) clearTimeout(pendingTimer);
-        reconnectTimers.delete(organizationId);
+        reconnectTimers.delete(sessionKey);
         fs.rmSync(dir, { recursive: true, force: true });
-        sessionAvatars.delete(organizationId);
-        sessionProfileNames.delete(organizationId);
-        syncCallAccountState(organizationId, 'DISCONNECTED', null, disconnectMessage);
-        emitToOrg(organizationId, 'whatsapp:status', { status: 'disconnected', qr: null, phone: null, lastError: disconnectMessage });
-      } else if ((statusCode === DisconnectReason.timedOut || statusCode === 408) && !hasStoredSession(organizationId)) {
+        sessionAvatars.delete(sessionKey);
+        sessionProfileNames.delete(sessionKey);
+        syncCallAccountState(sessionKey, 'DISCONNECTED', null, disconnectMessage);
+        emitLineStatus(sessionKey, { status: 'disconnected', qr: null, phone: null, lastError: disconnectMessage });
+      } else if ((statusCode === DisconnectReason.timedOut || statusCode === 408) && !hasStoredSession(sessionKey)) {
         // An unlinked QR that expires must wait for an explicit refresh. A
         // persisted linked session is different: the phone is still linked and
         // the server should rebuild its socket automatically after a timeout.
-        reconnectAttempts.delete(organizationId);
-        syncCallAccountState(organizationId, 'DISCONNECTED', null, disconnectMessage);
-        emitToOrg(organizationId, 'whatsapp:status', { status: 'disconnected', qr: null, phone: null, lastError: disconnectMessage });
+        reconnectAttempts.delete(sessionKey);
+        syncCallAccountState(sessionKey, 'DISCONNECTED', null, disconnectMessage);
+        emitLineStatus(sessionKey, { status: 'disconnected', qr: null, phone: null, lastError: disconnectMessage });
       } else {
         // Keep linked sessions alive across transient socket/network failures.
         // Baileys can close with 408 while the linked device remains valid.
-        const failures = (consecutiveFailures.get(organizationId) || 0) + 1;
-        consecutiveFailures.set(organizationId, failures);
+        const failures = (consecutiveFailures.get(sessionKey) || 0) + 1;
+        consecutiveFailures.set(sessionKey, failures);
         if (failures >= MAX_CONSECUTIVE_RECONNECT_FAILURES) {
-          const pending = reconnectTimers.get(organizationId);
+          const pending = reconnectTimers.get(sessionKey);
           if (pending) clearTimeout(pending);
-          reconnectTimers.delete(organizationId);
-          reconnectAttempts.delete(organizationId);
-          stalledSessions.add(organizationId);
-          console.error(`[whatsapp] ${organizationId}: ${failures} fallos consecutivos; se detiene la reconexión automática (credenciales conservadas)`);
-          syncCallAccountState(organizationId, 'DISCONNECTED', null, disconnectMessage);
-          emitToOrg(organizationId, 'whatsapp:status', { status: 'disconnected', qr: null, phone: null, needsManualReconnect: true, lastError: disconnectMessage });
+          reconnectTimers.delete(sessionKey);
+          reconnectAttempts.delete(sessionKey);
+          stalledSessions.add(sessionKey);
+          console.error(`[whatsapp] ${organizationId} (línea ${lineId}): ${failures} fallos consecutivos; se detiene la reconexión automática (credenciales conservadas)`);
+          syncCallAccountState(sessionKey, 'DISCONNECTED', null, disconnectMessage);
+          emitLineStatus(sessionKey, { status: 'disconnected', qr: null, phone: null, needsManualReconnect: true, lastError: disconnectMessage });
           return;
         }
-        syncCallAccountState(organizationId, 'RECONNECTING', null, disconnectMessage);
-        emitToOrg(organizationId, 'whatsapp:status', { status: 'connecting', qr: null, phone: null, avatarUrl: entry.avatarUrl || sessionAvatars.get(organizationId) || null, lastError: disconnectMessage });
-        scheduleReconnect(organizationId);
+        syncCallAccountState(sessionKey, 'RECONNECTING', null, disconnectMessage);
+        emitLineStatus(sessionKey, { status: 'connecting', qr: null, phone: null, avatarUrl: entry.avatarUrl || sessionAvatars.get(sessionKey) || null, lastError: disconnectMessage });
+        scheduleReconnect(sessionKey);
       }
     }
   });
 
   sock.ev.on('messages.upsert', (payload) => {
+    // Solo la sesión ACTIVA de esta línea ingiere: si fue reemplazada o descartada (p. ej. número duplicado),
+    // su socket viejo no debe seguir escribiendo.
+    if (sessions.get(sessionKey) !== entry) return;
     // Estados (status@broadcast) are stories, not conversations: route them to their own store.
     const statusMessages = [];
     const chatMessages = [];
     for (const message of payload.messages || []) {
       (whatsappStatus.isStatusBroadcast(message?.key?.remoteJid) ? statusMessages : chatMessages).push(message);
     }
+    // Cada línea ve los estados de SUS contactos y los guarda atados a su línea (multicanal).
     for (const message of statusMessages) {
       // Los estados de otras personas solo se guardan si el usuario lo autorizó (los propios se registran siempre).
       const allowed = message?.key?.fromMe ? Promise.resolve(true) : require('./whatsappSync').isEnabled(organizationId, 'statuses');
-      allowed.then((ok) => ok && whatsappStatus.handleStatusMessage(organizationId, sock, message, statusHelpers))
+      allowed.then((ok) => ok && whatsappStatus.handleStatusMessage(organizationId, sock, message, statusHelpers, sessionKey))
         .catch((err) => console.error('[whatsapp] status sync failed:', err.message || err));
     }
     if (chatMessages.length === 0 && statusMessages.length > 0) return;
@@ -939,11 +1083,11 @@ async function connectSession(organizationId, options = {}) {
     const history = [];
     for (const message of chatMessages) ((payload.type === 'notify' || isRecentMessage(message)) ? live : history).push(message);
     if (live.length > 0) {
-      enqueueMessages(organizationId, sock, live, false)
+      enqueueMessages(organizationId, sock, live, false, [], sessionKey)
         .catch(err => console.error('[whatsapp] message sync failed:', err.message));
     }
     if (history.length > 0) {
-      enqueueMessages(organizationId, sock, history, true)
+      enqueueMessages(organizationId, sock, history, true, [], sessionKey)
         .catch(err => console.error('[whatsapp] message sync failed:', err.message));
     }
   });
@@ -955,7 +1099,9 @@ async function connectSession(organizationId, options = {}) {
   });
 
   // Cada persona que abre un estado nuestro genera un recibo de lectura sobre status@broadcast.
+  // Los estados son del número principal: solo la línea por defecto procesa estos recibos.
   sock.ev.on('message-receipt.update', (updates) => {
+    if (!isDefault) return;
     for (const update of updates || []) {
       const key = update && update.key;
       const receipt = update && update.receipt;
@@ -975,7 +1121,7 @@ async function connectSession(organizationId, options = {}) {
     }
   });
 
-  return publicStatus(organizationId);
+  return publicStatus(sessionKey);
 }
 
 // baileys-caller creates its own Baileys socket. Keeping the chat socket open
@@ -1001,7 +1147,7 @@ async function pauseForCall(organizationId) {
   // the same credentials, otherwise WhatsApp can report conflict 440.
   await waitForSocketSettle();
   if (sessions.get(organizationId) === entry) sessions.delete(organizationId);
-  emitToOrg(organizationId, 'whatsapp:status', { status: 'connecting', qr: null, phone: null });
+  emitLineStatus(organizationId, { status: 'connecting', qr: null, phone: null });
   return true;
 }
 
@@ -1028,10 +1174,19 @@ async function resumeSessions() {
   if (!fs.existsSync(SESSION_ROOT)) return;
   const entries = fs.readdirSync(SESSION_ROOT, { withFileTypes: true });
   const inactive = new Set((await prisma.organization.findMany({ where: { active: false }, select: { id: true } })).map((org) => org.id));
+  // Carpeta de sesión (sessionKey) → línea registrada. Para carpetas antiguas sin registro, el nombre ES el
+  // organizationId (línea por defecto), como antes del multicanal.
+  const byKey = new Map();
+  try {
+    const lines = await prisma.whatsappLine.findMany({ select: { sessionKey: true, organizationId: true, id: true, isDefault: true } });
+    for (const line of lines) byKey.set(line.sessionKey, line);
+  } catch (err) { console.warn('[whatsapp] no se pudieron cargar las líneas al reanudar:', err.message || err); }
   for (const entry of entries) {
     if (!entry.isDirectory()) continue;
-    if (inactive.has(entry.name)) {
-      console.warn(`[whatsapp] se omite la organización suspendida ${entry.name}`);
+    const line = byKey.get(entry.name);
+    const organizationId = line ? line.organizationId : entry.name;
+    if (inactive.has(organizationId)) {
+      console.warn(`[whatsapp] se omite la organización suspendida ${organizationId}`);
       continue;
     }
     const credsPath = path.join(SESSION_ROOT, entry.name, 'creds.json');
@@ -1043,7 +1198,8 @@ async function resumeSessions() {
       console.warn(`[whatsapp] se omite la sesión parcial ${entry.name}; se solicitará un QR nuevo`);
       continue;
     }
-    connect(entry.name).catch((err) => console.error('[whatsapp] resume failed for', entry.name, err));
+    const opts = line ? { organizationId: line.organizationId, lineId: line.id, isDefault: line.isDefault } : {};
+    connect(entry.name, opts).catch((err) => console.error('[whatsapp] resume failed for', entry.name, err));
   }
 }
 
@@ -1068,8 +1224,8 @@ async function adoptSession(organizationId, takeFn) {
   return takeFn(sessionDir(organizationId));
 }
 
-async function disconnect(organizationId) {
-  const entry = sessions.get(organizationId);
+async function disconnect(sessionKey) {
+  const entry = sessions.get(sessionKey);
   if (entry && entry.sock) {
     try {
       await entry.sock.logout();
@@ -1077,28 +1233,96 @@ async function disconnect(organizationId) {
       console.error('[whatsapp] logout error', err);
     }
   }
-  sessions.delete(organizationId);
-  lastDisconnectErrors.delete(organizationId);
-  fs.rmSync(sessionDir(organizationId), { recursive: true, force: true });
-  relinkRequired.delete(organizationId);
-  authRejections.delete(organizationId);
-  emitToOrg(organizationId, 'whatsapp:status', { status: 'disconnected', qr: null, phone: null, lastError: null });
+  sessions.delete(sessionKey);
+  const pending = reconnectTimers.get(sessionKey);
+  if (pending) clearTimeout(pending);
+  for (const store of [lastDisconnectErrors, relinkRequired, authRejections, reconnectTimers, reconnectAttempts, consecutiveFailures, sessionAvatars, sessionProfileNames]) store.delete(sessionKey);
+  stalledSessions.delete(sessionKey);
+  fs.rmSync(sessionDir(sessionKey), { recursive: true, force: true });
+  emitLineStatus(sessionKey, { status: 'disconnected', qr: null, phone: null, lastError: null });
+  sessionContexts.delete(sessionKey);
+}
+
+// La organización se elimina por completo (lo pide el superadmin): se descarta lo que tenía en cola, se le pide a
+// WhatsApp que quite este dispositivo del teléfono y no queda nada suyo en memoria. Las credenciales en disco se
+// borran aparte, con purgeStoredSessions, cuando la organización ya no existe.
+async function forgetOrganization(organizationId) {
+  const queue = messageQueues.get(organizationId);
+  if (queue) for (const job of [...queue.live, ...queue.history]) { job.started = true; job.messages = []; job.received = 0; }
+  // El mensaje que justo se estaba guardando termina antes de seguir: así no escribe mientras se borra la cuenta.
+  for (let waited = 0; queue && queue.running && waited < 5000; waited += 50) await pause(50);
+
+  // Todas las líneas de la organización: la por defecto (sessionKey = organizationId) y las adicionales.
+  // Se consultan ANTES de que se borre la organización (sus WhatsappLine se eliminan en cascada después).
+  let keys = [organizationId];
+  try {
+    const lines = await prisma.whatsappLine.findMany({ where: { organizationId }, select: { sessionKey: true } });
+    keys = [...new Set([organizationId, ...lines.map((l) => l.sessionKey)])];
+  } catch { /* si no se puede consultar, al menos la línea por defecto */ }
+
+  for (const key of keys) {
+    const pending = reconnectTimers.get(key);
+    if (pending) clearTimeout(pending);
+    const entry = sessions.get(key);
+    if (entry) entry.pausedForCall = true; // el cierre no programa una reconexión ni escribe en la base
+    if (entry && entry.sock) {
+      // Si WhatsApp no contesta el pedido de desvincular, igual se corta: las credenciales se borran y ya no sirven.
+      await withTimeout(Promise.resolve().then(() => entry.sock.logout()), 8000, 'desvincular el dispositivo')
+        .catch((err) => console.warn(`[whatsapp] ${organizationId} (línea ${key}): no se pudo desvincular el dispositivo:`, err.message || err));
+      try { if (typeof entry.sock.end === 'function') entry.sock.end(undefined); } catch { /* ya estaba cerrado */ }
+    }
+    for (const store of [sessions, connectionPromises, reconnectTimers, reconnectAttempts, consecutiveFailures, relinkRequired, authRejections,
+      lastDisconnectErrors, sessionAvatars, sessionProfileNames, storedSessionAvatarPath, groupCache, callOwnership, stalledSessions, avatarBackfills, sessionContexts]) store.delete(key);
+    // La carpeta de una línea adicional se borra acá (purgeStoredSessions solo barre la de la organización).
+    if (key !== organizationId) { try { fs.rmSync(sessionDir(key), { recursive: true, force: true }); } catch { /* ya no está */ } }
+  }
+  messageQueues.delete(organizationId);
+}
+
+// Borra del disco todo rastro de la sesión de una organización: la actual, las parciales (QR a medio leer) y las
+// archivadas. Los ids no llevan guiones ni puntos, así que el prefijo no puede coincidir con otra organización.
+function purgeStoredSessions(organizationId) {
+  if (!organizationId || /[^A-Za-z0-9_]/.test(organizationId)) return;
+  const sweep = (root, matches) => {
+    let names;
+    try { names = fs.readdirSync(root); } catch { return; }
+    for (const name of names) if (matches(name)) fs.rmSync(path.join(root, name), { recursive: true, force: true });
+  };
+  sweep(SESSION_ROOT, (name) => name === organizationId || name.startsWith(`${organizationId}.pending-`));
+  sweep(REMOVED_SESSION_ROOT, (name) => name.startsWith(`${organizationId}-`));
 }
 
 // Suspending an organization must stop its WhatsApp transport (bot replies, campaigns, calls)
 // without unlinking the phone: credentials stay on disk so reactivation resumes seamlessly.
-async function suspendSession(organizationId) {
-  const pending = reconnectTimers.get(organizationId);
+async function suspendSessionKey(sessionKey) {
+  const pending = reconnectTimers.get(sessionKey);
   if (pending) clearTimeout(pending);
-  reconnectTimers.delete(organizationId);
-  reconnectAttempts.delete(organizationId);
-  consecutiveFailures.delete(organizationId);
-  stalledSessions.add(organizationId);
-  const entry = sessions.get(organizationId);
+  reconnectTimers.delete(sessionKey);
+  reconnectAttempts.delete(sessionKey);
+  consecutiveFailures.delete(sessionKey);
+  stalledSessions.add(sessionKey);
+  const entry = sessions.get(sessionKey);
   if (!entry) return;
   entry.pausedForCall = true; // makes the close handler a no-op instead of scheduling a reconnect
   try { if (entry.sock) await entry.sock.end(); } catch (err) { console.warn('[whatsapp] suspend:', err.message || err); }
-  if (sessions.get(organizationId) === entry) sessions.delete(organizationId);
+  if (sessions.get(sessionKey) === entry) sessions.delete(sessionKey);
+}
+
+// Suspender la organización detiene TODAS sus líneas (la por defecto = organizationId y las adicionales),
+// sin desvincular ningún teléfono: las credenciales quedan en disco para reanudar al reactivar.
+async function suspendSession(organizationId) {
+  let keys = [organizationId];
+  try {
+    const lines = await prisma.whatsappLine.findMany({ where: { organizationId }, select: { sessionKey: true } });
+    keys = [...new Set([organizationId, ...lines.map((l) => l.sessionKey)])];
+  } catch { /* si no se puede consultar, al menos la línea por defecto */ }
+  for (const key of keys) await suspendSessionKey(key);
+}
+
+// Suspende una sola línea (acción "detener" del Dashboard de Conexiones), sin tocar las demás.
+async function suspendLine(sessionKey) {
+  await suspendSessionKey(sessionKey);
+  emitLineStatus(sessionKey, { status: 'disconnected', qr: null, phone: null, needsManualReconnect: true, lastError: 'Línea detenida manualmente.' });
 }
 
 // Close transport sockets during an API restart without logging out the
@@ -1177,33 +1401,138 @@ function isRecentMessage(message, now = Date.now()) {
   return now - seconds * 1000 <= LIVE_MESSAGE_WINDOW_MS;
 }
 
-function enqueueMessages(organizationId, sock, messages, historical = false, contacts = []) {
-  const previous = messageQueues.get(organizationId) || Promise.resolve();
-  const next = previous.catch(() => {}).then(async () => {
-    await rememberPhoneContacts(organizationId, contacts);
-    for (const message of messages) await handleInboundMessage(organizationId, sock, message, { historical });
-    if (historical && messages.length && (await require('./whatsappSync').isEnabled(organizationId, 'message_history'))) {
-      console.log(`[whatsapp] historial procesado: ${messages.length} mensajes para ${organizationId}`);
-      await require('./whatsappSync').noteHistoryBatch(organizationId, messages.length).catch(() => {});
-    }
+// Historial: lo que nunca se guarda (grupos, estados, difusiones, canales, mensajes sin contenido) se descarta al
+// recibirlo, antes de encolar. De las decenas de miles de mensajes que WhatsApp manda al vincular quedan unos pocos
+// miles, y la memoria no carga con el resto.
+function historyCandidates(messages) {
+  const out = [];
+  for (const message of messages || []) {
+    const jid = message && message.key && message.key.remoteJid;
+    if (!jid || !isRealPersonJid(jid)) continue;
+    if (!extractText(message) && !extractMedia(message)) continue;
+    out.push(message);
+  }
+  return out;
+}
+
+// Lo que ya está guardado no se vuelve a procesar. Al volver a vincular el número WhatsApp reenvía TODO el historial:
+// se resuelve con una consulta cada 500 mensajes en vez de una por mensaje.
+async function dropStoredHistory(organizationId, messages) {
+  const fresh = [];
+  for (let i = 0; i < messages.length; i += 500) {
+    const part = messages.slice(i, i + 500);
+    const ids = part.map((message) => message.key.id).filter(Boolean);
+    const stored = ids.length
+      ? new Set((await prisma.message.findMany({ where: { waMessageId: { in: ids }, conversation: { organizationId } }, select: { waMessageId: true } })).map((row) => row.waMessageId))
+      : new Set();
+    for (const message of part) if (!message.key.id || !stored.has(message.key.id)) fresh.push(message);
+  }
+  return fresh;
+}
+
+// Ritmo del historial: una pausa entre mensaje y mensaje para que una importación grande no acapare la base ni el
+// servidor (40 ms ≈ 1.500 mensajes por minuto). Los mensajes en vivo no esperan nunca.
+const HISTORY_PACE_MS = Math.max(0, Number(process.env.WHATSAPP_HISTORY_PACE_MS ?? 40));
+const pause = (ms) => new Promise((resolve) => { const timer = setTimeout(resolve, ms); timer.unref?.(); });
+
+// Cola de mensajes por empresa. Se procesan de a uno (dos a la vez crearían contactos y chats duplicados), pero lo
+// que llega EN VIVO siempre pasa antes que el historial. Al vincular un teléfono, WhatsApp manda miles de mensajes
+// viejos en tandas: si los nuevos esperan detrás de esa importación, el chat deja de ser en tiempo real durante
+// minutos. Una tanda de historial cede el paso después de cada mensaje y retoma donde quedó.
+// sessionKey identifica la LÍNEA que recibió los mensajes (para atar la conversación a su línea y responder por
+// ella). Por defecto = organizationId (línea por defecto / compatibilidad). La cola sigue siendo por organización
+// (serializa la ingesta de toda la org: evita contactos y chats duplicados cuando varias líneas reciben a la vez).
+function enqueueMessages(organizationId, sock, messages, historical = false, contacts = [], sessionKey = organizationId) {
+  let queue = messageQueues.get(organizationId);
+  if (!queue) {
+    queue = { live: [], history: [], running: false };
+    messageQueues.set(organizationId, queue);
+  }
+  const received = Array.isArray(messages) ? messages.length : 0;
+  const list = historical ? historyCandidates(messages) : Array.from(messages || []);
+  return new Promise((resolve) => {
+    (historical ? queue.history : queue.live).push({ sock, sessionKey, messages: list, received, historical, contacts, index: 0, failed: 0, stored: 0, touched: new Set(), started: false, resolve });
+    drainMessageQueue(organizationId, queue);
   });
-  messageQueues.set(organizationId, next);
-  next.finally(() => { if (messageQueues.get(organizationId) === next) messageQueues.delete(organizationId); }).catch(() => {});
-  return next;
+}
+
+async function drainMessageQueue(organizationId, queue) {
+  if (queue.running) return;
+  queue.running = true;
+  try {
+    for (;;) {
+      const job = queue.live[0] || queue.history[0];
+      if (!job) break;
+      const own = job.historical ? queue.history : queue.live;
+      try {
+        if (!job.started) {
+          job.started = true;
+          await withTimeout(rememberPhoneContacts(organizationId, job.contacts), INBOUND_MESSAGE_TIMEOUT_MS, 'libreta de contactos')
+            .catch((err) => console.error(`[whatsapp] ${organizationId}: libreta de contactos:`, err.message || err));
+          if (job.historical && job.messages.length) {
+            // Sin autorización no se guarda historial; con autorización, solo lo que todavía no está.
+            job.messages = (await require('./whatsappSync').isEnabled(organizationId, 'message_history')) ? await dropStoredHistory(organizationId, job.messages) : [];
+          }
+        }
+        while (job.index < job.messages.length) {
+          const message = job.messages[job.index];
+          job.index += 1;
+          try {
+            const result = await withTimeout(handleInboundMessage(organizationId, job.sock, message, { historical: job.historical, sessionKey: job.sessionKey }), INBOUND_MESSAGE_TIMEOUT_MS, 'procesamiento del mensaje');
+            if (job.historical && result && result.stored) { job.stored += 1; job.touched.add(result.conversationId); }
+          } catch (err) {
+            job.failed += 1;
+            if (!job.historical) console.error(`[whatsapp] ${organizationId}: mensaje ${message?.key?.id || 'sin id'} no procesado:`, err.message || err);
+          }
+          if (job.historical && queue.live.length) break; // entró algo en vivo: pasa primero
+          if (job.historical && HISTORY_PACE_MS) await pause(HISTORY_PACE_MS);
+        }
+        if (job.index < job.messages.length) continue; // tanda de historial en pausa: sigue cuando no haya nada en vivo
+        if (own[0] === job) own.shift();
+        if (job.failed && job.historical) console.error(`[whatsapp] ${organizationId}: ${job.failed} mensajes del historial no se pudieron procesar`);
+        if (job.historical && job.received && (await require('./whatsappSync').isEnabled(organizationId, 'message_history'))) {
+          console.log(`[whatsapp] historial procesado: ${job.stored} mensajes nuevos de ${job.received} recibidos para ${organizationId}`);
+          await require('./whatsappSync').noteHistoryBatch(organizationId, job.stored, job.received).catch(() => {});
+          // Un solo aviso por tanda: la bandeja se refresca sin mostrar notificaciones ni sonar.
+          if (job.stored) emitToOrg(organizationId, 'sync:history', { stored: job.stored, conversations: job.touched.size });
+        }
+      } catch (err) {
+        // Nada de una tanda puede trabar la cola de la empresa: se registra, se descarta esa tanda y se sigue.
+        console.error(`[whatsapp] ${organizationId}: tanda de mensajes interrumpida:`, err.message || err);
+        if (own[0] === job) own.shift();
+      }
+      if (own[0] !== job) job.resolve();
+    }
+  } finally {
+    queue.running = false;
+    if (!queue.live.length && !queue.history.length && messageQueues.get(organizationId) === queue) messageQueues.delete(organizationId);
+  }
 }
 
 async function restoreQrHistory(organizationId, sock) {
   const file = path.join(sessionDir(organizationId), '.niro-history.jsonl');
   if (!fs.existsSync(file)) return;
-  for (const line of fs.readFileSync(file, 'utf8').split('\n').filter(Boolean)) {
-    const payload = JSON.parse(line);
-    await enqueueMessages(organizationId, sock, payload.messages || [], true, payload.contacts);
+  try {
+    const lines = require('readline').createInterface({ input: fs.createReadStream(file, 'utf8'), crlfDelay: Infinity });
+    for await (const line of lines) {
+      if (!line) continue;
+      let payload;
+      try { payload = JSON.parse(line); } catch { continue; }
+      const allowHistory = await require('./whatsappSync').isEnabled(organizationId, 'message_history');
+      await enqueueMessages(organizationId, sock, allowHistory ? payload.messages || [] : [], true, payload.contacts);
+    }
+  } finally {
+    await fs.promises.unlink(file).catch(() => {});
   }
-  fs.unlinkSync(file);
 }
 
-async function handleInboundMessage(organizationId, sock, waMessage, { historical = false } = {}) {
+async function handleInboundMessage(organizationId, sock, waMessage, { historical = false, sessionKey = organizationId } = {}) {
   if (!waMessage?.key) return;
+  // La línea que recibió el mensaje. La línea por defecto deja lineId = null (sin dependencia con la fila
+  // WhatsappLine y 100% compatible con el historial previo); solo las líneas adicionales (cuya fila siempre
+  // existe antes de conectar) guardan su lineId. Para enviar, el sessionKey se recupera como lineId || organizationId.
+  const isDefaultLine = sessionKey === organizationId;
+  const lineId = isDefaultLine ? null : sessionKey;
   // Cliente solo-Facebook: su WhatsApp sirve para ingresar, no para atender. No se guardan chats ni
   // responde el bot.
   if (!(await require('./orgServices').servicesFor(organizationId).catch(() => ({ whatsapp: true }))).whatsapp) return;
@@ -1247,7 +1576,7 @@ async function handleInboundMessage(organizationId, sock, waMessage, { historica
         organizationId,
         phone: phone || null,
         externalId: rawJid,
-        name: (fromMe ? null : waMessage.pushName) || sessions.get(organizationId)?.phoneContacts.get(phone)?.name || null
+        name: (fromMe ? null : waMessage.pushName) || sessions.get(sessionKey)?.phoneContacts.get(phone)?.name || null
       }
     });
   } else if (phone && (contact.phone !== phone || contact.externalId !== rawJid)) {
@@ -1256,11 +1585,12 @@ async function handleInboundMessage(organizationId, sock, waMessage, { historica
       data: { phone, externalId: rawJid }
     });
   }
-  if (!historical && (await require('./whatsappSync').isEnabled(organizationId, 'avatars'))) contact = await ensureContactAvatar(sock, contact, resolvedJid || rawJid);
-
-  // Un solo chat por contacto, como WhatsApp: si el anterior estaba cerrado se reabre (no se crea otro en la lista).
+  // Un solo chat por contacto Y POR LÍNEA, como WhatsApp Business: si el anterior estaba cerrado se reabre.
+  // La línea por defecto también adopta las conversaciones previas al multicanal (lineId null = por defecto),
+  // así una cuenta de una sola línea reusa exactamente el mismo chat de siempre.
+  const lineMatch = isDefaultLine ? { lineId: null } : { lineId };
   let conversation = await prisma.conversation.findFirst({
-    where: { organizationId: organizationId, contactId: contact.id, channel: 'whatsapp' },
+    where: { organizationId: organizationId, contactId: contact.id, channel: 'whatsapp', ...lineMatch },
     orderBy: { updatedAt: 'desc' },
     include: CONVERSATION_INCLUDE
   });
@@ -1268,18 +1598,25 @@ async function handleInboundMessage(organizationId, sock, waMessage, { historica
   const isNewConversation = !conversation;
   if (!conversation) {
     conversation = await prisma.conversation.create({
-      data: { organizationId: organizationId, contactId: contact.id, channel: 'whatsapp' },
+      data: { organizationId: organizationId, contactId: contact.id, channel: 'whatsapp', lineId },
       include: CONVERSATION_INCLUDE
     });
   } else if (!historical && conversation.status === 'CLOSED') {
     // Vuelve a abrirse con el mensaje nuevo. Se quita "Derivado" para que el bot pueda volver a atender
-    // si nadie lo tiene asignado; si un agente lo tenía, sigue siendo suyo.
-    const tags = Array.isArray(conversation.tags) ? conversation.tags.filter((tag) => tag !== HANDOFF_TAG) : [];
+    // si nadie lo tiene asignado; si un agente lo tenía, sigue siendo suyo. La etiqueta de etapa «Cerradas» se
+    // quita siempre: el chat ya no está cerrado y en el CRM vuelve a «Abiertas».
+    const current = Array.isArray(conversation.tags) ? conversation.tags : [];
+    const tags = current.filter((tag) => tag !== 'Cerradas' && (conversation.assignedToId || tag !== HANDOFF_TAG));
     conversation = await prisma.conversation.update({
       where: { id: conversation.id },
-      data: { status: 'OPEN', ...(conversation.assignedToId ? {} : { tags }) },
+      data: { status: 'OPEN', tags },
       include: CONVERSATION_INCLUDE
     });
+    emitToOrg(organizationId, 'conversation:updated', { conversation: sanitizeConversation(conversation) });
+  }
+  // "Limpiar tablero" archivó esta conversación en el embudo del CRM: si el cliente vuelve a escribir, reaparece.
+  if (conversation.crmArchivedAt && !historical && !fromMe) {
+    conversation = await prisma.conversation.update({ where: { id: conversation.id }, data: { crmArchivedAt: null }, include: CONVERSATION_INCLUDE });
     emitToOrg(organizationId, 'conversation:updated', { conversation: sanitizeConversation(conversation) });
   }
 
@@ -1297,17 +1634,38 @@ async function handleInboundMessage(organizationId, sock, waMessage, { historica
   // WhatsApp content as-is; no audio transcription or image OCR runs automatically here.
   let attachmentCreate = null;
   let mediaBuffer = null;
+  let mediaNote = null; // por qué no se guardó, cuando el motivo es una regla (tipo o tamaño) y no una falla de descarga
   if (media && !historical) {
-    mediaBuffer = await downloadInboundMedia(sock, waMessage, media);
+    let policy = inboundPolicy(media.mimeType, media.fileName);
+    if (!policy.ok && policy.reason === 'apps') {
+      const fileSettings = await prisma.organizationSettings.findUnique({ where: { organizationId }, select: { allowInboundApps: true } });
+      // Activado por defecto (también si la empresa todavía no tiene ajustes guardados); solo se bloquea si lo apagó.
+      policy = inboundPolicy(media.mimeType, media.fileName, { allowApps: !fileSettings || fileSettings.allowInboundApps !== false });
+    }
+    if (!policy.ok) {
+      console.warn(`[whatsapp] adjunto entrante no admitido (${policy.reason}):`, media.mimeType);
+      mediaNote = describeMediaProblem(policy.reason, media);
+    } else if (policy.maxBytes && media.size && media.size > policy.maxBytes) {
+      mediaNote = describeMediaProblem('size', media, policy.maxBytes);
+    } else {
+      mediaBuffer = await downloadInboundMedia(sock, waMessage, { ...media, mimeType: policy.mimeType, accepted: true });
+      if (mediaBuffer && policy.maxBytes && mediaBuffer.length > policy.maxBytes) {
+        mediaNote = describeMediaProblem('size', { ...media, size: mediaBuffer.length }, policy.maxBytes);
+        mediaBuffer = null;
+      }
+    }
     if (mediaBuffer) {
-      const storageKey = await saveFile(organizationId, mediaBuffer, extensionFor(media.mimeType));
+      // Comprimidos y aplicaciones se descargan con la extensión de su tipo real: un "foto.exe" declarado como
+      // .zip baja como "foto.exe.zip", nunca como ejecutable.
+      const fileName = policy.kind === 'standard' || media.fileName.toLowerCase().endsWith(policy.extension) ? media.fileName : `${media.fileName}${policy.extension}`.slice(0, 180);
+      const storageKey = await saveFile(organizationId, mediaBuffer, policy.extension);
       attachmentCreate = {
-        create: { organizationId, fileName: media.fileName, mimeType: media.mimeType, size: mediaBuffer.length, storageKey }
+        create: { organizationId, fileName, mimeType: policy.mimeType, size: mediaBuffer.length, storageKey }
       };
     }
   }
 
-  const content = caption || (media ? media.label : '');
+  const content = mediaNote ? (caption ? `${caption}\n\n${mediaNote}` : mediaNote) : (caption || (media ? media.label : ''));
   const contentType = media ? (attachmentCreate ? media.kind : `${media.kind}-failed`) : 'text';
 
   const timestamp = waMessage.messageTimestamp;
@@ -1338,10 +1696,16 @@ async function handleInboundMessage(organizationId, sock, waMessage, { historica
     include: CONVERSATION_INCLUDE
   });
 
+  // El historial importado entra EN SILENCIO: sin aviso por mensaje a los navegadores, sin webhooks y sin sonidos.
+  // Al terminar cada tanda se avisa una sola vez para que la bandeja se actualice (ver drainMessageQueue).
+  if (historical) return { stored: true, conversationId: conversation.id };
   broadcastMessage(organizationId, conversation.id, message);
   emitToOrg(organizationId, isNewConversation ? 'conversation:new' : 'conversation:updated', {
     conversation: sanitizeConversation(updated)
   });
+  if (!historical && (await require('./whatsappSync').isEnabled(organizationId, 'avatars'))) {
+    refreshContactAvatarInBackground(organizationId, sock, contact, resolvedJid || rawJid, conversation.id);
+  }
 
   // Audio recibido + opción activa en Configuración → se transcribe en segundo plano y el texto aparece bajo el audio.
   if (!historical && !fromMe && media && media.kind === 'audio' && mediaBuffer && message.attachment) {
@@ -1378,7 +1742,7 @@ async function handleInboundMessage(organizationId, sock, waMessage, { historica
     isNewConversation,
     settings,
     organizationName,
-    deliver: phone ? (text) => sendText(organizationId, phone, text) : null
+    deliver: phone ? (text) => sendText(sessionKey, phone, text) : null
   });
 }
 
@@ -1590,6 +1954,9 @@ module.exports = {
   disconnect: disconnect,
   shutdown: shutdown,
   suspendSession: suspendSession,
+  suspendLine: suspendLine,
+  forgetOrganization,
+  purgeStoredSessions,
   hasStoredSession: hasStoredSession,
   pauseForCall: pauseForCall,
   resumeAfterCall: resumeAfterCall,
@@ -1603,6 +1970,9 @@ module.exports = {
   listGroups: listGroups,
   backfillAvatars: (organizationId, options) => { const entry = sessions.get(organizationId); return entry && entry.sock ? backfillContactAvatars(organizationId, entry.sock, options) : Promise.resolve({ started: false }); },
   ingestMessages: enqueueMessages,
+  historyCandidates,
+  // Cuántos contactos de la libreta entregó WhatsApp en esta sesión (en memoria, se guarden o no).
+  phoneContactCount: (organizationId) => { const entry = sessions.get(organizationId); return entry ? entry.phoneContacts.size : 0; },
   isRecentMessage,
   getSessionReference: (organizationId) => sessionDir(organizationId),
   sendText: sendText,

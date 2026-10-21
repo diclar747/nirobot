@@ -5,7 +5,7 @@ const speedProfiles = ['CONSERVATIVE', 'BALANCED', 'PERFORMANCE', 'HIGH_PERFORMA
 const createCampaignSchema = z.object({
   name: z.string().min(1).max(150),
   message: z.string().min(1).max(4000),
-  tagFilter: z.array(z.string().trim().min(1).max(30)).max(20).default([]),
+  tagFilter: z.array(z.string().trim().min(1).max(60)).max(40).default([]),
   contactIds: z.array(z.string().min(1).max(80)).max(10000).default([]),
   // Lista pegada (número + nombre opcional): el servidor vuelve a normalizar cada número y crea los contactos que falten.
   manualRecipients: z.array(z.object({
@@ -13,7 +13,7 @@ const createCampaignSchema = z.object({
     name: z.string().trim().max(120).nullable().optional()
   })).max(10000).default([]),
   groupJids: z.array(z.string().regex(/^[\w.-]+@g\.us$/)).max(500).default([]),
-  sendLine: z.string().trim().max(80).nullable().optional(),
+  sendLine: z.string().trim().max(500).nullable().optional(),
   campaignType: z.enum(['DIRECT', 'SCHEDULED']).optional(),
   speedProfile: z.enum(speedProfiles).default('BALANCED'),
   messagesPerHour: z.number().int().min(1).max(100).optional(),

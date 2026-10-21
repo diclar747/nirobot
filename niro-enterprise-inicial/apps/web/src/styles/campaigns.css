@@ -948,6 +948,9 @@
 .campaign-only-named { display: inline-flex; align-items: center; gap: 6px; color: var(--text-muted); cursor: pointer; font-size: 12.5px; }
 .campaign-sync-success { margin: 0 0 12px; font-size: 12.5px; }
 .campaign-tag-group { margin-bottom: 12px; }
+.campaign-tag-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+.campaign-tag:disabled { opacity: .5; cursor: default; }
+.campaign-tag:disabled:hover { border-color: var(--border-color); background: transparent; color: inherit; }
 .campaign-tag-group-label { display: block; margin-bottom: 6px; color: var(--text-dim); font-size: 11px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; }
 .campaign-tags { margin-bottom: 0; }
 .campaign-tag { padding: 7px 12px; font-size: 12.5px; }
@@ -1046,3 +1049,12 @@ button.campaign-wizard-step:disabled { cursor: default; }
 @media (max-width: 640px) {
   .campaign-audience-tabs { grid-template-columns: 1fr; }
 }
+
+/* ---- Selección múltiple de líneas de envío (campaña multicanal) ---- */
+.campaign-line-picker { display: grid; gap: 6px; max-height: 220px; overflow-y: auto; }
+.campaign-line-option { display: flex; align-items: center; gap: 10px; padding: 9px 12px; border: 1px solid var(--border-color); border-radius: 12px; background: var(--bg-surface-2); cursor: pointer; min-width: 0; }
+.campaign-line-option.on { border-color: var(--primary-glow); background: var(--primary-soft); }
+.campaign-line-option input { flex-shrink: 0; accent-color: var(--primary); }
+.campaign-line-option-main { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13.5px; color: var(--text-main); }
+.campaign-line-option-status { flex-shrink: 0; font-size: 11px; font-weight: 700; padding: 1px 8px; border-radius: 999px; background: var(--bg-surface); color: var(--text-dim); }
+.campaign-line-option-status.ok { background: var(--success-soft); color: var(--success); }

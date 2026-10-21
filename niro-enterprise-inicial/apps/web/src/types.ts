@@ -9,9 +9,13 @@ export interface CurrentUser {
   role: UserRole;
   organizationId: string | null;
   mustChangePassword: boolean;
+  /** Foto de perfil (propia, o la de WhatsApp si es el propietario). null → iniciales. */
+  avatarUrl?: string | null;
+  /** Titular de una solicitud de socio aprobada: estrella «Socio verificado» junto al avatar. */
+  partnerVerified?: boolean;
   permissions?: Record<string, boolean>;
   /** services: módulos habilitados por el superadmin (WhatsApp, Facebook/Instagram o ambos). */
-  organization: { id: string; name: string; slug: string; services?: { whatsapp: boolean; facebook: boolean } } | null;
+  organization: { id: string; name: string; slug: string; services?: { whatsapp: boolean; facebook: boolean; affiliate?: boolean } } | null;
   /** Sesión de soporte: superadmin que entró como este usuario desde el panel. */
   impersonatedBy?: { id: string; name: string; email: string } | null;
 }
@@ -24,7 +28,14 @@ export interface OrgUser {
   role: UserRole;
   active: boolean;
   mustChangePassword: boolean;
+  avatarUrl?: string | null;
+  /** Tiene foto subida (no solo la de WhatsApp de la empresa). */
+  hasOwnAvatar?: boolean;
+  /** Titular de una solicitud de socio aprobada: estrella «Socio verificado» junto al avatar. */
+  partnerVerified?: boolean;
   autoChat?: boolean;
+  /** Multicanal: líneas de WhatsApp que atiende el agente (vacío = todas). */
+  lineIds?: string[];
   createdAt: string;
   permissions?: Record<string, boolean>;
   departments?: { id: string; name: string }[];
@@ -92,10 +103,21 @@ export interface OrgSettings {
   systemPrompt: string;
   aiEnabled: boolean;
   autoTranscribeAudio?: boolean;
+  /** Interruptor general de los avisos por cambio de etapa del CRM. Apagado por defecto. */
+  crmNotificationsEnabled?: boolean;
+  /** Recibir aplicaciones Android (.apk) por WhatsApp. Apagado por defecto. */
+  allowInboundApps?: boolean;
+  /** Tope en MB para comprimidos y aplicaciones recibidos por WhatsApp. */
+  inboundFileMaxMb?: number;
   niroAiConfigured?: boolean;
   menuOptions: MenuOption[];
   botFlow?: BotFlow | null;
+  businessHours?: BusinessHours;
 }
+
+export interface BusinessHoursRange { from: string; to: string }
+/** Horario de atención. days: 0 = domingo … 6 = sábado. */
+export interface BusinessHours { enabled: boolean; timezone: string; days: Record<string, BusinessHoursRange[]>; message: string; pauseBot: boolean }
 
 export interface OwnOrganization {
   id: string;
@@ -122,7 +144,10 @@ export interface Contact {
   externalId?: string | null;
   avatarUrl?: string | null;
   tags: string[];
+  /** Etiquetas de sus conversaciones que NO son etapas (Bot, Derivado…). */
   crmTags?: string[];
+  /** Etapas del CRM en las que está hoy (ver components/crm/segments.ts). */
+  crmSegments?: string[];
   callConsentStatus?: string | null;
   callConsentAt?: string | null;
   callOptedOutAt?: string | null;
@@ -135,6 +160,8 @@ export interface Conversation {
   status: ConversationStatus;
   priority: ConversationPriority;
   channel: string;
+  /** Línea de WhatsApp del chat (multicanal). null = línea por defecto de la organización. */
+  lineId?: string | null;
   tags: string[];
   createdAt: string;
   updatedAt: string;
@@ -143,6 +170,8 @@ export interface Conversation {
   assignedTo: { id: string; name: string; email: string } | null;
   unreadCount?: number;
   lastMessage?: { content: string; direction: string; contentType: string; at: string } | null;
+  /** Archivada del tablero del CRM con «Limpiar tablero» (sigue en la bandeja). */
+  crmArchivedAt?: string | null;
 }
 
 export interface MessageAttachment {
@@ -179,6 +208,8 @@ export interface Message {
   transcription: string | null;
   /** Nota interna que solo ve la administración (no los agentes). */
   staffOnly?: boolean;
+  /** Vino del historial del teléfono al vincular (sus adjuntos no se descargan). */
+  imported?: boolean;
 }
 
 export type OrderStatus = 'RECEIVED' | 'CONFIRMED' | 'PREPARING' | 'DISPATCHED' | 'DELIVERED' | 'CANCELLED';
@@ -215,6 +246,7 @@ export interface AgentPresence {
   status: AgentPresenceStatus;
   online: boolean;
   lastSeen?: string;
+  avatarUrl?: string | null;
 }
 
 export interface DashboardStats {

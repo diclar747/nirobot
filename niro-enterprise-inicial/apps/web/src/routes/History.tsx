@@ -7,6 +7,7 @@ import { Modal } from '../components/Modal';
 import { PlyrVideo, WaveAudio } from '../components/MediaPlayers';
 import { DocumentIcon } from '../components/DocumentIcon';
 import type { Department } from '../types';
+import { InternalHistory } from '../components/InternalHistory';
 import '../styles/history.css';
 
 interface HistoryContact { id: string; name: string | null; phone: string | null; avatarUrl: string | null }
@@ -98,14 +99,16 @@ function ContactCell({ contact }: { contact: HistoryContact | null }) {
   );
 }
 
-interface Filters { from: string; to: string; direction: string; status: string; type: string; origin: string; agentId: string; departmentId: string }
-const EMPTY_FILTERS: Filters = { from: '', to: '', direction: '', status: '', type: '', origin: '', agentId: '', departmentId: '' };
+interface Filters { from: string; to: string; direction: string; status: string; type: string; origin: string; agentId: string; departmentId: string; line: string }
+const EMPTY_FILTERS: Filters = { from: '', to: '', direction: '', status: '', type: '', origin: '', agentId: '', departmentId: '', line: '' };
+// Multicanal: línea de WhatsApp para el filtro del historial.
+interface WaLineLite { id: string; name: string; isDefault: boolean }
 
 function HistoryFilters({
-  filters, onChange, q, onQChange, agents, departments
+  filters, onChange, q, onQChange, agents, departments, lines
 }: {
   filters: Filters; onChange: (next: Filters) => void; q: string; onQChange: (v: string) => void;
-  agents: OrgUserLite[]; departments: Department[];
+  agents: OrgUserLite[]; departments: Department[]; lines: WaLineLite[];
 }) {
   const set = (patch: Partial<Filters>) => onChange({ ...filters, ...patch });
   const active = Object.values(filters).some(Boolean) || Boolean(q);
@@ -154,6 +157,14 @@ function HistoryFilters({
             <select className="input" value={filters.departmentId} onChange={(e) => set({ departmentId: e.target.value })}>
               <option value="">Todas</option>
               {departments.map((d) => <option key={d.id} value={d.id}>{d.name}</option>)}
+            </select>
+          </label>
+        )}
+        {lines.length > 1 && (
+          <label className="list-filter-field"><span>Número</span>
+            <select className="input" value={filters.line} onChange={(e) => set({ line: e.target.value })}>
+              <option value="">Todos los números</option>
+              {lines.map((l) => <option key={l.id} value={l.isDefault ? 'default' : l.id}>{l.name}</option>)}
             </select>
           </label>
         )}
@@ -243,10 +254,13 @@ function MessageDetailModal({ id, onClose }: { id: string; onClose: () => void }
 }
 
 export function History() {
+  // Categoría: mensajes de WhatsApp o chats internos entre el equipo.
+  const [category, setCategory] = useState<'whatsapp' | 'internal'>(() => (new URLSearchParams(window.location.search).get('tipo') === 'internos' ? 'internal' : 'whatsapp'));
   const [summary, setSummary] = useState<Summary | null>(null);
   const [data, setData] = useState<MessagesResponse | null>(null);
   const [agents, setAgents] = useState<OrgUserLite[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
+  const [lines, setLines] = useState<WaLineLite[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [page, setPage] = useState(1);
@@ -261,6 +275,7 @@ export function History() {
   useEffect(() => {
     apiGet<{ users: OrgUserLite[] }>('/api/org/users').then((d) => setAgents(d.users.filter((u) => ['AGENT', 'SUPERVISOR', 'ADMIN', 'OWNER'].includes(u.role)))).catch(() => {});
     apiGet<{ departments: Department[] }>('/api/org/departments').then((d) => setDepartments(d.departments)).catch(() => {});
+    apiGet<{ lines: WaLineLite[] }>('/api/org/whatsapp/lines').then((d) => setLines(d.lines || [])).catch(() => {});
   }, []);
 
   const queryString = useCallback((extra?: Record<string, string>) => {
@@ -298,9 +313,17 @@ export function History() {
         icon={<Ui name="clock" size={22} />}
         title="Historial"
         subtitle={data?.account.phone ? `Registro completo de mensajes de la cuenta ${formatPhone(data.account.phone)}` : 'Registro completo de mensajes, campañas y estados de WhatsApp.'}
-        actions={<a className="btn secondary" href={`/api/org/history/messages/export.csv?${queryString()}`}><Ui name="download" size={16} /> Exportar CSV</a>}
+        actions={category === 'whatsapp' ? <a className="btn secondary" href={`/api/org/history/messages/export.csv?${queryString()}`}><Ui name="download" size={16} /> Exportar CSV</a> : undefined}
       />
 
+      <div className="hist-category" role="tablist" aria-label="Categoría del historial">
+        <button type="button" role="tab" aria-selected={category === 'whatsapp'} className={category === 'whatsapp' ? 'active' : ''} onClick={() => setCategory('whatsapp')}><Ui name="chat" size={15} /> WhatsApp</button>
+        <button type="button" role="tab" aria-selected={category === 'internal'} className={category === 'internal' ? 'active' : ''} onClick={() => setCategory('internal')}><Ui name="lock" size={15} /> Chats internos del equipo</button>
+      </div>
+
+      {category === 'internal' ? (
+        <InternalHistory onOpenImage={(url) => window.open(url, '_blank', 'noopener')} />
+      ) : (<>
       {error && <div className="alert error">{error}</div>}
 
       {summary && (
@@ -330,7 +353,7 @@ export function History() {
 
       <Panel flush title="Todos los mensajes">
         <div style={{ padding: '14px 16px 0' }}>
-          <HistoryFilters filters={filters} onChange={setFilters} q={qInput} onQChange={setQInput} agents={agents} departments={departments} />
+          <HistoryFilters filters={filters} onChange={setFilters} q={qInput} onQChange={setQInput} agents={agents} departments={departments} lines={lines} />
         </div>
         {loading ? (
           <LoadingRows />
@@ -378,6 +401,7 @@ export function History() {
       </Panel>
 
       {previewId && <MessageDetailModal id={previewId} onClose={() => setPreviewId(null)} />}
+      </>)}
     </PageShell>
   );
 }

@@ -51,14 +51,26 @@ const botFlowTestSchema = z.object({
   }).optional()
 });
 
+const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Hora inválida (usá HH:MM)');
+const businessHoursSchema = z.object({
+  enabled: z.boolean(),
+  timezone: z.string().max(60).optional(),
+  days: z.record(z.enum(['0', '1', '2', '3', '4', '5', '6']), z.array(z.object({ from: hhmm, to: hhmm })).max(3)),
+  message: z.string().max(1000).optional(),
+  pauseBot: z.boolean().optional()
+});
+
 const updateOrgSettingsSchema = z
   .object({
     welcomeMessage: z.string().min(1).max(2000).optional(),
     systemPrompt: z.string().max(8000).optional(),
     aiEnabled: z.boolean().optional(),
     autoTranscribeAudio: z.boolean().optional(),
+    crmNotificationsEnabled: z.boolean().optional(),
+    allowInboundApps: z.boolean().optional(),
     menuOptions: z.array(menuOptionSchema).max(10).optional(),
-    botFlow: botFlowSchema.optional()
+    botFlow: botFlowSchema.optional(),
+    businessHours: businessHoursSchema.optional()
   })
   .refine((data) => Object.keys(data).length > 0, { message: 'No hay cambios para aplicar' });
 
@@ -70,7 +82,9 @@ const createUserSchema = z.object({
   // Opcional: si se manda, se le avisa por WhatsApp con su usuario/contraseña al crearlo.
   phone: z.string().trim().min(6).max(40).optional(),
   departmentIds: z.array(z.string().min(1)).max(50).optional(),
-  autoChat: z.boolean().optional()
+  autoChat: z.boolean().optional(),
+  // Multicanal: líneas que atiende el agente (vacío = todas).
+  lineIds: z.array(z.string().min(1)).max(50).optional()
 });
 
 const updateUserSchema = z
@@ -81,7 +95,8 @@ const updateUserSchema = z
     phone: z.string().trim().min(6).max(40).nullable().optional(),
     permissions: z.record(z.string(), z.boolean()).optional(),
     departmentIds: z.array(z.string().min(1)).max(50).optional(),
-    autoChat: z.boolean().optional()
+    autoChat: z.boolean().optional(),
+    lineIds: z.array(z.string().min(1)).max(50).optional()
   })
   .refine((data) => Object.keys(data).length > 0, { message: 'No hay cambios para aplicar' });
 

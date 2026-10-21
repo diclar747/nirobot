@@ -181,8 +181,42 @@ async function chatWithAgent(agentId, messages, options = {}) {
   return { content: content.trim(), cost: payload.cost ?? null, raw: payload };
 }
 
+/**
+ * Genera una imagen. El gateway devuelve una URL temporal: se descarga acá mismo y se devuelve el archivo,
+ * para guardarlo en el almacenamiento propio (la URL deja de funcionar al rato).
+ */
+async function generateImage(prompt, { size = '1024x1024', aspectRatio = '1:1', timeout = 180000 } = {}) {
+  const payload = await request('/api/v1/images/generations', {
+    json: { prompt, size, aspectRatio, aspect_ratio: aspectRatio },
+    timeout
+  });
+  const first = Array.isArray(payload.data) ? payload.data[0] || {} : {};
+  const b64 = payload.b64_json || first.b64_json;
+  let buffer;
+  let mimeType = 'image/png';
+  if (b64) {
+    buffer = Buffer.from(String(b64), 'base64');
+  } else {
+    const url = payload.imageUrl || payload.url || first.url;
+    if (!url) throw new NiroAiError('Niro IA no devolvió ninguna imagen', 502, { retryable: true });
+    let res;
+    try {
+      res = await fetch(url, { signal: AbortSignal.timeout(60000) });
+    } catch {
+      throw new NiroAiError('No se pudo descargar la imagen generada', 502, { retryable: true });
+    }
+    if (!res.ok) throw new NiroAiError('No se pudo descargar la imagen generada', 502, { retryable: true });
+    buffer = Buffer.from(await res.arrayBuffer());
+    const type = String(res.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+    if (type.startsWith('image/')) mimeType = type;
+  }
+  if (!buffer || buffer.length < 100) throw new NiroAiError('La imagen generada llegó vacía', 502, { retryable: true });
+  return { buffer, mimeType, model: payload.model || null, cost: payload.cost ?? null };
+}
+
 module.exports = {
   NiroAiError,
+  generateImage,
   isConfigured,
   baseUrl,
   chatCompletion,

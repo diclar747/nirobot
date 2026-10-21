@@ -162,13 +162,19 @@ async function start(flowId) {
   const sock = makeWASocket(socketOptions);
   entry.sock = sock;
   console.log(`[whatsapp-qr] flujo iniciado ${flowId}`);
+  // Lo que WhatsApp manda mientras se escanea el QR se guarda para la sesión definitiva (que decide si lo importa
+  // según lo que autorizó la empresa). Se guarda solo lo importable (chats de personas con contenido) y de forma
+  // asíncrona: escribir decenas de miles de mensajes de una sola vez dejaba el servidor sin responder.
   sock.ev.on('messaging-history.set', payload => {
     if (entry.finished) return;
+    let line;
     try {
-      fs.appendFileSync(path.join(flowDir(flowId), '.niro-history.jsonl'), JSON.stringify({
-        contacts: payload?.contacts || [], messages: payload?.messages || []
-      }, (_key, value) => typeof value === 'bigint' ? value.toString() : value) + '\n');
-    } catch (error) { console.warn('[whatsapp-qr] historial pendiente:', error.message); }
+      const messages = require('./whatsapp').historyCandidates(payload?.messages || []);
+      line = JSON.stringify({ contacts: payload?.contacts || [], messages }, (_key, value) => typeof value === 'bigint' ? value.toString() : value) + '\n';
+    } catch (error) { console.warn('[whatsapp-qr] historial pendiente:', error.message); return; }
+    entry.historyWrite = (entry.historyWrite || Promise.resolve())
+      .then(() => (entry.finished ? null : fs.promises.appendFile(path.join(flowDir(flowId), '.niro-history.jsonl'), line)))
+      .catch((error) => console.warn('[whatsapp-qr] historial pendiente:', error.message));
   });
   sock.ev.on('creds.update', async (creds) => {
     // logout()/end() puede emitir un último creds.update de forma asíncrona.
@@ -274,6 +280,8 @@ async function takeSession(flowId, targetDir) {
   if (!entry) throw new Error('El flujo QR no existe');
   if (entry.status !== 'connected' || !entry.phone) throw new Error('El QR todavía no fue escaneado');
 
+  // Primero termina de escribirse lo que estaba en camino; recién después se mueve la carpeta.
+  await (entry.historyWrite || Promise.resolve());
   entry.finished = true;
   await closeSocket(entry, false);
   const sourceDir = flowDir(flowId);

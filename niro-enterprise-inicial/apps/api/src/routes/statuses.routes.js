@@ -14,7 +14,7 @@ router.use(requirePermission('statuses'));
 
 router.get('/', async (req, res, next) => {
   try {
-    res.json({ groups: await statuses.listActive(req.auth.organizationId) });
+    res.json({ groups: await statuses.listActive(req.auth.organizationId, req.query.line ? String(req.query.line) : undefined) });
   } catch (err) {
     next(err);
   }

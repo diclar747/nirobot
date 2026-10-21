@@ -51,6 +51,7 @@ export function Home() {
   const [loading, setLoading] = useState(true);
   const [showWaModal, setShowWaModal] = useState(false);
   const [waStatus, setWaStatus] = useState<WhatsAppStatus>('disconnected');
+  const [waLines, setWaLines] = useState<{ status: string }[]>([]);
   const [nowDate, setNowDate] = useState(() => new Date());
 
   // Clock updater
@@ -82,6 +83,10 @@ export function Home() {
     if (!user || user.role === 'SUPERADMIN') return;
     apiGet<{ status: WhatsAppStatus }>('/api/org/whatsapp/status')
       .then((res) => setWaStatus(res.status))
+      .catch(() => {});
+    // Multicanal: cuántas líneas (números) de WhatsApp hay y cuántas conectadas.
+    apiGet<{ lines: { status: string }[] }>('/api/org/whatsapp/lines')
+      .then((res) => setWaLines(Array.isArray(res.lines) ? res.lines : []))
       .catch(() => {});
   }, [user]);
 
@@ -149,6 +154,8 @@ export function Home() {
   const totalRevenue = stats?.kpis.orders.revenueTotal ?? 0;
   const onlineAgents = stats?.kpis.agents.onlineCount ?? 0;
   const totalAgents = stats?.kpis.agents.total ?? 0;
+  const connectedLines = waLines.filter((l) => l.status === 'connected').length;
+  const totalLines = waLines.length;
   const activeConversations = stats?.kpis.conversations.open ?? 0;
   const isWaConnected = waStatus === 'connected';
 
@@ -347,6 +354,21 @@ export function Home() {
           </div>
           <div className="kpi-label">Primera respuesta (prom.)</div>
           <div className="kpi-number">{avgResponseLabel}</div>
+        </div>
+
+        <div className="dashboard-kpi-card teal-card">
+          <div className="kpi-icon-box teal-icon">
+            <svg viewBox="0 0 24 24" fill="currentColor">
+              <path d="M12 2a10 10 0 0 0-8.6 15.1L2 22l5-1.3A10 10 0 1 0 12 2Zm0 18.2a8.2 8.2 0 0 1-4.2-1.1l-.3-.2-3 .8.8-2.9-.2-.3A8.2 8.2 0 1 1 12 20.2Zm4.6-6.1c-.25-.13-1.48-.73-1.7-.81-.23-.08-.4-.13-.56.13-.17.25-.65.8-.8.97-.14.17-.29.19-.54.06a6.7 6.7 0 0 1-3.3-2.9c-.25-.42.25-.4.71-1.3.08-.17.04-.3-.02-.43-.06-.13-.56-1.35-.77-1.85-.2-.48-.4-.42-.56-.42h-.48c-.17 0-.43.06-.66.3-.23.25-.86.85-.86 2.07 0 1.21.88 2.38 1 2.55.13.17 1.74 2.66 4.22 3.73.59.25 1.05.4 1.4.52.59.18 1.13.16 1.55.1.47-.07 1.48-.6 1.69-1.19.21-.58.21-1.08.14-1.19-.06-.1-.23-.17-.48-.29Z"/>
+            </svg>
+          </div>
+          <div className="kpi-label">Conexiones WhatsApp</div>
+          <div className="kpi-number">{connectedLines} / {totalLines}</div>
+          {connectedLines > 0 && (
+            <div className="kpi-trend online-tag">
+              <span className="dot-green" /> {connectedLines === 1 ? 'En línea' : `${connectedLines} en línea`}
+            </div>
+          )}
         </div>
       </section>
 

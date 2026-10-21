@@ -6,8 +6,11 @@ import { APP_THEMES, useTheme, type AppTheme } from '../context/ThemeContext';
 import { Logo } from './Logo';
 import { NiroMascot } from './NiroMascot';
 import { WhatsAppConnectModal } from './WhatsAppConnectModal';
+import { ProfileModal } from './ProfileModal';
 import { BillingGate } from './BillingGate';
+import { PartnerBadge } from './partner/PartnerBadge';
 import { NotificationsProvider } from '../context/NotificationsContext';
+import { SyncOnboarding } from './SyncOnboarding';
 import { NotificationCenter, NotificationSettingsModal, NotificationToasts } from './NotificationCenter';
 import { can, isAdminRole } from '../lib/permissions';
 import { FACEBOOK_BASE_ROUTE, FACEBOOK_SECTIONS } from '../lib/facebookPanel';
@@ -24,6 +27,8 @@ interface WhatsAppStatusPayload {
   avatarUrl?: string | null;
   // La conexión falló varias veces pero las credenciales siguen guardadas: se puede reconectar sin escanear otro QR.
   needsManualReconnect?: boolean;
+  // La cuenta nunca vinculó un número (cuenta nueva, p. ej. alta por Google): no se la expulsa, conecta su WhatsApp desde adentro.
+  neverConnected?: boolean;
 }
 
 function initials(name: string) {
@@ -49,27 +54,15 @@ function userIdentity(u: { name: string; email: string }) {
   return { name, contact: generated ? formatPhone(generated[1]) : u.email };
 }
 
-// Grupo colapsable del menú (ej. "WhatsApp", "Facebook / Instagram"): se abre solo la primera vez
-// que hay una ruta activa adentro; después de eso el usuario decide y se recuerda en el navegador.
-function SidebarGroup({ id, label, icon, active, children }: { id: string; label: string; icon: React.ReactNode; active: boolean; children: React.ReactNode }) {
-  const [open, setOpen] = useState(() => {
-    try {
-      const saved = localStorage.getItem(`niro-sidebar-group-${id}`);
-      if (saved != null) return saved === '1';
-    } catch { /* sin almacenamiento */ }
-    return active;
-  });
-  useEffect(() => { if (active) setOpen(true); }, [active]);
-  const toggle = () => {
-    setOpen((prev) => {
-      const next = !prev;
-      try { localStorage.setItem(`niro-sidebar-group-${id}`, next ? '1' : '0'); } catch { /* sin almacenamiento */ }
-      return next;
-    });
-  };
+// Grupo colapsable del menú (ej. "WhatsApp", "Facebook / Instagram"): al entrar al sistema SIEMPRE arranca minimizado
+// (cerrado), a pedido. Se abre solo cuando el usuario lo toca; al recargar o volver a entrar, vuelve a quedar cerrado.
+// Navegar a una sección de adentro tampoco lo despliega solo.
+function SidebarGroup({ label, icon, active, children }: { id: string; label: string; icon: React.ReactNode; active: boolean; children: React.ReactNode }) {
+  const [open, setOpen] = useState(false);
+  const toggle = () => setOpen((prev) => !prev);
   return (
     <div className="sidebar-group">
-      <button type="button" className="sidebar-nav-item sidebar-group-header" onClick={toggle} aria-expanded={open}>
+      <button type="button" className={`sidebar-nav-item sidebar-group-header ${active ? 'active' : ''}`} onClick={toggle} aria-expanded={open}>
         <div className="sidebar-nav-item-content">{icon}<span>{label}</span></div>
         <svg className="sidebar-group-chevron" style={{ transform: open ? 'rotate(90deg)' : 'none' }} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
           <polyline points="9 18 15 12 9 6" />
@@ -106,10 +99,15 @@ export function Layout() {
   const [globalSearch, setGlobalSearch] = useState('');
   const [waStatus, setWaStatus] = useState<WhatsAppStatus>('disconnected');
   const [whatsappAvatarUrl, setWhatsappAvatarUrl] = useState<string | null>(null);
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => localStorage.getItem('niro_sidebar_collapsed') === 'true');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    // Por defecto el menú principal arranca MINIMIZADO; si el usuario lo expande/cierra, se respeta su elección.
+    const saved = localStorage.getItem('niro_sidebar_collapsed');
+    return saved === null ? true : saved === 'true';
+  });
   const [showUserMenu, setShowUserMenu] = useState(false);
   const [unreadConversationsCount, setUnreadConversationsCount] = useState(0);
   const [showNotifSettings, setShowNotifSettings] = useState(false);
+  const [showProfile, setShowProfile] = useState(false);
   const appShellRef = useRef<HTMLDivElement>(null);
   const whatsappLogoutRef = useRef(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -130,6 +128,8 @@ export function Layout() {
     whatsappLogoutRef.current = false;
 
     const forcePortalLogout = () => {
+      // Cloud API and wallet do not depend on a linked Baileys/QR device.
+      if (['/whatsapp-oficial', '/billetera'].includes(window.location.pathname)) return;
       // En una sesión de soporte no se expulsa: el superadmin entra justamente para ver qué le pasa al cliente
       // (por ejemplo, que su WhatsApp está desconectado).
       if (user.impersonatedBy) return;
@@ -146,24 +146,30 @@ export function Layout() {
       .then((res) => {
         setWaStatus(res.status);
         setWhatsappAvatarUrl(res.avatarUrl || null);
-        if (res.status === 'disconnected' && !res.needsManualReconnect) forcePortalLogout();
+        if (res.status === 'disconnected' && !res.needsManualReconnect && !res.neverConnected) forcePortalLogout();
       })
       .catch(() => {});
 
-    const refreshOpenCount = () => {
+    const loadOpenCount = () => {
       if (user.organization?.services?.whatsapp === false) return; // cliente solo-Facebook: no hay chats de WhatsApp
       // Chats con mensajes sin leer (para este usuario), no chats abiertos.
       apiGet<{ conversations: number }>('/api/org/conversations/unread-summary')
         .then((res) => setUnreadConversationsCount(res.conversations || 0))
         .catch(() => {});
     };
-    refreshOpenCount();
+    // Cada mensaje dispara 2-3 eventos del socket: se junta la ráfaga y se pide el contador una sola vez.
+    let countTimer: number | undefined;
+    const refreshOpenCount = () => {
+      if (countTimer) return;
+      countTimer = window.setTimeout(() => { countTimer = undefined; loadOpenCount(); }, 1500);
+    };
+    loadOpenCount();
 
     const socket = getSocket();
     const onStatus = (payload: WhatsAppStatusPayload & { lastError?: string | null }) => {
       setWaStatus(payload.status);
       setWhatsappAvatarUrl(payload.avatarUrl || null);
-      if (payload.status === 'disconnected' && !payload.needsManualReconnect) forcePortalLogout();
+      if (payload.status === 'disconnected' && !payload.needsManualReconnect && !payload.neverConnected) forcePortalLogout();
     };
 
     socket.on('whatsapp:status', onStatus);
@@ -173,6 +179,7 @@ export function Layout() {
     socket.on('conversation:read', refreshOpenCount);
 
     return () => {
+      if (countTimer) window.clearTimeout(countTimer);
       socket.off('whatsapp:status', onStatus);
       socket.off('message:new', refreshOpenCount);
       socket.off('conversation:new', refreshOpenCount);
@@ -367,6 +374,32 @@ export function Layout() {
               </NavLink>
             )}
 
+            {isSuperadmin && (
+              <NavLink to="/socios-admin" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>
+                <div className="sidebar-nav-item-content">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <circle cx="9" cy="8" r="3.2" />
+                    <path d="M3 20v-1a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v1" />
+                    <path d="M17 8v6M14 11h6" />
+                  </svg>
+                  <span>Socios</span>
+                </div>
+              </NavLink>
+            )}
+
+            {isSuperadmin && (
+              <NavLink to="/demos" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>
+                <div className="sidebar-nav-item-content">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <rect x="3" y="4" width="18" height="17" rx="2" />
+                    <path d="M8 2v4M16 2v4M3 10h18" />
+                    <path d="m9 15 2 2 4-4" />
+                  </svg>
+                  <span>Pedidos de demo</span>
+                </div>
+              </NavLink>
+            )}
+
             {!isSuperadmin && hasWhatsapp && (
               <SidebarGroup
                 id="whatsapp"
@@ -532,6 +565,31 @@ export function Layout() {
                   </NavLink>
                 )}
 
+                {['OWNER', 'ADMIN', 'SUPERVISOR'].includes(user.role) && (
+                  <NavLink to="/whatsapp-oficial" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>
+                    <div className="sidebar-nav-item-content">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M3 21l1.8-5.3A8.5 8.5 0 1 1 8 18.8L3 21" />
+                        <path d="M9 10c.4 2 2 3.6 4 4l1.2-1.4 2 .7v2c-3.6.5-7.4-2.7-7.9-6.3L9 10" />
+                      </svg>
+                      <span>WhatsApp Oficial</span>
+                    </div>
+                  </NavLink>
+                )}
+
+                {['OWNER', 'ADMIN', 'SUPERVISOR'].includes(user.role) && (
+                  <NavLink to="/billetera" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>
+                    <div className="sidebar-nav-item-content">
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                        <path d="M3 7a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v1" />
+                        <path d="M3 7v10a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-6a2 2 0 0 0-2-2H5" />
+                        <circle cx="16.5" cy="13" r="1.5" />
+                      </svg>
+                      <span>Billetera</span>
+                    </div>
+                  </NavLink>
+                )}
+
                 {can(user, 'campaigns') && (
                   <NavLink to="/campaigns" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>
                     <div className="sidebar-nav-item-content">
@@ -586,6 +644,20 @@ export function Layout() {
               </SidebarGroup>
             )}
 
+            {!isSuperadmin && can(user, 'mediaLibrary') && (
+              <NavLink to="/imagenes" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>
+                <div className="sidebar-nav-item-content">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <rect x="3" y="3" width="18" height="18" rx="3" />
+                    <circle cx="9" cy="9" r="1.8" />
+                    <path d="m21 15-4.5-4.5L7 20" />
+                    <path d="M18 2.5v3M16.5 4h3" />
+                  </svg>
+                  <span>Imágenes con IA</span>
+                </div>
+              </NavLink>
+            )}
+
             {!isSuperadmin && isAdmin && (
               <NavLink to="/billing" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>
                 <div className="sidebar-nav-item-content">
@@ -594,6 +666,20 @@ export function Layout() {
                     <line x1="2" y1="10" x2="22" y2="10" />
                   </svg>
                   <span>Mi plan</span>
+                </div>
+              </NavLink>
+            )}
+
+            {/* Siempre visible para dueño y administradores: sin aprobación muestra la solicitud; aprobada, el panel. */}
+            {!isSuperadmin && isAdmin && (
+              <NavLink to="/socios" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>
+                <div className="sidebar-nav-item-content">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
+                    <circle cx="9" cy="8" r="3.2" />
+                    <path d="M3 20v-1a5 5 0 0 1 5-5h2a5 5 0 0 1 5 5v1" />
+                    <path d="M17 8v6M14 11h6" />
+                  </svg>
+                  <span>Socios</span>
                 </div>
               </NavLink>
             )}
@@ -612,11 +698,7 @@ export function Layout() {
             )}
 
             {!isSuperadmin && hasWhatsapp && (
-              <button
-                type="button"
-                className="sidebar-nav-item"
-                onClick={() => setShowWhatsAppModal(true)}
-              >
+              <NavLink to="/conexiones" className={({ isActive }) => `sidebar-nav-item ${isActive ? 'active' : ''}`}>
                 <div className="sidebar-nav-item-content">
                   <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
@@ -625,7 +707,7 @@ export function Layout() {
                   </svg>
                   <span>Integraciones</span>
                 </div>
-              </button>
+              </NavLink>
             )}
 
             {!isSuperadmin && hasWhatsapp && can(user, 'developers') &&(
@@ -654,26 +736,19 @@ export function Layout() {
             )}
           </nav>
 
-          {/* Niro AI Mascot Promo Box at Bottom of Sidebar */}
-          {!sidebarCollapsed && (
-            <div className="sidebar-mascot-promo-card">
-              <div className="sidebar-mascot-img-wrap">
-                <NiroMascot size={64} />
-              </div>
-              <div className="sidebar-mascot-title">Niro siempre trabajando para vos</div>
-              <div className="sidebar-mascot-desc">Automatiza. Atiende. Vende. Haz crecer tu negocio.</div>
-              <button
-                type="button"
-                className="sidebar-mascot-btn"
-                onClick={() => window.open('https://wa.me/', '_blank')}
-              >
-                Ver Tutorial
-              </button>
-              <div className="sidebar-mascot-footer">
-                <strong>CNID</strong> · Centro Nacional de Información Digital
-              </div>
+          {/* Niro (robot animado) + datos de CNID al pie del menú. Se oculta por CSS cuando el
+              menú está colapsado y sin hover (ver .collapsed:not(:hover) en app-theme.css), igual
+              que los labels: así aparece también con el menú expandido por hover. */}
+          <div className="sidebar-mascot-promo-card">
+            <div className="sidebar-mascot-img-wrap">
+              <NiroMascot size={64} />
             </div>
-          )}
+            <div className="sidebar-mascot-title">Niro siempre trabajando para vos</div>
+            <div className="sidebar-mascot-desc">Automatiza. Atiende. Vende. Hacé crecer tu negocio.</div>
+            <div className="sidebar-mascot-footer">
+              <strong>CNID</strong> · Centro Nacional de Información Digital
+            </div>
+          </div>
         </div>
       </aside>
 
@@ -773,7 +848,11 @@ export function Layout() {
                 onClick={() => setShowUserMenu((prev) => !prev)}
               >
                 <div className="topbar-user-avatar">
-                  {whatsappAvatarUrl ? <img src={whatsappAvatarUrl} alt={`Perfil de WhatsApp de ${user.name}`} /> : initials(user.name)}
+                  {/* Foto propia; si no tiene, el propietario muestra la de la cuenta de WhatsApp (no los agentes). */}
+                  {user.avatarUrl || (user.role === 'OWNER' && whatsappAvatarUrl)
+                    ? <img src={user.avatarUrl || whatsappAvatarUrl || ''} alt={`Foto de perfil de ${user.name}`} />
+                    : initials(user.name)}
+                  {user.partnerVerified && <PartnerBadge overlay size={10} />}
                 </div>
                 <div className="topbar-user-info">
                   <div className="topbar-user-name">{identity.name}</div>
@@ -793,6 +872,13 @@ export function Layout() {
                     <div style={{ fontSize: 11, color: 'var(--text-dim)' }}>{identity.contact}</div>
                   </div>
                   <div className="dropdown-divider" />
+                  <button
+                    type="button"
+                    className="dropdown-item"
+                    onClick={() => { setShowUserMenu(false); setShowProfile(true); }}
+                  >
+                    <Ui name="user" size={16} /> Mi perfil y foto
+                  </button>
                   <button
                     type="button"
                     className="dropdown-item"
@@ -836,13 +922,50 @@ export function Layout() {
             <Outlet />
           </BillingGate>
         </main>
+
+        {/* NAVEGACIÓN INFERIOR (solo celular, estilo app). Se oculta sola al abrir un chat (CSS :has). */}
+        {!isSuperadmin && (
+          <nav className="mobile-bottom-nav" aria-label="Navegación principal">
+            {hasWhatsapp ? (
+              <>
+                <NavLink to="/inbox" className={({ isActive }) => `mbn-item ${isActive ? 'active' : ''}`}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M21 11.5a8.4 8.4 0 0 1-8.5 8.4 8.6 8.6 0 0 1-3.9-.9L3 20.5l1.6-4.7a8.4 8.4 0 0 1-.9-3.8A8.5 8.5 0 0 1 12.5 3 8.5 8.5 0 0 1 21 11.5Z"/></svg>
+                  <span>Chats</span>
+                </NavLink>
+                <NavLink to="/contactos" className={({ isActive }) => `mbn-item ${isActive ? 'active' : ''}`}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0"/><path d="M16 6.3a3 3 0 0 1 0 5.8M19.5 19a4.3 4.3 0 0 0-3.2-4"/></svg>
+                  <span>Contactos</span>
+                </NavLink>
+                <NavLink to="/estados" className={({ isActive }) => `mbn-item ${isActive ? 'active' : ''}`}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><circle cx="12" cy="12" r="8.4" strokeDasharray="3 3"/><circle cx="12" cy="12" r="3.3"/></svg>
+                  <span>Estados</span>
+                </NavLink>
+                <NavLink to="/board" className={({ isActive }) => `mbn-item ${isActive ? 'active' : ''}`}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><rect x="3.5" y="4" width="5" height="16" rx="1.3"/><rect x="10" y="4" width="5" height="11" rx="1.3"/><rect x="16.5" y="4" width="4" height="8" rx="1.3"/></svg>
+                  <span>CRM</span>
+                </NavLink>
+              </>
+            ) : (
+              <NavLink to="/facebook-instagram/inicio" className={({ isActive }) => `mbn-item ${isActive ? 'active' : ''}`}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10v9.5h13V10"/></svg>
+                <span>Inicio</span>
+              </NavLink>
+            )}
+            <button type="button" className="mbn-item" onClick={() => setMobileMenu(true)} aria-label="Abrir menú completo">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+              <span>Menú</span>
+            </button>
+          </nav>
+        )}
       </div>
 
       {showWhatsAppModal && (
         <WhatsAppConnectModal onClose={() => setShowWhatsAppModal(false)} />
       )}
       {!isSuperadmin && <NotificationToasts />}
+      {!isSuperadmin && <SyncOnboarding />}
       {showNotifSettings && <NotificationSettingsModal onClose={() => setShowNotifSettings(false)} />}
+      {showProfile && <ProfileModal onClose={() => setShowProfile(false)} />}
     </div>
     </NotificationsProvider>
   );

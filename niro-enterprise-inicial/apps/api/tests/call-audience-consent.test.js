@@ -27,7 +27,9 @@ describe('Audiencia y consentimiento de llamadas', () => {
     expect(res.status).toBe(200);
     expect(res.body.contacts).toHaveLength(3);
     const a = res.body.contacts.find((c) => c.id === ana.id);
-    expect(a).toMatchObject({ name: 'Ana Gómez', phone: '595981000001', crmTags: ['Clientes'], tags: ['vip'] });
+    // La etapa del CRM viaja como segmento (igual que el tablero); crmTags son solo las otras etiquetas del chat.
+    expect(a).toMatchObject({ name: 'Ana Gómez', phone: '595981000001', crmSegments: ['crm:embudo:clientes'], crmTags: [], tags: ['vip'] });
+    expect(res.body.segments.find((x) => x.id === 'crm:embudo:clientes')).toMatchObject({ stageName: 'Clientes', boardName: 'Embudo de ventas' });
     expect(res.body.contacts.find((c) => c.callOptedOutAt)).toBeTruthy();
   });
 

@@ -153,6 +153,23 @@ async function main() {
     }
   }
 
+  // Precios por canal/categoría (₲) para la billetera. Se crean solo si faltan; no pisan lo que el admin cambió.
+  const defaultPrices = [
+    { channel: 'WHATSAPP', category: 'marketing', price: 1080, cost: 540 },
+    { channel: 'WHATSAPP', category: 'utility', price: 450, cost: 75 },
+    { channel: 'WHATSAPP', category: 'authentication', price: 450, cost: 75 },
+    { channel: 'WHATSAPP', category: 'service', price: 0, cost: 0 },
+    { channel: 'SMS', category: 'sms', price: 130, cost: null },
+  ];
+  for (const p of defaultPrices) {
+    await prisma.messagingPrice.upsert({
+      where: { channel_category: { channel: p.channel, category: p.category } },
+      update: {}, // si ya existe, no se toca (respeta cambios del superadmin)
+      create: p,
+    });
+  }
+  console.log('[seed] ✓ Precios de mensajería inicializados.');
+
   console.log('[seed] Proceso de inicialización completado con éxito.');
 }
 

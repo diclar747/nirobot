@@ -1,7 +1,7 @@
 import type { CurrentUser } from '../types';
 
 export type PermissionKey =
-  | 'campaigns' | 'statuses' | 'calls' | 'contacts' | 'groups' | 'contactsExport' | 'contactsDelete'
+  | 'campaigns' | 'statuses' | 'mediaLibrary' | 'calls' | 'contacts' | 'groups' | 'contactsExport' | 'contactsDelete'
   | 'crm' | 'orders' | 'quickReplies' | 'transferChats' | 'reports' | 'history' | 'management' | 'sms' | 'bot' | 'aiAgents' | 'developers' | 'facebook';
 
 export interface PermissionDef { key: PermissionKey; group: string; label: string; description: string; defaultOff?: boolean }

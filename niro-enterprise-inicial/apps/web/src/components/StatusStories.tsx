@@ -67,7 +67,9 @@ function StoryAvatar({ group, size }: { group: StoryGroup; size: number }) {
   );
 }
 
-export function StatusStories() {
+// `line` (multicanal): filtra los estados por línea. undefined/'all' = todas; 'default' = línea por defecto;
+// otro valor = ese lineId. Al cambiar de línea en la barra del Inbox, recarga los estados de esa línea.
+export function StatusStories({ line }: { line?: string }) {
   const [groups, setGroups] = useState<StoryGroup[]>([]);
   const [loaded, setLoaded] = useState(false);
   const [seen, setSeen] = useState<Set<string>>(() => loadSeen());
@@ -79,11 +81,12 @@ export function StatusStories() {
   const viewerOpenRef = useRef(false);
 
   const load = useCallback(() => {
-    apiGet<{ groups: StoryGroup[] }>('/api/org/statuses')
+    const qs = line && line !== 'all' ? `?line=${encodeURIComponent(line)}` : '';
+    apiGet<{ groups: StoryGroup[] }>(`/api/org/statuses${qs}`)
       .then((data) => setGroups(data.groups || []))
       .catch(() => {})
       .finally(() => setLoaded(true));
-  }, []);
+  }, [line]);
 
   useEffect(() => {
     load();

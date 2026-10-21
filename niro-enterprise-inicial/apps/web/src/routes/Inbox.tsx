@@ -17,9 +17,13 @@ import { useLocation, useNavigate } from 'react-router-dom';
 import { StatusStories } from '../components/StatusStories';
 import { AgentsDropPanel, setConversationDragData } from '../components/AgentsDropPanel';
 import { useAlerts } from '../context/AlertContext';
+import { ChatBoardsField, PlacementChips } from '../components/crm/ChatBoards';
+import { funnelStagesByKey, useCrmPlacements } from '../components/crm/usePlacements';
+import { describeNotification, newMoveId, type StageNotification } from '../components/crm/types';
 import { useAuth } from '../context/AuthContext';
 import { useOutcome } from '../context/OutcomeContext';
 import { RichText } from '../components/RichText';
+import { ColleagueAvatar, InternalChatList, InternalChatPane, InternalInfoPanel, PendingTransfers, useInternalChat } from '../components/InternalChat';
 import { PRESENCE_COLOR, PRESENCE_LABEL } from '../lib/presence';
 import {
   type AgentPresence,
@@ -33,7 +37,17 @@ import {
 
 type ConvFilterTab = 'all' | 'clients' | 'internal';
 
+// Multicanal: una línea de WhatsApp conectada (para la barra de líneas y el filtro del Inbox).
+interface WaLine { id: string; name: string; phone: string | null; isDefault: boolean; status: string; avatarUrl: string | null; }
+
 const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
+
+// Iniciales para el avatar de un mensaje cuando no hay foto (contacto o agente). Vacío → "N" (Niro).
+function msgInitials(label: string): string {
+  const parts = label.trim().split(/\s+/).filter(Boolean);
+  if (!parts.length) return 'N';
+  return ((parts[0][0] || '') + (parts[1]?.[0] || '')).toUpperCase() || 'N';
+}
 
 // Agrupa las reacciones por emoji: "❤️ 2" en vez de dos chips iguales. La propia siempre puede quitarse.
 function groupReactions(mine: string | null, others: Array<{ emoji: string; from: string }>) {
@@ -100,10 +114,26 @@ function Avatar({ contact, size = 42 }: { contact: Contact; size?: number }) {
 
 function StageBadge({ conversation }: { conversation: Conversation }) {
   const stage = CRM_STAGES.find((s) => s.key === deriveStage(conversation))!;
+  const names = funnelStagesByKey(useCrmPlacements().boards);
   return (
     <span className="crm-stage-badge" style={{ background: stage.color }}>
-      {stage.label}
+      {names.get(stage.key)?.name || stage.label}
     </span>
+  );
+}
+
+// Opciones del selector «Etapa CRM» del chat: con el nombre actual de cada etapa y la marca de las que avisan.
+function FunnelStageOptions({ compact = false }: { compact?: boolean }) {
+  const { boards, setup } = useCrmPlacements();
+  const names = funnelStagesByKey(boards);
+  const notifying = Boolean(setup?.enabled);
+  return (
+    <>
+      {CRM_STAGES.map((s) => {
+        const stage = names.get(s.key);
+        return <option key={s.key} value={s.key}>{stage?.name || s.label}{notifying && stage?.notifies ? (compact ? ' 🔔' : ' · avisa') : ''}</option>;
+      })}
+    </>
   );
 }
 
@@ -118,6 +148,14 @@ export function Inbox() {
   const [loadingList, setLoadingList] = useState(true);
   const [tab, setTab] = useState<ConvFilterTab>('all');
   const [search, setSearch] = useState('');
+  // Multicanal: líneas conectadas y filtro por línea (null = todas). La barra solo aparece con 2+ líneas,
+  // así una cuenta de una sola línea ve el Inbox exactamente igual que siempre.
+  const [lines, setLines] = useState<WaLine[]>([]);
+  const [lineFilter, setLineFilter] = useState<string | null>(null);
+  // Pestaña "Internas": chat entre usuarios de la empresa (ver components/InternalChat.tsx).
+  const [internalUserId, setInternalUserId] = useState<string | null>(null);
+  const internal = useInternalChat(tab === 'internal' ? internalUserId : null);
+  const internalSelected = tab === 'internal' ? internal.colleagues.find((c) => c.user.id === internalUserId) || null : null;
   // Abre directo la conversación indicada por ?conversation=<id> — así llega el clic en una
   // notificación push o cualquier otro enlace directo al Inbox.
   const [selectedId, setSelectedId] = useState<string | null>(
@@ -180,6 +218,7 @@ export function Inbox() {
     });
   }, []);
 
+  const loadRef = useRef<() => void>(() => {});
   const loadConversations = useCallback(async () => {
     setLoadingList(true);
     setError(null);
@@ -197,6 +236,7 @@ export function Inbox() {
       setLoadingList(false);
     }
   }, [search, selectedId]);
+  loadRef.current = loadConversations;
 
   useEffect(() => {
     const id = setTimeout(loadConversations, search ? 300 : 0);
@@ -232,6 +272,20 @@ export function Inbox() {
     socket.on('conversation:read', onRead);
     return () => { socket.off('message:new', onMessageNew); socket.off('conversation:read', onRead); };
   }, [markConversationRead]);
+
+  // Historial de WhatsApp importándose en segundo plano: llega un aviso por tanda (no uno por mensaje) y la lista se
+  // vuelve a pedir, como mucho, una vez cada 8 segundos. Sin notificaciones ni sonido.
+  useEffect(() => {
+    const socket = getSocket();
+    let timer: number | undefined;
+    let last = 0;
+    const onHistory = () => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => { last = Date.now(); loadRef.current(); }, Math.max(1500, 8000 - (Date.now() - last)));
+    };
+    socket.on('sync:history', onHistory);
+    return () => { window.clearTimeout(timer); socket.off('sync:history', onHistory); };
+  }, []);
 
   useEffect(() => {
     const socket = getSocket();
@@ -276,9 +330,33 @@ export function Inbox() {
     }
   }
 
+  // Multicanal: líneas conectadas + actualización en vivo (mismo socket que el estado de WhatsApp).
+  useEffect(() => {
+    let alive = true;
+    apiGet<{ lines: WaLine[] }>('/api/org/whatsapp/lines').then((d) => {
+      if (!alive) return;
+      setLines(d.lines);
+      // Con varias líneas, al entrar se selecciona la PRIMERA (la principal); no hay opción "Todas".
+      setLineFilter((prev) => prev || (d.lines.length > 1 ? d.lines[0].id : null));
+    }).catch(() => {});
+    const socket = getSocket();
+    const onLine = (p: { lineId: string; status?: string; phone?: string | null; avatarUrl?: string | null }) => {
+      setLines((prev) => prev.map((l) => (l.id === p.lineId ? { ...l, status: p.status || l.status, phone: p.phone ?? l.phone, avatarUrl: p.avatarUrl ?? l.avatarUrl } : l)));
+    };
+    socket.on('whatsapp:line_status', onLine);
+    return () => { alive = false; socket.off('whatsapp:line_status', onLine); };
+  }, []);
+
+  const defaultLineId = lines.find((l) => l.isDefault)?.id || null;
+  // La conversación sin lineId pertenece a la línea por defecto.
+  const lineOf = (c: Conversation) => c.lineId || defaultLineId;
+  // Valor de línea para los estados (y cualquier recurso con lineId null en la por defecto): 'all' | 'default' | <lineId>.
+  const statusLineParam = !lineFilter ? undefined : (lineFilter === defaultLineId ? 'default' : lineFilter);
+
   const filteredConversations = conversations.filter((c) => {
-    if (tab === 'clients') return c.channel !== 'internal';
     if (tab === 'internal') return c.channel === 'internal';
+    if (tab === 'clients' && c.channel === 'internal') return false;
+    if (lineFilter && c.channel !== 'internal' && lineOf(c) !== lineFilter) return false;
     return true;
   });
 
@@ -296,29 +374,42 @@ export function Inbox() {
 
   // Le avisamos al centro de notificaciones qué chat estoy mirando (para no notificar lo que ya veo).
   const { setActiveConversation } = useNotifications();
+  const activeKey = tab === 'internal' ? (internalUserId ? `internal:${internalUserId}` : null) : selected?.id ?? null;
   useEffect(() => {
-    setActiveConversation(selected?.id ?? null);
+    setActiveConversation(activeKey);
     return () => setActiveConversation(null);
-  }, [selected?.id, setActiveConversation]);
+  }, [activeKey, setActiveConversation]);
 
   // Clic en una notificación (o enlace ?conversation=…) estando ya en el inbox: abre ese chat.
   const location = useLocation();
   useEffect(() => {
-    const id = new URLSearchParams(location.search).get('conversation');
-    if (id) setSelectedId(id);
+    const params = new URLSearchParams(location.search);
+    const id = params.get('conversation');
+    // ?internal=<persona> abre ese chat interno; ?internal=transfers, las transferencias pendientes.
+    const internalTarget = params.get('internal');
+    if (internalTarget) {
+      setTab('internal');
+      if (internalTarget !== 'transfers') setInternalUserId(internalTarget);
+    } else if (id) setSelectedId(id);
     else if (window.matchMedia('(max-width: 860px)').matches) setSelectedId(null);
   }, [location.key, location.search]);
 
-  const gridTemplate = leftCollapsed
+  const isInternalTab = tab === 'internal';
+  // Chat interno: el panel derecho (datos del compañero y archivos) se abre y cierra entero, sin barra mínima.
+  const showInternalInfo = isInternalTab && Boolean(internalSelected) && !rightCollapsed;
+  const gridTemplate = isInternalTab
+    ? `${leftCollapsed ? '72px' : '320px'} 1fr${showInternalInfo ? ' 340px' : ''}`
+    : leftCollapsed
     ? rightCollapsed
       ? '72px 1fr 56px'
       : '72px 1fr 340px'
     : rightCollapsed
     ? '320px 1fr 56px'
     : '320px 1fr 340px';
+  const mobileChatOpen = isInternalTab ? Boolean(internalUserId) : Boolean(selectedId);
 
   return (
-    <div className={`crm-inbox-grid ${selectedId ? 'mobile-chat-open' : 'mobile-list-open'} ${mobileInfo ? 'mobile-info-open' : ''}`} style={{ gridTemplateColumns: gridTemplate }}>
+    <div className={`crm-inbox-grid ${mobileChatOpen ? 'mobile-chat-open' : 'mobile-list-open'} ${mobileInfo ? 'mobile-info-open' : ''}`} style={{ gridTemplateColumns: gridTemplate }}>
       {/* =========================================================
           COLUMN 1: CONVERSATIONS LIST
           ========================================================= */}
@@ -375,8 +466,10 @@ export function Inbox() {
                 type="button"
                 className={`crm-conv-tab-btn ${tab === 'internal' ? 'active' : ''}`}
                 onClick={() => setTab('internal')}
+                title="Chat interno con tu equipo"
               >
                 Internas
+                {internal.unreadTotal + internal.pending.length > 0 && <span className="crm-unread-pill" style={{ marginLeft: 6 }}>{internal.unreadTotal + internal.pending.length > 99 ? '99+' : internal.unreadTotal + internal.pending.length}</span>}
               </button>
             </div>
 
@@ -384,7 +477,7 @@ export function Inbox() {
               <input
                 className="topbar-search-input"
                 style={{ background: 'var(--bg-surface-2)', padding: '8px 14px 8px 34px', fontSize: 12.5 }}
-                placeholder="Buscar por nombre, teléfono..."
+                placeholder={isInternalTab ? 'Buscar a alguien del equipo...' : 'Buscar por nombre, teléfono...'}
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
               />
@@ -394,8 +487,46 @@ export function Inbox() {
             </div>
           </div>
 
-          <StatusStories />
+          {!isInternalTab && lines.length > 1 && (
+            <div className="inbox-line-bar" style={{ display: 'flex', gap: 6, padding: '8px 10px', overflowX: 'auto', borderBottom: '1px solid var(--border)' }}>
+              {lines.map((l) => {
+                const on = l.status === 'connected';
+                const active = lineFilter === l.id;
+                return (
+                  <button key={l.id} type="button" onClick={() => setLineFilter(l.id)}
+                    title={`${l.name}${l.phone ? ` · +${l.phone}` : ''} · ${on ? 'en línea' : 'fuera de línea'}`}
+                    className={`inbox-line-chip ${active ? 'active' : ''}`}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '5px 10px', borderRadius: 999, border: '1px solid var(--border)', background: active ? 'var(--primary-soft, #e0f2f1)' : 'var(--surface)', color: active ? 'var(--primary-text, #0f766e)' : 'var(--text)', fontSize: 12.5, fontWeight: 600, whiteSpace: 'nowrap', cursor: 'pointer' }}>
+                    <span style={{ width: 20, height: 20, borderRadius: '50%', flexShrink: 0, overflow: 'hidden', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', background: l.avatarUrl ? `center/cover url(${l.avatarUrl})` : 'var(--primary-soft, #e0f2f1)', fontSize: 10, fontWeight: 700 }}>
+                      {!l.avatarUrl && (l.name || 'WA').slice(0, 2).toUpperCase()}
+                    </span>
+                    {l.name}
+                    <span style={{ width: 7, height: 7, borderRadius: '50%', background: on ? 'var(--success, #16a34a)' : 'var(--text-dim, #9ca3af)' }} />
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
+          {!isInternalTab && <StatusStories line={statusLineParam} />}
+
+          {isInternalTab ? (
+            <div className="crm-conv-list-items">
+              <PendingTransfers
+                transfers={internal.pending}
+                onAccepted={(peerId) => { void internal.reload(); void internal.reloadPending(); setInternalUserId(peerId); }}
+                onOpenImage={(url, fileName) => setLightboxImage({ url, fileName })}
+              />
+              <InternalChatList
+                colleagues={internal.colleagues}
+                loading={internal.loading}
+                search={search}
+                selectedId={internalUserId}
+                presenceOf={internal.presenceOf}
+                onSelect={setInternalUserId}
+              />
+            </div>
+          ) : (
           <div className="crm-conv-list-items">
             {loadingList && <p style={{ padding: 16, color: 'var(--text-dim)', fontSize: 13 }}>Cargando...</p>}
             {!loadingList && error && (
@@ -441,7 +572,7 @@ export function Inbox() {
                     </div>
 
                     <div style={{ marginTop: 4, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                      <StageBadge conversation={c} />
+                      <span className="crm-conv-chips"><StageBadge conversation={c} /><PlacementChips contactId={c.contact.id} /></span>
                       {(c.unreadCount || 0) > 0 && <span className="crm-unread-pill" title={`${c.unreadCount} mensaje(s) sin leer`}>{(c.unreadCount || 0) > 99 ? '99+' : c.unreadCount}</span>}
                       {c.assignedTo && (
                         <span style={{ fontSize: 10.5, color: 'var(--text-dim)' }}>
@@ -454,6 +585,7 @@ export function Inbox() {
               );
             })}
           </div>
+          )}
         </div>
       )}
 
@@ -468,7 +600,20 @@ export function Inbox() {
           </div>
           <div className="crm-conv-rail-sep" />
           <div className="crm-conv-rail-list">
-            {filteredConversations.map((c) => (
+            {isInternalTab && internal.colleagues.map((c) => (
+              <button
+                type="button"
+                key={c.user.id}
+                className={`crm-conv-rail-avatar ${internalUserId === c.user.id ? 'active' : ''}`}
+                onClick={() => setInternalUserId(c.user.id)}
+                title={c.user.name}
+                aria-label={`Chat interno con ${c.user.name}`}
+              >
+                <ColleagueAvatar name={c.user.name} avatarUrl={c.user.avatarUrl} />
+                {c.unread > 0 && <span className="crm-rail-unread">{c.unread > 9 ? '9+' : c.unread}</span>}
+              </button>
+            ))}
+            {!isInternalTab && filteredConversations.map((c) => (
               <button
                 type="button"
                 key={c.id}
@@ -482,7 +627,7 @@ export function Inbox() {
                 {(c.unreadCount || 0) > 0 && <span className="crm-rail-unread">{(c.unreadCount || 0) > 9 ? '9+' : c.unreadCount}</span>}
               </button>
             ))}
-            {!loadingList && filteredConversations.length === 0 && <span className="crm-conv-rail-empty">Sin chats</span>}
+            {!isInternalTab && !loadingList && filteredConversations.length === 0 && <span className="crm-conv-rail-empty">Sin chats</span>}
           </div>
         </aside>
       )}
@@ -491,6 +636,28 @@ export function Inbox() {
           COLUMN 2: ACTIVE CHAT WINDOW
           ========================================================= */}
       <div className="crm-chat-column">
+        {isInternalTab ? (
+          internalSelected ? (
+            <InternalChatPane
+              key={internalSelected.user.id}
+              colleague={internalSelected}
+              status={internal.presenceOf(internalSelected.user.id)}
+              onBack={() => { setInternalUserId(null); setMobileInfo(false); }}
+              onRead={internal.markRead}
+              onOpenImage={(url, fileName) => setLightboxImage({ url, fileName })}
+              onToggleInfo={() => { if (window.matchMedia('(max-width: 860px)').matches) { setMobileInfo(true); setRightCollapsed(false); } else setRightCollapsed((v) => !v); }}
+              colleagues={internal.colleagues}
+              departments={internal.departments}
+              presenceOf={internal.presenceOf}
+            />
+          ) : (
+            <div style={{ flex: 1, display: 'flex', flexDirection: 'column', gap: 8, alignItems: 'center', justifyContent: 'center', color: 'var(--text-dim)', textAlign: 'center', padding: 24 }}>
+              <Ui name="lock" size={28} />
+              <strong style={{ color: 'var(--text-main)' }}>Chat interno del equipo</strong>
+              <span>Elegí a alguien de la lista para escribirle. Nunca lo ve el cliente; la administración lo puede revisar en el Historial.</span>
+            </div>
+          )
+        ) : (<>
         <div className="mobile-chat-navigation">
           <button type="button" onClick={() => { setSelectedId(null); setMobileInfo(false); setLeftCollapsed(false); navigate('/inbox', { replace: true }); }}><Ui name="chevron-left" size={20} /> Chats</button>
           <span>Conversación</span>
@@ -503,6 +670,7 @@ export function Inbox() {
             onDraftChange={(draft) => { drafts.current.set(selected.id, draft); }}
             conversation={selected}
             onConversationChange={upsertConversation}
+            onTransferAnswered={(id) => setIncomingTransfer((t) => (t && t.conversation.id === id ? null : t))}
             onOpenTransfer={() => setShowTransferModal(true)}
             onOpenOrder={() => setShowOrderModal(true)}
             onOpenImage={(url, fileName) => setLightboxImage({ url, fileName })}
@@ -520,12 +688,22 @@ export function Inbox() {
             Selecciona una conversación para interactuar
           </div>
         )}
+        </>)}
       </div>
 
       {/* =========================================================
           COLUMN 3: CONTACT INFO & QUICK ACTIONS
           ========================================================= */}
-      {selected && (
+      {showInternalInfo && internalSelected && (
+        <InternalInfoPanel
+          key={internalSelected.user.id}
+          colleague={internalSelected}
+          status={internal.presenceOf(internalSelected.user.id)}
+          onClose={() => { setRightCollapsed(true); setMobileInfo(false); }}
+          onOpenImage={(url, fileName) => setLightboxImage({ url, fileName })}
+        />
+      )}
+      {selected && !isInternalTab && (
         rightCollapsed ? (
           <ContactInfoRail conversation={selected} onExpand={() => setRightCollapsed(false)} />
         ) : (
@@ -542,7 +720,8 @@ export function Inbox() {
 
       {mobileInfo && <button type="button" className="mobile-info-backdrop" aria-label="Cerrar información del contacto" onClick={() => setMobileInfo(false)} />}
       {/* Incoming transfer banner */}
-      {incomingTransfer && (
+      {/* Un solo aviso por transferencia: si el chat transferido ya está abierto, se responde desde el aviso del chat. */}
+      {incomingTransfer && incomingTransfer.conversation.id !== selected?.id && (
         <div className="crm-transfer-banner">
           <div>
             <strong><Ui name="transfer" size={16} /> Nueva conversación transferida</strong>
@@ -741,6 +920,7 @@ function ActiveChatWindow({
   onDraftChange,
   conversation,
   onConversationChange,
+  onTransferAnswered,
   onOpenTransfer,
   onOpenOrder,
   onOpenImage,
@@ -757,6 +937,7 @@ function ActiveChatWindow({
   onDraftChange: (draft: { text: string; mode: 'outbound' | 'note' | 'inbound' }) => void;
   conversation: Conversation;
   onConversationChange: (c: Conversation) => void;
+  onTransferAnswered?: (conversationId: string) => void;
   onOpenTransfer: () => void;
   onOpenOrder: () => void;
   onOpenImage: (url: string, fileName: string) => void;
@@ -781,6 +962,7 @@ function ActiveChatWindow({
   const { patchConversation } = useOutcome();
   const [replyTo, setReplyTo] = useState<Message | null>(null);
   const [menuOpenFor, setMenuOpenFor] = useState<string | null>(null);
+  const [showBoardModal, setShowBoardModal] = useState(false);
   const [extendedEmojiFor, setExtendedEmojiFor] = useState<Message | null>(null);
   const [showEmojiPicker, setShowEmojiPicker] = useState(false);
   const chatInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -804,6 +986,13 @@ function ActiveChatWindow({
   const [showCameraModal, setShowCameraModal] = useState(false);
   const [recording, setRecording] = useState(false);
   const { user: me } = useAuth();
+  // Avatares de los agentes (para mostrar la foto junto a cada mensaje, como WhatsApp). La presencia ya trae avatarUrl.
+  const [agentAvatars, setAgentAvatars] = useState<Record<string, string | null>>({});
+  useEffect(() => {
+    apiGet<{ presence: { userId: string; avatarUrl?: string | null }[] }>('/api/org/presence')
+      .then((d) => { const map: Record<string, string | null> = {}; for (const p of d.presence || []) map[p.userId] = p.avatarUrl || null; setAgentAvatars(map); })
+      .catch(() => {});
+  }, []);
   const quick = useQuickReplies();
   const [caret, setCaret] = useState(0);
   const [qrIndex, setQrIndex] = useState(0);
@@ -982,10 +1171,15 @@ function ActiveChatWindow({
     const nextStatus = statusForStage(stage);
     try {
       // Pasar a "Cerradas" cierra la conversación: pide cómo terminó (venta, perdida, cotización…).
-      const res = await patchConversation(conversation, { tags: nextTags, ...(nextStatus ? { status: nextStatus } : {}) });
-      if (res) onConversationChange(res.conversation);
+      // crmMoveId: cambiar la etapa desde el chat equivale a mover la tarjeta en el tablero (mismo aviso, una sola vez).
+      const res = await patchConversation(conversation, { tags: nextTags, ...(nextStatus ? { status: nextStatus } : {}), crmMoveId: newMoveId() }) as { conversation: Conversation; crmNotification?: StageNotification | null } | null;
+      if (res) {
+        onConversationChange(res.conversation);
+        const outcome = describeNotification(res.crmNotification);
+        if (outcome) notify(outcome.message, { tone: outcome.tone });
+      }
     } catch (err) {
-      console.error(err);
+      notify(err instanceof ApiError ? err.message : 'No se pudo cambiar la etapa. No se envió ningún aviso.', { tone: 'error' });
     } finally {
       setChangingStage(false);
     }
@@ -1014,7 +1208,14 @@ function ActiveChatWindow({
       if (conversationId !== conversation.id) return;
       setMessages((prev) => prev.map((m) => (m.id === message.id ? message : m)));
       if (message.direction === 'OUTBOUND' && message.deliveryStatus === 'failed') {
-        notify('No se pudo enviar el audio. Verificá la conexión de WhatsApp y que FFmpeg esté instalado.', { tone: 'error', title: 'Audio no enviado' });
+        // El aviso de audio/FFmpeg solo aplica cuando el que falló es realmente un audio; para texto u otros,
+        // mensaje genérico (antes decía "audio" para cualquier fallo y confundía).
+        const isAudio = message.contentType === 'audio' || message.attachment?.mimeType?.startsWith('audio/');
+        if (isAudio) {
+          notify('No se pudo enviar el audio. Verificá la conexión de WhatsApp y que FFmpeg esté instalado.', { tone: 'error', title: 'Audio no enviado' });
+        } else {
+          notify('No se pudo enviar el mensaje. Verificá que la línea de WhatsApp esté conectada.', { tone: 'error', title: 'Mensaje no enviado' });
+        }
       }
     };
     const onMessageDeleted = ({ conversationId, messageId }: { conversationId: string; messageId: string }) => {
@@ -1031,13 +1232,33 @@ function ActiveChatWindow({
     };
   }, [conversation.id]);
 
+  // Como WhatsApp Web: al abrir un chat se ve el último mensaje, y mientras estés abajo el chat queda pegado al
+  // final aunque las fotos, videos o stickers terminen de cargar después (antes la animación terminaba y las
+  // imágenes empujaban el contenido: quedaba a mitad de camino). Si subiste a leer algo, no te mueve.
+  const pinnedToBottom = useRef(true);
+  useEffect(() => { pinnedToBottom.current = true; }, [conversation.id]);
+  const handleMessagesScroll = useCallback(() => {
+    const el = scrollRef.current;
+    if (el) pinnedToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
+  }, []);
   useEffect(() => {
-    scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
-  }, [messages]);
+    const el = scrollRef.current;
+    if (el && pinnedToBottom.current) el.scrollTop = el.scrollHeight;
+  }, [messages, loading]);
+  useEffect(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const stick = () => { if (pinnedToBottom.current) el.scrollTop = el.scrollHeight; };
+    // "load" de imágenes y "loadedmetadata" de videos/audios no burbujean: se escuchan en captura.
+    el.addEventListener('load', stick, true);
+    el.addEventListener('loadedmetadata', stick, true);
+    return () => { el.removeEventListener('load', stick, true); el.removeEventListener('loadedmetadata', stick, true); };
+  }, [conversation.id]);
 
   async function handleSendMessage(textToSend?: string) {
     const messageContent = (textToSend || content).trim();
     if (!messageContent || sending) return;
+    pinnedToBottom.current = true; // al enviar, se baja al final para ver lo que mandaste
     if (!navigator.onLine) { notify('Sin conexión. Tu borrador sigue aquí; volvé a enviarlo cuando tengas Internet.', { tone: 'error' }); return; }
     setSending(true);
     try {
@@ -1088,6 +1309,7 @@ function ActiveChatWindow({
   }
 
   async function uploadFile(file: File | Blob, fileName: string, ptt?: boolean) {
+    pinnedToBottom.current = true;
     setUploading(true);
     try {
       const formData = new FormData();
@@ -1174,6 +1396,7 @@ function ActiveChatWindow({
       );
       if (lastTransferNote) handledTransferId.current.add(lastTransferNote.id); // se oculta al instante, sin esperar al servidor
       onConversationChange(res.conversation);
+      onTransferAnswered?.(conversation.id); // y se cierra el aviso de arriba de la misma transferencia
     } catch (e) {
       console.error(e);
     } finally {
@@ -1244,11 +1467,9 @@ function ActiveChatWindow({
             value={currentStage}
             onChange={handleStageChange}
             disabled={changingStage}
-            title="Enviar esta conversación al tablero CRM"
+            title="Etapa del embudo de ventas (CRM). Las etapas con 🔔 le envían su aviso al contacto."
           >
-            {CRM_STAGES.map((s) => (
-              <option key={s.key} value={s.key}>{s.label}</option>
-            ))}
+            <FunnelStageOptions compact />
           </select>
           <button
             type="button"
@@ -1356,20 +1577,38 @@ function ActiveChatWindow({
       )}
 
       {/* Messages Feed */}
-      <div className="crm-chat-messages-body" ref={scrollRef}>
+      <div className="crm-chat-messages-body" ref={scrollRef} onScroll={handleMessagesScroll}>
         {loading && <p style={{ color: 'var(--text-dim)', textAlign: 'center' }}>Cargando conversación...</p>}
         {!loading && messages.length === 0 && (
           <p style={{ color: 'var(--text-dim)', textAlign: 'center' }}>Todavía no hay mensajes en esta conversación.</p>
         )}
 
-        {messages.map((m) => {
+        {messages.map((m, i) => {
           const mine = myReaction(m);
           const otherReactions = m.reactions.filter((r) => r.from !== 'agent');
           const isStarred = starredIds.has(m.id);
           const isMenuOpen = menuOpenFor === m.id;
+          // Avatar del que envió (como WhatsApp): contacto a la izquierda, agente a la derecha.
+          // Se muestra solo en el ÚLTIMO mensaje de cada tanda del mismo remitente.
+          const nextMsg = messages[i + 1];
+          const sameSender = nextMsg && nextMsg.direction === m.direction && (m.direction !== 'OUTBOUND' || (nextMsg.sender?.id || '') === (m.sender?.id || ''));
+          const showAvatar = m.direction !== 'NOTE' && !sameSender;
+          const avatarUrl = m.direction === 'INBOUND'
+            ? conversation.contact.avatarUrl
+            // Saliente: foto del agente que respondió; si no hay agente (enviado desde el teléfono, bot, campaña o API)
+            // se usa la foto de la cuenta (para el dueño es la del WhatsApp conectado).
+            : (m.sender ? ((m.sender.id === me?.id ? me?.avatarUrl : agentAvatars[m.sender.id]) || null) : (me?.avatarUrl || null));
+          const avatarLabel = m.direction === 'INBOUND'
+            ? (conversation.contact.name || conversation.contact.phone || '')
+            : (m.sender?.name || me?.name || '');
 
           return (
             <div key={m.id} className={`chat-bubble-container ${m.direction.toLowerCase()}${mine || otherReactions.length > 0 ? ' has-reactions' : ''}`}>
+              {showAvatar && (
+                <span className="chat-msg-avatar" title={avatarLabel || undefined} aria-hidden="true">
+                  {avatarUrl ? <img src={avatarUrl} alt="" loading="lazy" /> : msgInitials(avatarLabel)}
+                </span>
+              )}
               {/* WhatsApp Web Hover Action Bar */}
               <div className="crm-msg-actions">
                 {/* Quick WhatsApp Reaction Bar */}
@@ -1497,6 +1736,16 @@ function ActiveChatWindow({
                       >
                         <Ui name="cart" size={16} /> Crear pedido
                       </button>
+                      <button
+                        type="button"
+                        className="crm-wa-menu-item"
+                        onClick={() => {
+                          setShowBoardModal(true);
+                          setMenuOpenFor(null);
+                        }}
+                      >
+                        <Ui name="chart" size={16} /> Enviar a embudo / CRM
+                      </button>
                     </div>
                   )}
                 </div>
@@ -1545,6 +1794,26 @@ function ActiveChatWindow({
           );
         })}
       </div>
+
+      {/* Enviar a embudo / CRM: mismo bloque que la ficha (embudo de ventas + tableros propios), accesible
+          desde el menú del mensaje. Reusa ChatBoardsField para no duplicar el endpoint /place ni los avisos. */}
+      {showBoardModal && (
+        <Modal title="Enviar a embudo / CRM" onClose={() => setShowBoardModal(false)}>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+            <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+              Mandá este contacto al embudo de ventas o a un tablero del CRM. Elegí la etapa y se crea o se mueve su tarjeta.
+            </div>
+            <ChatBoardsField
+              conversation={conversation}
+              funnel={(
+                <select className="input" value={currentStage} onChange={handleStageChange} disabled={changingStage} aria-label="Etapa en el embudo de ventas">
+                  <FunnelStageOptions />
+                </select>
+              )}
+            />
+          </div>
+        </Modal>
+      )}
 
       {/* Extended Emoji Picker Modal */}
       {extendedEmojiFor && (
@@ -1991,7 +2260,8 @@ const MEDIA_PLACEHOLDERS = new Set(['🎤 Audio', '🖼️ Imagen', '🎬 Video'
 const AUTHOR_LABELS: Record<string, { icon: UiIconName; label: string }> = {
   bot: { icon: 'bot' as UiIconName, label: 'Bot' },
   ai: { icon: 'sparkles' as UiIconName, label: 'Asistente IA' },
-  phone: { icon: 'smartphone' as UiIconName, label: 'Desde el teléfono' }
+  phone: { icon: 'smartphone' as UiIconName, label: 'Desde el teléfono' },
+  crm: { icon: 'bell' as UiIconName, label: 'Aviso de etapa (CRM)' }
 };
 
 function MessageAuthor({ message }: { message: Message }) {
@@ -2058,7 +2328,7 @@ function MessageBody({ message }: { message: Message }) {
   // Con adjunto no hace falta el título de relleno ("🖼️ Imagen", "Sticker", "Video"…), como en WhatsApp Web.
   if (message.attachment && MEDIA_PLACEHOLDERS.has(message.content.trim())) return null;
   if (message.contentType.endsWith('-failed') && MEDIA_PLACEHOLDERS.has(message.content.trim())) {
-    return <em className="crm-media-failed">No se pudo descargar el archivo</em>;
+    return <em className="crm-media-failed">{message.imported ? 'Adjunto anterior a la vinculación: está en el teléfono' : 'No se pudo descargar el archivo. Sigue en el teléfono: pedí que lo reenvíen.'}</em>;
   }
   return <RichText text={message.content} />;
 }
@@ -2144,7 +2414,7 @@ function AttachmentContent({
     return <WaveAudio src={url} outbound={message.direction === 'OUTBOUND'} />;
   }
   return (
-    <a href={url} target="_blank" rel="noreferrer" className="crm-msg-document">
+    <a href={url} target="_blank" rel="noreferrer" className="crm-msg-document" title={/zip|rar|7z|compressed|android\.package/.test(mime) ? 'Archivo comprimido o aplicación: abrilo solo si confiás en quien lo envió' : undefined}>
       <DocumentIcon mimeType={mime} fileName={message.attachment.fileName} />
       <span>{message.attachment.fileName}</span>
       <Ui name="download" size={14} className="crm-msg-document-download" />
@@ -2281,6 +2551,19 @@ function ContactInfoPanel({
     }
   }
 
+  // Pausa manual: misma marca que deja el bloque "Agente humano" ("Derivado"), así el bot y la IA callan en este chat.
+  async function handlePauseBot() {
+    setReturningToBot(true);
+    try {
+      const res = await patchConversation(conversation, { tags: [...new Set([...conversation.tags, 'Derivado'])] });
+      if (res) { onConversationChange(res.conversation); notify('Bot e IA en pausa en esta conversación. Respondé vos; cuando quieras, «Devolver al bot».', { tone: 'success' }); }
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'No se pudo pausar el bot', { tone: 'error' });
+    } finally {
+      setReturningToBot(false);
+    }
+  }
+
   const [changingStage, setChangingStage] = useState(false);
   const { patchConversation, registerOutcome } = useOutcome();
   const currentStage = deriveStage(conversation);
@@ -2293,10 +2576,15 @@ function ContactInfoPanel({
     const nextStatus = statusForStage(stage);
     try {
       // Pasar a "Cerradas" cierra la conversación: pide cómo terminó (venta, perdida, cotización…).
-      const res = await patchConversation(conversation, { tags: nextTags, ...(nextStatus ? { status: nextStatus } : {}) });
-      if (res) onConversationChange(res.conversation);
+      // crmMoveId: cambiar la etapa desde el chat equivale a mover la tarjeta en el tablero (mismo aviso, una sola vez).
+      const res = await patchConversation(conversation, { tags: nextTags, ...(nextStatus ? { status: nextStatus } : {}), crmMoveId: newMoveId() }) as { conversation: Conversation; crmNotification?: StageNotification | null } | null;
+      if (res) {
+        onConversationChange(res.conversation);
+        const outcome = describeNotification(res.crmNotification);
+        if (outcome) notify(outcome.message, { tone: outcome.tone });
+      }
     } catch (err) {
-      console.error(err);
+      notify(err instanceof ApiError ? err.message : 'No se pudo cambiar la etapa. No se envió ningún aviso.', { tone: 'error' });
     } finally {
       setChangingStage(false);
     }
@@ -2361,14 +2649,14 @@ function ContactInfoPanel({
           <Ui name="edit" size={14} /> Editar contacto
         </button>
 
-        <div className="field" style={{ width: '100%', marginTop: 10 }}>
-          <label style={{ fontSize: 11 }}>Etapa CRM</label>
-          <select className="input" value={currentStage} onChange={handleStageChange} disabled={changingStage}>
-            {CRM_STAGES.map((s) => (
-              <option key={s.key} value={s.key}>{s.label}</option>
-            ))}
-          </select>
-        </div>
+        <ChatBoardsField
+          conversation={conversation}
+          funnel={(
+            <select className="input" value={currentStage} onChange={handleStageChange} disabled={changingStage} aria-label="Etapa en el embudo de ventas">
+              <FunnelStageOptions />
+            </select>
+          )}
+        />
 
         <div className="crm-contact-meta-list">
           {conversation.contact.phone && (
@@ -2420,15 +2708,9 @@ function ContactInfoPanel({
           type="button"
           className="crm-quick-action-btn"
           onClick={onOpenTransfer}
+          title="Pasar este chat a otro agente o a un departamento"
         >
-          <Ui name="transfer" size={18} /> Transferir conversación
-        </button>
-        <button
-          type="button"
-          className="crm-quick-action-btn"
-          onClick={onOpenTransfer}
-        >
-          <Ui name="user-plus" size={18} /> Asignar agente
+          <Ui name="transfer" size={18} /> Transferir o asignar agente
         </button>
         {isHandedOff && (
           <button
@@ -2439,6 +2721,17 @@ function ContactInfoPanel({
             title="Este chat está derivado a un agente: el bot no le responde hasta que se libere"
           >
             <Ui name="bot" size={18} /> {returningToBot ? 'Devolviendo...' : 'Devolver al bot'}
+          </button>
+        )}
+        {!isHandedOff && (
+          <button
+            type="button"
+            className="crm-quick-action-btn"
+            onClick={() => { void handlePauseBot(); }}
+            disabled={returningToBot}
+            title="El bot y la IA dejan de responder en este chat hasta que lo devuelvas al bot"
+          >
+            <Ui name="pause" size={18} /> {returningToBot ? 'Pausando...' : 'Pausar bot e IA'}
           </button>
         )}
         <button

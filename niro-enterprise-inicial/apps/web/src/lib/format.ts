@@ -81,3 +81,17 @@ export function formatFileSize(bytes: number) {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
+
+/**
+ * Las cuentas creadas con el QR de WhatsApp tienen un correo interno (admin.<número>.<código>@niro.local) que no es
+ * un dato del cliente: en pantalla nunca se muestra.
+ */
+export const isInternalEmail = (email: string | null | undefined) => /@niro\.local$/i.test(email || '');
+
+/** Cómo contactar a alguien, para mostrar: su correo real o, si entra con WhatsApp, su número. Nunca el correo interno. */
+export function displayContact(email: string | null | undefined, phone?: string | null): string {
+  if (email && !isInternalEmail(email)) return email;
+  const generated = /^admin\.(\d{6,})\./i.exec(email || '');
+  const number = phone || (generated ? generated[1] : null);
+  return number ? formatPhone(number) : '';
+}

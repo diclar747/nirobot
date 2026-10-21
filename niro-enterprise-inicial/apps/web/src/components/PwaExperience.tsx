@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react';
+import { useLocation } from 'react-router-dom';
 import { Modal } from './Modal';
+import { useAlerts } from '../context/AlertContext';
 
 type InstallPrompt = Event & {
   prompt(): Promise<void>;
@@ -28,6 +30,10 @@ export function PwaExperience() {
   const [offline, setOffline] = useState(!navigator.onLine);
   const [waiting, setWaiting] = useState<ServiceWorker | null>(null);
   const [installError, setInstallError] = useState('');
+  const { confirm } = useAlerts();
+  // En la página pública (niro.com.py) no se ofrece instalar: es para visitantes, no para usuarios.
+  const { pathname } = useLocation();
+  const publicPage = pathname === '/' || pathname === '/landing';
 
   useEffect(() => {
     const viewport = window.visualViewport;
@@ -97,14 +103,23 @@ export function PwaExperience() {
     finally { setPrompt(null); }
   }
 
-  function activateUpdate() {
-    if (!waiting || !window.confirm('Guardá o enviá tus borradores antes de actualizar. ¿Recargar NIRO ahora?')) return;
-    navigator.serviceWorker.addEventListener('controllerchange', () => window.location.reload(), { once: true });
+  async function activateUpdate() {
+    if (!waiting) return;
+    const ok = await confirm({
+      title: 'Hay una nueva versión',
+      message: 'Guardá o enviá tus borradores antes de actualizar. Al continuar, NIRO se recarga con la última versión.',
+      confirmLabel: 'Actualizar ahora',
+      cancelLabel: 'Ahora no'
+    });
+    if (!ok) return;
+    // Si por algún motivo el service worker no toma el control, forzamos la recarga igual.
+    const fallback = window.setTimeout(() => window.location.reload(), 3000);
+    navigator.serviceWorker.addEventListener('controllerchange', () => { window.clearTimeout(fallback); window.location.reload(); }, { once: true });
     waiting.postMessage({ type: 'NIRO_ACTIVATE_UPDATE' });
   }
 
   return <>
-    {!installed && !dismissed && <div className="pwa-install">
+    {!installed && !dismissed && !publicPage && <div className="pwa-install">
       <button type="button" className="pwa-install-btn" onClick={install} aria-label="Instalar NIRO en este dispositivo"><img src="/icons/niro-192.png" alt="" /> Instalar NIRO</button>
       <button type="button" className="pwa-install-close" onClick={() => { try { localStorage.setItem(DISMISS, String(Date.now())); } catch { /* sin almacenamiento */ } setDismissed(true); }} aria-label="No mostrar por ahora" title="No mostrar por 14 días">×</button>
     </div>}

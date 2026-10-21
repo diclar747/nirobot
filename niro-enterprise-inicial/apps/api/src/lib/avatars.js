@@ -7,6 +7,8 @@
 // fuera una URL.
 function contactAvatarUrlFor(value) {
   if (!value) return null;
+  // El link del CDN de WhatsApp vence a las pocas horas: mejor las iniciales que una imagen rota.
+  if (/^https?:\/\/[^/]*whatsapp\.net\//i.test(value)) return null;
   return /^https?:\/\//i.test(value) ? value : `/api/org/contacts/avatar/${value}`;
 }
 

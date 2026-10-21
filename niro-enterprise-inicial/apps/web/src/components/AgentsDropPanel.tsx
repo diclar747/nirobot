@@ -18,7 +18,7 @@ export function setConversationDragData(e: DragEvent, conversationId: string) {
 const STATUS_LABEL = PRESENCE_LABEL;
 const STATUS_ORDER = PRESENCE_ORDER;
 
-type AgentRow = { id: string; name: string; role: string; status: AgentPresenceStatus };
+type AgentRow = { id: string; name: string; role: string; status: AgentPresenceStatus; avatarUrl?: string | null };
 
 export function AgentsDropPanel({
   conversation,
@@ -57,18 +57,20 @@ export function AgentsDropPanel({
     const byId = new Map<string, AgentRow>();
     for (const u of users) {
       if (!u.active) continue;
-      byId.set(u.id, { id: u.id, name: u.name, role: u.role, status: 'offline' });
+      byId.set(u.id, { id: u.id, name: u.name, role: u.role, status: 'offline', avatarUrl: u.avatarUrl || null });
     }
     for (const p of presence) {
       const status: AgentPresenceStatus = p.online ? p.status : 'offline';
       const existing = byId.get(p.userId);
-      if (existing) existing.status = status;
-      else byId.set(p.userId, { id: p.userId, name: p.name, role: p.role, status });
+      if (existing) { existing.status = status; if (p.avatarUrl) existing.avatarUrl = p.avatarUrl; }
+      else byId.set(p.userId, { id: p.userId, name: p.name, role: p.role, status, avatarUrl: p.avatarUrl || null });
     }
+    // La foto propia (del usuario que mira) sale de la sesión aunque no esté en /users.
+    if (me?.id) { const mine = byId.get(me.id); if (mine && !mine.avatarUrl && me.avatarUrl) mine.avatarUrl = me.avatarUrl; }
     return [...byId.values()].sort(
       (a, b) => STATUS_ORDER[a.status] - STATUS_ORDER[b.status] || a.name.localeCompare(b.name)
     );
-  }, [users, presence]);
+  }, [users, presence, me]);
 
   const onlineCount = agents.filter((a) => a.status !== 'offline').length;
 
@@ -148,7 +150,9 @@ export function AgentsDropPanel({
               onDrop={(e) => handleDrop(e, a)}
             >
               <div className="agents-drop-avatar">
-                {initials(a.name)}
+                {a.avatarUrl
+                  ? <img src={a.avatarUrl} alt="" className="agents-drop-photo" loading="lazy" />
+                  : initials(a.name)}
                 <span className={`agents-drop-dot ${a.status}`} />
               </div>
               <div className="agents-drop-info">

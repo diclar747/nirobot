@@ -7,11 +7,11 @@ Disallow: /board
 Disallow: /contactos
 Disallow: /orders
 Disallow: /campaigns
-Disallow: /llamadas
-Disallow: /estados
-Disallow: /sms
+Disallow: /llamadas$
+Disallow: /estados$
+Disallow: /sms$
 Disallow: /sms-admin
-Disallow: /gestion
+Disallow: /gestion$
 Disallow: /reports
 Disallow: /bot
 Disallow: /ai-agents
@@ -24,5 +24,15 @@ Disallow: /clientes
 Disallow: /planes
 Disallow: /home
 Disallow: /change-password
+Disallow: /socios
+Disallow: /socios-admin
+Disallow: /demos
+Disallow: /imagenes
+
+# Landings de SEO: se permiten explícitamente para que no las tapen las reglas de la app de arriba.
+Allow: /estados-whatsapp/
+Allow: /sms-masivo/
+Allow: /llamadas-masivas-whatsapp/
+Allow: /gestion-y-reportes/
 
 Sitemap: https://niro.com.py/sitemap.xml

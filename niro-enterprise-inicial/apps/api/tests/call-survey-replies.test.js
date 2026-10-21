@@ -119,6 +119,11 @@ describe('Encuesta posterior a la llamada: respuestas automáticas', () => {
 
   test('sugerencias: acciones y textos por defecto según el sentido de cada opción', async () => {
     const { session } = await setup();
+    // Sin Niro IA configurada la sugerencia usa los textos por defecto. Se apaga a propósito: con la clave puesta
+    // (Prisma carga el .env del repo en las pruebas) el texto lo redacta la IA y cambia en cada corrida.
+    const aiKey = process.env.NIRO_AI_API_KEY;
+    delete process.env.NIRO_AI_API_KEY;
+    try {
     const res = await session.agent.post('/api/org/wa-calls/survey/suggest-replies').set('X-CSRF-Token', session.csrfToken).send({
       question: '¿Desea recibir más información?',
       options: [{ key: '1', label: 'Sí, deseo información' }, { key: '2', label: 'No, gracias' }, { key: '3', label: 'Contactarme más adelante' }, { key: '4', label: 'Otra cosa' }]
@@ -126,7 +131,9 @@ describe('Encuesta posterior a la llamada: respuestas automáticas', () => {
     expect(res.status).toBe(200);
     expect(res.body.replies.map((r) => r.action)).toEqual(['INTERESTED', 'OPT_OUT', 'FOLLOW_UP', 'NONE']);
     expect(res.body.replies[1].replyMessage).toMatch(/no vas a recibir más llamadas/i);
+    expect(res.body.usedAi).toBe(false);
     expect((await session.agent.post('/api/org/wa-calls/survey/suggest-replies').set('X-CSRF-Token', session.csrfToken).send({ options: [] })).status).toBe(400);
+    } finally { if (aiKey !== undefined) process.env.NIRO_AI_API_KEY = aiKey; }
   });
   test('la etapa del CRM elegida en la opción mueve la conversación (y acepta solo etapas válidas)', async () => {
     const { org, contacts, session, campaignId } = await setup();

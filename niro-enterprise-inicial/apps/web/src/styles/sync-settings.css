@@ -40,3 +40,13 @@
 .sync-card footer{display:flex;flex-wrap:wrap;gap:8px;margin-top:auto}
 .sync-modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
 @media (max-width:600px){.sync-row{flex-wrap:wrap}.sync-grid{grid-template-columns:1fr}}
+
+/* Primera conexión de WhatsApp: elegir qué traer */
+.modal.sync-onboarding-modal{max-width:560px;max-height:calc(100vh - 40px);overflow-y:auto}
+.sync-onboarding{display:grid;gap:12px}
+.sync-onboarding-lead{margin:0;font-size:13.5px;line-height:1.55;color:var(--text-main)}
+.sync-onboarding-list{border:1px solid var(--border-color);border-radius:14px;padding:2px 14px}
+.sync-onboarding-list .sync-row{cursor:pointer}
+.sync-onboarding-list .sync-row-text b{font-size:13.5px;color:var(--text-main)}
+.sync-onboarding-note{margin:0;font-size:12.5px;line-height:1.5;color:var(--text-muted)}
+.sync-onboarding-note a{color:var(--primary-text);font-weight:600}

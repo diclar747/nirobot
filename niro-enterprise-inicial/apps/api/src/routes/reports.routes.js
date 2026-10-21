@@ -10,6 +10,14 @@ router.use(requireAuth, requireOrgContext, requirePermission('reports'));
 
 router.get('/summary', async (req, res, next) => {
   try {
+    // Estadísticas de toda la organización: se comparten unos segundos entre quienes las abren (ver lib/microCache.js).
+    res.json(await require('../lib/microCache').cached(`reports:${req.auth.organizationId}:${Math.min(365, Math.max(1, Number(req.query.days) || 30))}`, 30000, () => reportsSummary(req)));
+  } catch (err) {
+    next(err);
+  }
+});
+
+async function reportsSummary(req) {
     const organizationId = req.auth.organizationId;
     const days = Math.min(365, Math.max(1, Number(req.query.days) || 30));
     const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000);
@@ -152,7 +160,7 @@ router.get('/summary', async (req, res, next) => {
     // Variación contra el período anterior: null cuando antes no hubo nada (no existe "subió 100%" desde cero).
     const change = (current, previous) => (previous > 0 ? Math.round(((current - previous) / previous) * 100) : null);
 
-    res.json({
+    return ({
       period: { days, since: since.toISOString(), previousSince: previousSince.toISOString() },
       series,
       heatmap: hourly.map((row) => ({ weekday: row.weekday, hour: row.hour, total: row.total })),
@@ -188,10 +196,7 @@ router.get('/summary', async (req, res, next) => {
         revenue
       }
     });
-  } catch (err) {
-    next(err);
-  }
-});
+}
 
 // Categoría a partir de la acción ("status_post.created" -> "Estados"): agrupa decenas de "action" distintos
 // en un puñado de categorías que sirven como filtro, sin tener que mantener una lista a mano.

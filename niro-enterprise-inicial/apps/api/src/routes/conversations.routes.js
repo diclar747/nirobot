@@ -51,7 +51,7 @@ async function unreadByConversation(userId, conversationIds) {
     SELECT m."conversationId" AS id, COUNT(*)::int AS n
     FROM "Message" m
     LEFT JOIN "ConversationRead" r ON r."conversationId" = m."conversationId" AND r."userId" = ${userId}
-    WHERE m."conversationId" = ANY(${conversationIds}) AND m."direction" = 'INBOUND'
+    WHERE m."conversationId" = ANY(${conversationIds}) AND m."direction" = 'INBOUND' AND m."imported" = false
       AND m."createdAt" > COALESCE(r."lastReadAt", ${baseline})
     GROUP BY m."conversationId"`;
   return new Map(rows.map((row) => [row.id, Number(row.n)]));
@@ -221,8 +221,20 @@ async function loadVisibleConversation(req, id) {
 
 // Las notas marcadas como "solo administración" no se listan para los agentes.
 const STAFF_ROLES = ['OWNER', 'ADMIN', 'SUPERVISOR'];
+// Las notas de administración no las ven los agentes, salvo las que escribieron ellos mismos
+// (ej. "X aceptó la transferencia": sin verla, el aviso de transferencia le seguía apareciendo).
 function staffOnlyFilter(req) {
-  return STAFF_ROLES.includes(req.auth.role) ? {} : { staffOnly: false };
+  return STAFF_ROLES.includes(req.auth.role) ? {} : { OR: [{ staffOnly: false }, { senderUserId: req.auth.userId }] };
+}
+
+const TRANSFER_MARK = '[TRANSFERENCIA]';
+const TRANSFER_RESOLVED = /aceptó la transferencia|rechazó la transferencia/;
+// ¿La última transferencia de este chat ya fue aceptada o rechazada? (cuenta también las notas de administración)
+async function transferAlreadyResolved(client, conversationId) {
+  const last = await client.message.findFirst({ where: { conversationId, direction: 'NOTE', content: { contains: TRANSFER_MARK } }, orderBy: { createdAt: 'desc' }, select: { createdAt: true } });
+  if (!last) return false;
+  const after = await client.message.findMany({ where: { conversationId, direction: 'NOTE', createdAt: { gte: last.createdAt }, NOT: { content: { contains: TRANSFER_MARK } } }, select: { content: true } });
+  return after.some((m) => TRANSFER_RESOLVED.test(m.content));
 }
 
 router.get('/:id', async (req, res, next) => {
@@ -265,7 +277,7 @@ router.get('/:id/messages', async (req, res, next) => {
 router.patch('/:id', requireCsrf, async (req, res, next) => {
   try {
     const parsed = updateConversationSchema.parse(req.body);
-    const { outcome: outcomeInput, ...data } = parsed;
+    const { outcome: outcomeInput, crmMoveId, ...data } = parsed;
     const existing = await loadVisibleConversation(req, req.params.id);
     if (!existing) throw new HttpError(404, 'Conversación no encontrada');
 
@@ -297,8 +309,11 @@ router.patch('/:id', requireCsrf, async (req, res, next) => {
 
     const actor = { id: req.auth.userId, name: (await prisma.user.findUnique({ where: { id: req.auth.userId }, select: { name: true } }))?.name };
     let createdOutcome = null;
+    // Un cambio de etapa hecho a mano (tablero o chat) sobre una conversación archivada con «Limpiar tablero» la
+    // devuelve al tablero: si no, quedaría en su etapa nueva pero invisible.
+    const unarchive = crmMoveId && existing.crmArchivedAt ? { crmArchivedAt: null } : {};
     const conversation = await prisma.$transaction(async (tx) => {
-      const updated = await tx.conversation.update({ where: { id: existing.id }, data, include: CONVERSATION_INCLUDE });
+      const updated = await tx.conversation.update({ where: { id: existing.id }, data: { ...data, ...unarchive }, include: CONVERSATION_INCLUDE });
       if (closing && outcomeInput) {
         // Se registra con el estado pedido (resuelta o cerrada) y la etapa "Cerradas" del CRM.
         const { outcome, conversation: closed } = await outcomes.createOutcome(tx, { organizationId: req.auth.organizationId, conversation: updated, actor, ...outcomeInput, close: true, status: data.status });
@@ -324,7 +339,14 @@ router.patch('/:id', requireCsrf, async (req, res, next) => {
 
     const payload = sanitizeConversation(conversation);
     emitToOrg(req.auth.organizationId, 'conversation:updated', { conversation: payload });
-    res.json({ conversation: payload });
+    // Tablero del CRM: con el cambio ya guardado, se registra el aviso de la etapa de destino (si esa etapa avisa).
+    // Un fallo acá nunca deshace el movimiento: la tarjeta queda en su nueva etapa.
+    let crmNotification = null;
+    if (crmMoveId) {
+      crmNotification = await require('../lib/crmBoards').notifyFunnelMove({ organizationId: req.auth.organizationId, before: existing, after: conversation, actor, moveId: crmMoveId })
+        .catch((err) => { console.error('[crm] aviso de etapa', err.message); return null; });
+    }
+    res.json({ conversation: payload, ...(crmNotification ? { crmNotification } : {}) });
   } catch (err) {
     next(err);
   }
@@ -368,7 +390,11 @@ router.post('/:id/claim', requireCsrf, async (req, res, next) => {
 
     const claimWhere = { id: existing.id, assignedToId: null };
     if (req.auth.role === 'AGENT') {
-      claimWhere.OR = chatAccess.agentClaimWhere(await chatAccess.agentAccess(req.auth.organizationId, req.auth.userId));
+      const access = await chatAccess.agentAccess(req.auth.organizationId, req.auth.userId);
+      claimWhere.OR = chatAccess.agentClaimWhere(access);
+      // Multicanal: un agente no puede tomar un chat de una línea que no atiende.
+      const lineR = chatAccess.lineRestrictionWhere(access);
+      if (lineR) claimWhere.AND = [lineR];
     }
 
     const result = await prisma.conversation.updateMany({ where: claimWhere, data: { assignedToId: req.auth.userId } });
@@ -498,62 +524,50 @@ router.post('/:id/transfer-response', requirePermission('transferChats'), requir
     const agent = await prisma.user.findUnique({ where: { id: req.auth.userId }, select: { name: true } });
     const agentName = agent?.name || 'Agente';
 
-    if (action === 'accept') {
-      const updated = await prisma.conversation.update({
+    // Una transferencia se responde UNA sola vez. Si el agente toca Aceptar en dos lugares (el aviso de arriba y el
+    // del chat) o hace doble clic, las respuestas siguientes no crean otra nota ni vuelven a avisar a la administración.
+    // El candado por conversación evita que dos pedidos simultáneos pasen los dos.
+    const result = await prisma.$transaction(async (tx) => {
+      await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${'transfer:' + conversation.id}))`;
+      if (await transferAlreadyResolved(tx, conversation.id)) return { alreadyResolved: true };
+      const updated = await tx.conversation.update({
         where: { id: conversation.id },
-        data: {
-          assignedToId: req.auth.userId,
-          status: 'OPEN',
-          updatedAt: new Date()
-        },
+        data: action === 'accept'
+          ? { assignedToId: req.auth.userId, status: 'OPEN', updatedAt: new Date() }
+          : { assignedToId: null, status: 'PENDING', updatedAt: new Date() },
         include: CONVERSATION_INCLUDE
       });
-
-      const noteMessage = await prisma.message.create({
-        data: {
-          conversationId: conversation.id,
-          senderUserId: req.auth.userId,
-          direction: 'NOTE',
-          // Solo la ve la administración: el agente ya sabe que aceptó, y al cliente no le aporta nada.
-          staffOnly: true,
-          content: `✅ ${agentName} aceptó la transferencia de la conversación.`
-        },
+      const noteMessage = await tx.message.create({
+        data: action === 'accept'
+          ? {
+            conversationId: conversation.id, senderUserId: req.auth.userId, direction: 'NOTE',
+            // Solo la ve la administración (y quien aceptó): al cliente no le aporta nada.
+            staffOnly: true,
+            content: `✅ ${agentName} aceptó la transferencia de la conversación.`
+          }
+          : {
+            conversationId: conversation.id, senderUserId: req.auth.userId, direction: 'NOTE',
+            content: `❌ ${agentName} rechazó la transferencia.${reason ? ` Motivo: ${reason}` : ''} La conversación volvió a la cola de espera.`
+          },
         include: MESSAGE_INCLUDE
       });
-      broadcastMessage(req.auth.organizationId, conversation.id, noteMessage);
+      return { updated, noteMessage };
+    });
 
+    if (result.alreadyResolved) {
+      const current = await prisma.conversation.findUnique({ where: { id: conversation.id }, include: CONVERSATION_INCLUDE });
+      const accepted = current.assignedToId === req.auth.userId;
+      return res.json({ conversation: sanitizeConversation(current), accepted, alreadyResolved: true });
+    }
+
+    broadcastMessage(req.auth.organizationId, conversation.id, result.noteMessage);
+    if (action === 'accept') {
       // Si venía derivado por el bot, el cliente recibe el saludo del agente que aceptó.
       await require('../lib/botHandoff').sendAgentWelcome({ organizationId: req.auth.organizationId, conversationId: conversation.id, agent: { id: req.auth.userId, name: agentName } }).catch((err) => console.error('[bot] saludo falló', err));
-
-      const payload = sanitizeConversation(updated);
-      emitToOrg(req.auth.organizationId, 'conversation:updated', { conversation: payload });
-      return res.json({ conversation: payload, accepted: true });
-    } else {
-      const updated = await prisma.conversation.update({
-        where: { id: conversation.id },
-        data: {
-          assignedToId: null,
-          status: 'PENDING',
-          updatedAt: new Date()
-        },
-        include: CONVERSATION_INCLUDE
-      });
-
-      const noteMessage = await prisma.message.create({
-        data: {
-          conversationId: conversation.id,
-          senderUserId: req.auth.userId,
-          direction: 'NOTE',
-          content: `❌ ${agentName} rechazó la transferencia.${reason ? ` Motivo: ${reason}` : ''} La conversación volvió a la cola de espera.`
-        },
-        include: MESSAGE_INCLUDE
-      });
-      broadcastMessage(req.auth.organizationId, conversation.id, noteMessage);
-
-      const payload = sanitizeConversation(updated);
-      emitToOrg(req.auth.organizationId, 'conversation:updated', { conversation: payload });
-      return res.json({ conversation: payload, accepted: false });
     }
+    const payload = sanitizeConversation(result.updated);
+    emitToOrg(req.auth.organizationId, 'conversation:updated', { conversation: payload });
+    return res.json({ conversation: payload, accepted: action === 'accept' });
   } catch (err) {
     next(err);
   }
@@ -609,7 +623,7 @@ router.post('/:id/messages', requireCsrf, async (req, res, next) => {
         ? { waMessageId: quotedMessage.waMessageId, fromMe: quotedMessage.direction === 'OUTBOUND', preview: quotedMessage.content.slice(0, 200) }
         : null;
       whatsapp
-        .sendText(req.auth.organizationId, conversation.contact.phone, data.content, { quoted: quotedOption })
+        .sendText(conversation.lineId || req.auth.organizationId, conversation.contact.phone, data.content, { quoted: quotedOption })
         .then((waMessageId) => prisma.message.update({
           where: { id: message.id },
           data: { deliveryStatus: waMessageId ? 'sent' : 'failed', ...(waMessageId ? { waMessageId } : {}) },
@@ -639,7 +653,7 @@ router.post('/:id/messages', requireCsrf, async (req, res, next) => {
         settings,
         organizationName: settings?.organization?.name || null,
         deliver: updated.channel === 'whatsapp' && updated.contact?.phone
-          ? (text) => whatsapp.sendText(req.auth.organizationId, updated.contact.phone, text)
+          ? (text) => whatsapp.sendText(updated.lineId || req.auth.organizationId, updated.contact.phone, text)
           : null
       });
     }
@@ -693,7 +707,7 @@ router.post('/:id/attachments', requireCsrf, upload.single('file'), async (req, 
 
     if (direction === 'OUTBOUND' && conversation.channel === 'whatsapp' && conversation.contact.phone) {
       whatsapp
-        .sendMedia(req.auth.organizationId, conversation.contact.phone, {
+        .sendMedia(conversation.lineId || req.auth.organizationId, conversation.contact.phone, {
           buffer: req.file.buffer,
           mimetype: mimeType,
           fileName: (req.file.originalname || 'archivo').slice(0, 200),
@@ -803,7 +817,7 @@ router.post('/:id/messages/:messageId/react', requireCsrf, async (req, res, next
 
     if (conversation.channel === 'whatsapp' && conversation.contact.phone && target.waMessageId) {
       whatsapp
-        .sendReaction(req.auth.organizationId, conversation.contact.phone, target.waMessageId, target.direction === 'OUTBOUND', data.emoji)
+        .sendReaction(conversation.lineId || req.auth.organizationId, conversation.contact.phone, target.waMessageId, target.direction === 'OUTBOUND', data.emoji)
         .catch((err) => console.error('[whatsapp] outbound reaction failed', err));
     }
 
@@ -824,7 +838,7 @@ router.delete('/:id/messages/:messageId', requireCsrf, async (req, res, next) =>
 
     if (conversation.channel === 'whatsapp' && conversation.contact.phone && target.waMessageId) {
       whatsapp
-        .deleteMessage(req.auth.organizationId, conversation.contact.phone, target.waMessageId, target.direction === 'OUTBOUND')
+        .deleteMessage(conversation.lineId || req.auth.organizationId, conversation.contact.phone, target.waMessageId, target.direction === 'OUTBOUND')
         .catch((err) => console.error('[whatsapp] outbound delete failed', err));
     }
 
@@ -865,7 +879,7 @@ router.post('/:id/messages/poll', requireCsrf, async (req, res, next) => {
 
     if (conversation.channel === 'whatsapp' && conversation.contact.phone) {
       whatsapp
-        .sendPoll(req.auth.organizationId, conversation.contact.phone, data.question, data.options)
+        .sendPoll(conversation.lineId || req.auth.organizationId, conversation.contact.phone, data.question, data.options)
         .then((waMessageId) => {
           if (!waMessageId) return null;
           return prisma.message.update({ where: { id: message.id }, data: { waMessageId }, include: MESSAGE_INCLUDE });
@@ -918,7 +932,7 @@ router.post('/:id/messages/contact', requireCsrf, async (req, res, next) => {
 
     if (conversation.channel === 'whatsapp' && conversation.contact.phone && sharedContact.phone) {
       whatsapp
-        .sendContactCard(req.auth.organizationId, conversation.contact.phone, sharedContact.name || 'Contacto', sharedContact.phone)
+        .sendContactCard(conversation.lineId || req.auth.organizationId, conversation.contact.phone, sharedContact.name || 'Contacto', sharedContact.phone)
         .then((waMessageId) => {
           if (!waMessageId) return null;
           return prisma.message.update({ where: { id: message.id }, data: { waMessageId }, include: MESSAGE_INCLUDE });

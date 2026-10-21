@@ -8,6 +8,8 @@ const TYPES = ['groups', 'contacts', 'message_history', 'avatars', 'statuses'];
 const FLAG = { groups: 'syncGroupsEnabled', contacts: 'syncContactsEnabled', message_history: 'syncMessageHistoryEnabled', avatars: 'syncAvatarsEnabled', statuses: 'syncStatusesEnabled' };
 const IMPORTED_TAG = 'Contacto importado';
 const ACTIVE = ['PENDING', 'PROCESSING'];
+// Mismo criterio que whatsapp.js: sin foto todavía o con un link del CDN de WhatsApp ya vencido.
+const STALE_OR_MISSING_AVATAR = { OR: [{ avatarUrl: null }, { avatarUrl: { contains: 'whatsapp.net/' } }] };
 
 const NONE = { syncGroupsEnabled: false, syncContactsEnabled: false, syncMessageHistoryEnabled: false, syncAvatarsEnabled: false, syncStatusesEnabled: false };
 const flagCache = new Map();
@@ -84,9 +86,9 @@ async function startJob(organizationId, type, userId) {
         await finish(job, 'COMPLETED', `Importación completada: ${fmt(result.imported)} contactos nuevos y ${fmt(result.updated)} actualizados de ${fmt(result.total)} recibidos.`, { total: result.total, processed: result.total, detail: result });
       } else if (type === 'avatars') {
         const [pendingContacts, pendingGroups, pendingMembers] = await Promise.all([
-          prisma.contact.count({ where: { organizationId, avatarUrl: null, OR: [{ phone: { not: null } }, { externalId: { not: null } }] } }),
+          prisma.contact.count({ where: { organizationId, AND: [STALE_OR_MISSING_AVATAR, { OR: [{ phone: { not: null } }, { externalId: { not: null } }] }] } }),
           prisma.whatsappGroup.count({ where: { organizationId, avatarUrl: null } }),
-          prisma.whatsappGroupMember.count({ where: { avatarUrl: null, phone: { not: null }, group: { organizationId } } })
+          prisma.whatsappGroupMember.count({ where: { ...STALE_OR_MISSING_AVATAR, phone: { not: null }, group: { organizationId } } })
         ]);
         await progress(job, { total: pendingContacts + pendingGroups + pendingMembers }, { force: true });
         const contactsResult = await whatsapp.backfillAvatars(organizationId, { onProgress: ({ processed }) => progress(job, { processed }) });
@@ -105,19 +107,35 @@ async function startJob(organizationId, type, userId) {
 }
 
 // Historial que WhatsApp entrega solo (al vincular): se cuenta en un trabajo que se cierra cuando deja de llegar.
+// `stored` = mensajes nuevos guardados; `received` = lo que mandó WhatsApp (incluye grupos, estados y lo ya importado).
 const historyTimers = new Map();
-async function noteHistoryBatch(organizationId, count) {
-  if (!count) return;
+const historyReceived = new Map();
+async function noteHistoryBatch(organizationId, stored, received = stored) {
+  historyReceived.set(organizationId, (historyReceived.get(organizationId) || 0) + (received || 0));
   let job = await activeJob(organizationId, 'message_history');
+  // Una tanda sin nada nuevo (al volver a vincular WhatsApp reenvía todo) no abre un trabajo ni molesta a nadie.
+  if (!job && !stored) return;
   if (!job) job = await createJob(organizationId, 'message_history', null);
-  await progress(job, { processed: (job.processed || 0) + count, total: (job.total || 0) + count });
+  if (stored) await progress(job, { processed: (job.processed || 0) + stored, total: (job.total || 0) + stored });
   clearTimeout(historyTimers.get(organizationId));
   const timer = setTimeout(() => {
     historyTimers.delete(organizationId);
-    finish(job, 'PARTIAL', `Historial recibido: ${fmt(job.processed)} mensajes. WhatsApp entrega solo la parte que tenga disponible para dispositivos vinculados.`).catch(() => {});
+    const total = historyReceived.get(organizationId) || 0;
+    historyReceived.delete(organizationId);
+    finish(job, 'PARTIAL', `Historial importado: ${fmt(job.processed)} mensajes nuevos${total > job.processed ? ` (WhatsApp entregó ${fmt(total)}; el resto eran de grupos, estados o ya estaban guardados)` : ''}. WhatsApp entrega solo la parte que tenga disponible para dispositivos vinculados.`).catch(() => {});
   }, 45000);
   timer.unref?.();
   historyTimers.set(organizationId, timer);
+}
+
+// Descargas que se pueden lanzar a pedido. El historial lo entrega WhatsApp al vincular y los estados llegan solos.
+const AUTO_START = ['groups', 'contacts', 'avatars'];
+async function autoStart(organizationId, type, userId = null) {
+  const whatsapp = require('./whatsapp');
+  const status = whatsapp.getStatus(organizationId);
+  if (!status || status.status !== 'connected') return null;
+  if (type === 'contacts' && !whatsapp.phoneContactCount(organizationId)) return null;
+  return startJob(organizationId, type, userId).catch((err) => { console.warn(`[sync] ${type} no arrancó sola:`, err.message || err); return null; });
 }
 
 async function cancelJob(organizationId, type, userId) {
@@ -139,8 +157,11 @@ async function getState(organizationId) {
     Promise.all(TYPES.map((type) => prisma.whatsappSyncJob.findFirst({ where: { organizationId, type }, orderBy: { startedAt: 'desc' } })))
   ]);
   const counts = { groups, contacts, message_history: messages, avatars, statuses };
+  const choice = await prisma.organizationSettings.findUnique({ where: { organizationId }, select: { syncChoiceAt: true } });
   return {
     connected: Boolean(status && status.status === 'connected'),
+    // false = cuenta nueva que todavía no eligió qué traer de su WhatsApp: al conectar se le pregunta una vez.
+    decided: Boolean((choice && choice.syncChoiceAt) || Object.values(flags).some(Boolean)),
     items: TYPES.map((type, i) => ({ type, enabled: Boolean(flags[FLAG[type]]), stored: counts[type], job: sanitizeJob(jobs[i]) }))
   };
 }
@@ -148,6 +169,10 @@ async function getState(organizationId) {
 async function updateSettings(organizationId, userId, changes, ip) {
   const data = {};
   for (const type of TYPES) if (typeof changes[type] === 'boolean') data[FLAG[type]] = changes[type];
+  // Cualquier elección (también «no importar nada») deja registrado que la empresa ya decidió.
+  if (Object.keys(data).length || changes.decided === true) {
+    await prisma.organizationSettings.updateMany({ where: { organizationId, syncChoiceAt: null }, data: { syncChoiceAt: new Date() } });
+  }
   if (Object.keys(data).length === 0) return getState(organizationId);
   await prisma.organizationSettings.update({ where: { organizationId }, data });
   invalidateFlags(organizationId);
@@ -156,6 +181,9 @@ async function updateSettings(organizationId, userId, changes, ip) {
     const phone = require('./whatsapp').getStatus(organizationId)?.phone || null;
     await audit(prisma, { organizationId, actorUserId: userId, action: enabled ? 'whatsapp_sync.enabled' : 'whatsapp_sync.disabled', entityType: 'OrganizationSettings', entityId: organizationId, metadata: { type, whatsappNumber: phone, ip: ip || null } });
     if (!enabled) await cancelJob(organizationId, type, userId);
+    // Activar una opción ES pedir esa descarga: arranca sola, en segundo plano y a su ritmo (nadie tiene que apretar
+    // «Descargar ahora»). Si WhatsApp no está conectado o todavía no entregó la libreta, empieza cuando eso pase.
+    else if (AUTO_START.includes(type)) await autoStart(organizationId, type, userId);
   }
   return getState(organizationId);
 }
@@ -166,7 +194,7 @@ async function deleteImported(organizationId, type, userId) {
   if (type === 'groups') {
     removed = (await prisma.whatsappGroup.deleteMany({ where: { organizationId } })).count;
   } else if (type === 'contacts') {
-    removed = (await prisma.contact.deleteMany({ where: { organizationId, tags: { has: IMPORTED_TAG }, conversations: { none: {} }, orders: { none: {} } } })).count;
+    removed = (await prisma.contact.deleteMany({ where: { organizationId, tags: { has: IMPORTED_TAG }, conversations: { none: {} }, orders: { none: {} }, crmCards: { none: {} } } })).count;
   } else if (type === 'message_history') {
     removed = (await prisma.message.deleteMany({ where: { imported: true, conversation: { organizationId } } })).count;
     await prisma.conversation.deleteMany({ where: { organizationId, channel: 'whatsapp', messages: { none: {} }, assignedToId: null } });

@@ -35,6 +35,7 @@ function sanitizeStatus(status, contact) {
   const person = contact || status.contact || null;
   return {
     id: status.id,
+    lineId: status.lineId || null,
     contactId: status.contactId || null,
     key: status.contactId || status.participantJid,
     name: (person && person.name) || status.displayName || status.phone || 'Contacto',
@@ -53,7 +54,9 @@ function sanitizeStatus(status, contact) {
 }
 
 // helpers are injected by whatsapp.js (this module cannot require it back without a cycle).
-async function handleStatusMessage(organizationId, sock, waMessage, helpers) {
+async function handleStatusMessage(organizationId, sock, waMessage, helpers, sessionKey = organizationId) {
+  // Multicanal: la línea que vio el estado. null = línea por defecto (retrocompatible con lo ya guardado).
+  const lineId = sessionKey === organizationId ? null : sessionKey;
   const key = waMessage && waMessage.key;
   if (!key || !isStatusBroadcast(key.remoteJid) || !waMessage.message) return false;
 
@@ -81,7 +84,7 @@ async function handleStatusMessage(organizationId, sock, waMessage, helpers) {
 
   const media = helpers.extractMedia(waMessage);
   const caption = helpers.extractText(waMessage);
-  const data = { organizationId, participantJid: rawJid, waMessageId: key.id, fromMe, postedAt, expiresAt };
+  const data = { organizationId, lineId, participantJid: rawJid, waMessageId: key.id, fromMe, postedAt, expiresAt };
 
   if (media && STORY_MEDIA_KINDS.has(media.kind)) {
     const buffer = await helpers.downloadInboundMedia(sock, waMessage, media);
@@ -125,9 +128,11 @@ async function handleStatusMessage(organizationId, sock, waMessage, helpers) {
 }
 
 // Active statuses grouped per contact, newest activity first (own status always first).
-async function listActive(organizationId) {
+// line: undefined/'all' = todas; 'default' = línea por defecto (lineId null); otro = ese lineId.
+async function listActive(organizationId, line) {
+  const lineWhere = !line || line === 'all' ? {} : (line === 'default' ? { lineId: null } : { lineId: String(line) });
   const rows = await prisma.whatsappStatus.findMany({
-    where: { organizationId, expiresAt: { gt: new Date() } },
+    where: { organizationId, expiresAt: { gt: new Date() }, ...lineWhere },
     orderBy: { postedAt: 'asc' },
     include: { contact: { select: { id: true, name: true, phone: true, avatarUrl: true } } }
   });

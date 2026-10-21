@@ -266,29 +266,30 @@
   padding: 20px 10px;
 }
 
-.modern-sidebar.collapsed .sidebar-brand-box {
+.modern-sidebar.collapsed:not(:hover) .sidebar-brand-box {
   justify-content: center;
   padding: 0 0 18px 0;
 }
 
-.modern-sidebar.collapsed .sidebar-brand-box > div,
-.modern-sidebar.collapsed .sidebar-nav-item-content span,
-.modern-sidebar.collapsed .sidebar-badge,
-.modern-sidebar.collapsed .sidebar-user-info,
-.modern-sidebar.collapsed .sidebar-user-card > button {
+.modern-sidebar.collapsed:not(:hover) .sidebar-brand-box > div,
+.modern-sidebar.collapsed:not(:hover) .sidebar-nav-item-content span,
+.modern-sidebar.collapsed:not(:hover) .sidebar-badge,
+.modern-sidebar.collapsed:not(:hover) .sidebar-user-info,
+.modern-sidebar.collapsed:not(:hover) .sidebar-user-card > button,
+.modern-sidebar.collapsed:not(:hover) .sidebar-mascot-promo-card {
   display: none;
 }
 
-.modern-sidebar.collapsed .sidebar-nav-item {
+.modern-sidebar.collapsed:not(:hover) .sidebar-nav-item {
   justify-content: center;
   padding: 10px;
 }
 
-.modern-sidebar.collapsed .sidebar-nav-item-content {
+.modern-sidebar.collapsed:not(:hover) .sidebar-nav-item-content {
   gap: 0;
 }
 
-.modern-sidebar.collapsed .sidebar-user-card {
+.modern-sidebar.collapsed:not(:hover) .sidebar-user-card {
   justify-content: center;
   padding: 10px 6px;
 }
@@ -407,9 +408,21 @@
   border-left: none;
 }
 
-.modern-sidebar.collapsed .sidebar-group-items,
-.modern-sidebar.collapsed .sidebar-group-chevron {
+.modern-sidebar.collapsed:not(:hover) .sidebar-group-items,
+.modern-sidebar.collapsed:not(:hover) .sidebar-group-chevron {
   display: none;
+}
+
+/* Hover-expand: con el menú minimizado, al pasar el mouse se despliega como overlay y se cierra al salir.
+   El contenido no se mueve (el sidebar se ensancha por encima). Solo en escritorio (hover real). */
+@media (hover: hover) and (min-width: 861px) {
+  .modern-app-shell { position: relative; }
+  .modern-sidebar.collapsed { width: 76px; transition: width 0.18s ease, box-shadow 0.18s ease; }
+  .modern-sidebar.collapsed:hover {
+    width: 260px;
+    z-index: 60;
+    box-shadow: 12px 0 44px rgba(0, 0, 0, 0.45);
+  }
 }
 
 /* User Card in Sidebar */
@@ -757,6 +770,25 @@
   max-width: 72%;
   position: relative;
 }
+
+/* Avatar del remitente junto al mensaje (como WhatsApp): contacto a la izquierda, agente a la derecha. */
+.chat-bubble-container.inbound { margin-left: 40px; }
+.chat-bubble-container.outbound { margin-right: 40px; }
+.chat-msg-avatar {
+  position: absolute;
+  bottom: 0;
+  width: 30px; height: 30px;
+  border-radius: 50%;
+  overflow: hidden;
+  display: grid; place-items: center;
+  font-size: 11px; font-weight: 800; color: #fff;
+  background: linear-gradient(135deg, var(--primary), var(--accent, var(--primary-glow)));
+  box-shadow: 0 2px 6px #0003;
+  user-select: none;
+}
+.chat-msg-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.chat-bubble-container.inbound .chat-msg-avatar { left: -40px; }
+.chat-bubble-container.outbound .chat-msg-avatar { right: -40px; }
 
 .crm-msg-actions {
   position: absolute;
@@ -1149,7 +1181,12 @@
 .crm-msg-media-wrap {
   position: relative;
   display: inline-block;
+  align-self: flex-start;
 }
+
+/* En la burbuja (flex column), la imagen/sticker mantiene su tamaño natural; el texto va debajo. */
+.chat-bubble > .crm-msg-sticker,
+.chat-bubble > .crm-msg-media-wrap { align-self: flex-start; max-width: 100%; }
 
 .crm-msg-download-btn {
   position: absolute;
@@ -1278,6 +1315,11 @@
   word-break: break-word;
   position: relative;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.15);
+  /* Imagen/adjunto arriba y el texto SIEMPRE debajo (no al costado), aunque la pantalla sea ancha. */
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
 }
 
 .chat-bubble.inbound {
@@ -1821,6 +1863,16 @@
   cursor: wait;
 }
 
+/* Opciones de los <select> nativos: toman el tema (en oscuro ya no salen con fondo blanco y texto invisible). */
+select option,
+select optgroup {
+  background: var(--bg-surface-2);
+  color: var(--text-main);
+}
+select optgroup {
+  font-weight: 700;
+}
+
 /* =========================================================
    NIRO MODERN MOCKUP EXTENSIONS (MATCHING SCREENSHOT)
    ========================================================= */
@@ -2226,7 +2278,7 @@
 /* 2. TOP 5 KPI METRIC CARDS */
 .dashboard-kpis-grid {
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(6, 1fr);
   gap: 14px;
 }
 
@@ -2298,6 +2350,11 @@
 .cyan-icon {
   background: rgba(6, 182, 212, 0.15);
   color: #06b6d4;
+}
+
+.teal-icon {
+  background: rgba(37, 211, 102, 0.15);
+  color: #25d366;
 }
 
 .kpi-label {

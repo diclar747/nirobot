@@ -2,6 +2,7 @@ import { FormEvent, useEffect, useState } from 'react';
 import { apiDelete, apiGet, apiPatch, apiPost, ApiError } from '../lib/api';
 import type { OrgUser, UserRole } from '../types';
 import { Modal } from '../components/Modal';
+import { AvatarEditor } from '../components/AvatarEditor';
 import { useAuth } from '../context/AuthContext';
 import { useAlerts } from '../context/AlertContext';
 import { EmptyState, LoadingRows, PageHeader, PageShell, Panel, PersonCell, Pill, StatCard, StatGrid, type Tone } from '../components/PageKit';
@@ -47,6 +48,24 @@ function AreaPicker({ departments, value, onChange }: { departments: Department[
         return (
           <button type="button" key={d.id} className={`area-chip ${on ? 'on' : ''}`} onClick={() => onChange(on ? value.filter((x) => x !== d.id) : [...value, d.id])} aria-pressed={on}>
             {on && <Ui name="check" size={13} />} {d.name}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+// Multicanal: elige qué líneas de WhatsApp atiende el agente (vacío = todas). Se usa el id de cada línea
+// (la por defecto usa su propio id, que coincide con el de la organización).
+interface WaLinePick { id: string; name: string; isDefault: boolean }
+function LinePicker({ lines, value, onChange }: { lines: WaLinePick[]; value: string[]; onChange: (ids: string[]) => void }) {
+  return (
+    <div className="area-picker" role="group" aria-label="Líneas que atiende">
+      {lines.map((l) => {
+        const on = value.includes(l.id);
+        return (
+          <button type="button" key={l.id} className={`area-chip ${on ? 'on' : ''}`} onClick={() => onChange(on ? value.filter((x) => x !== l.id) : [...value, l.id])} aria-pressed={on}>
+            {on && <Ui name="check" size={13} />} {l.name}{l.isDefault ? ' (principal)' : ''}
           </button>
         );
       })}
@@ -189,7 +208,8 @@ export function OrgUsers() {
                       <PersonCell
                         name={userDisplayName(u)}
                         detail={u.whatsapp ? formatWhatsAppPhone(u.whatsapp.phone) || 'WhatsApp conectado' : u.email}
-                        avatarUrl={u.whatsapp?.avatarUrl}
+                        avatarUrl={u.avatarUrl || u.whatsapp?.avatarUrl}
+                        verified={u.partnerVerified}
                       />
                     </td>
                     <td>
@@ -255,6 +275,7 @@ export function OrgUsers() {
             setEditing(null);
             load();
           }}
+          onAvatarChanged={() => { void load(); }}
         />
       )}
 
@@ -298,11 +319,16 @@ function CreateUserModal({
   const [departments, setDepartments] = useState<Department[]>([]);
   const [departmentIds, setDepartmentIds] = useState<string[]>([]);
   const [autoChat, setAutoChat] = useState(false);
+  const [lines, setLines] = useState<WaLinePick[]>([]);
+  const [lineIds, setLineIds] = useState<string[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const roleOptions = ASSIGNABLE_ROLES;
   void canGrantOwner;
-  useEffect(() => { apiGet<{ departments: Department[] }>('/api/org/departments').then((d) => setDepartments(d.departments)).catch(() => {}); }, []);
+  useEffect(() => {
+    apiGet<{ departments: Department[] }>('/api/org/departments').then((d) => setDepartments(d.departments)).catch(() => {});
+    apiGet<{ lines: WaLinePick[] }>('/api/org/whatsapp/lines').then((d) => setLines(d.lines || [])).catch(() => {});
+  }, []);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -311,7 +337,7 @@ function CreateUserModal({
     try {
       const cleanPhone = phone.trim();
       const data = await apiPost<{ temporaryPassword?: string; whatsappWelcome?: { sent: boolean; error?: string } | null }>('/api/org/users', {
-        name, email, role, ...(cleanPhone ? { phone: cleanPhone } : {}), ...(role === 'AGENT' ? { departmentIds, autoChat } : {})
+        name, email, role, ...(cleanPhone ? { phone: cleanPhone } : {}), ...(role === 'AGENT' ? { departmentIds, autoChat, ...(lines.length > 1 ? { lineIds } : {}) } : {})
       });
       onCreated(
         data.temporaryPassword || data.whatsappWelcome
@@ -380,6 +406,13 @@ function CreateUserModal({
             <span><b>Auto chat</b><small>Recibe automáticamente todos los chats nuevos y puede responderlos, sin que un administrador se los transfiera. Si lo dejás apagado, solo verá los chats que le transfieran o asignen (y los de sus áreas).</small></span>
           </label>
         )}
+        {role === 'AGENT' && lines.length > 1 && (
+          <div className="field">
+            <label>Líneas de WhatsApp que atiende</label>
+            <LinePicker lines={lines} value={lineIds} onChange={setLineIds} />
+            <small className="area-help">Si no elegís ninguna, atiende <b>todas</b> las líneas. Si elegís una o varias, solo verá los chats de esos números.</small>
+          </div>
+        )}
         <button className="btn" type="submit" disabled={submitting} style={{ width: '100%', justifyContent: 'center' }}>
           {submitting ? 'Creando…' : 'Crear usuario'}
         </button>
@@ -392,26 +425,35 @@ function EditUserModal({
   user,
   canGrantOwner,
   onClose,
-  onSaved
+  onSaved,
+  onAvatarChanged
 }: {
   user: OrgUser;
   canGrantOwner: boolean;
   onClose: () => void;
   onSaved: () => void;
+  onAvatarChanged?: () => void;
 }) {
+  const { user: me, refreshMe } = useAuth();
   const [name, setName] = useState(user.name);
+  const [avatarUrl, setAvatarUrl] = useState<string | null>(user.avatarUrl || user.whatsapp?.avatarUrl || null);
+  const [hasOwnAvatar, setHasOwnAvatar] = useState(Boolean(user.hasOwnAvatar));
+  // A otro propietario solo le cambia la foto un propietario.
+  const canEditPhoto = user.role !== 'OWNER' || me?.role === 'OWNER' || me?.id === user.id;
   const [phone, setPhone] = useState(user.phone || '');
   const [role, setRole] = useState<UserRole>(user.role);
   const [active, setActive] = useState(user.active);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [departmentIds, setDepartmentIds] = useState<string[]>((user.departments || []).map((d) => d.id));
   const [autoChat, setAutoChat] = useState(Boolean(user.autoChat));
+  const [lines, setLines] = useState<WaLinePick[]>([]);
+  const [lineIds, setLineIds] = useState<string[]>(Array.isArray(user.lineIds) ? user.lineIds : []);
   const [defs, setDefs] = useState<PermissionDef[]>([]);
   const [perms, setPerms] = useState<Record<string, boolean>>(() => ({ ...(user.permissions || {}) }));
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const restrictable = role === 'AGENT' || role === 'SUPERVISOR';
-  useEffect(() => { apiGet<{ permissions: PermissionDef[] }>('/api/org/permissions').then((r) => setDefs(r.permissions)).catch(() => {}); apiGet<{ departments: Department[] }>('/api/org/departments').then((r) => setDepartments(r.departments)).catch(() => {}); }, []);
+  useEffect(() => { apiGet<{ permissions: PermissionDef[] }>('/api/org/permissions').then((r) => setDefs(r.permissions)).catch(() => {}); apiGet<{ departments: Department[] }>('/api/org/departments').then((r) => setDepartments(r.departments)).catch(() => {}); apiGet<{ lines: WaLinePick[] }>('/api/org/whatsapp/lines').then((r) => setLines(r.lines || [])).catch(() => {}); }, []);
   // Los permisos defaultOff (Facebook) están apagados hasta que se prenden a mano.
   const isOn = (key: string) => (defs.find((d) => d.key === key)?.defaultOff ? perms[key] === true : perms[key] !== false);
   const disabledCount = defs.filter((d) => !isOn(d.key)).length;
@@ -425,7 +467,7 @@ function EditUserModal({
     setSubmitting(true);
     try {
       const cleanPhone = phone.trim();
-      await apiPatch(`/api/org/users/${user.id}`, { name, role, active, phone: cleanPhone || null, ...(role === 'AGENT' ? { autoChat } : {}), ...(restrictable ? { departmentIds } : {}), ...(restrictable && defs.length ? { permissions: Object.fromEntries(defs.map((d) => [d.key, isOn(d.key)])) } : {}) });
+      await apiPatch(`/api/org/users/${user.id}`, { name, role, active, phone: cleanPhone || null, ...(role === 'AGENT' ? { autoChat, ...(lines.length > 1 ? { lineIds } : {}) } : {}), ...(restrictable ? { departmentIds } : {}), ...(restrictable && defs.length ? { permissions: Object.fromEntries(defs.map((d) => [d.key, isOn(d.key)])) } : {}) });
       onSaved();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'No se pudo guardar el usuario');
@@ -437,6 +479,15 @@ function EditUserModal({
   return (
     <Modal title={`Editar ${user.name}`} onClose={onClose} className="perm-modal">
       {error && <div className="alert error">{error}</div>}
+      {canEditPhoto && (
+        <AvatarEditor
+          name={name || user.name}
+          avatarUrl={avatarUrl}
+          endpoint={`/api/org/profile/users/${user.id}/avatar`}
+          canRemove={hasOwnAvatar}
+          onChange={(url) => { setAvatarUrl(url || user.whatsapp?.avatarUrl || null); setHasOwnAvatar(Boolean(url) && url !== user.whatsapp?.avatarUrl); onAvatarChanged?.(); if (me?.id === user.id) void refreshMe(); }}
+        />
+      )}
       <form onSubmit={handleSubmit}>
         <div className="field">
           <label htmlFor="edit-name">Nombre</label>
@@ -475,6 +526,13 @@ function EditUserModal({
             <input type="checkbox" checked={autoChat} onChange={(e) => setAutoChat(e.target.checked)} />
             <span><b>Auto chat</b><small>Recibe automáticamente todos los chats nuevos y puede responderlos, sin que un administrador se los transfiera. Si lo dejás apagado, solo verá los chats que le transfieran o asignen (y los de sus áreas).</small></span>
           </label>
+        )}
+        {role === 'AGENT' && lines.length > 1 && (
+          <div className="field">
+            <label>Líneas de WhatsApp que atiende</label>
+            <LinePicker lines={lines} value={lineIds} onChange={setLineIds} />
+            <small className="area-help">Si no elegís ninguna, atiende <b>todas</b> las líneas. Si elegís una o varias, solo verá los chats de esos números.</small>
+          </div>
         )}
         <div className="field" style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
           <input id="edit-active" type="checkbox" checked={active} onChange={(e) => setActive(e.target.checked)} />

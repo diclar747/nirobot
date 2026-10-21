@@ -8,9 +8,11 @@ process.env.STORAGE_ROOT = process.env.STORAGE_ROOT || require('path').join(__di
 const { app } = require('../../src/app');
 const { prisma } = require('../../src/lib/prisma');
 const campaigns = require('../../src/lib/campaigns');
+const affiliates = require('../../src/lib/affiliates');
 
 async function resetDb() {
   campaigns.clearAllTimers();
+  affiliates.clearDefaultRateCache(); // si no, una prueba que cambió el % general lo deja "pegado" hasta 30 s
   await prisma.$transaction([
     prisma.refreshToken.deleteMany(),
     prisma.auditLog.deleteMany(),
@@ -24,7 +26,8 @@ async function resetDb() {
     prisma.contact.deleteMany(),
     prisma.user.deleteMany(),
     prisma.organizationSettings.deleteMany(),
-    prisma.organization.deleteMany()
+    prisma.organization.deleteMany(),
+    prisma.platformSetting.deleteMany()
   ]);
 }
 

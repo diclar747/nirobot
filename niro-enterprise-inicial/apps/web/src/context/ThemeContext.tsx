@@ -25,7 +25,8 @@ const ThemeContext = createContext<ThemeContextType>({
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, setThemeState] = useState<AppTheme>(() => {
     const saved = localStorage.getItem('niro_app_theme') as AppTheme;
-    return APP_THEMES.some((option) => option.id === saved) ? saved : 'blue';
+    // El panel arranca con la plantilla GRAFITO por defecto (si el usuario no eligió otro tema).
+    return APP_THEMES.some((option) => option.id === saved) ? saved : 'graphite';
   });
 
   const setTheme = (newTheme: AppTheme) => {

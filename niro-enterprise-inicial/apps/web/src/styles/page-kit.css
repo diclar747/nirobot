@@ -10,6 +10,9 @@
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
+  /* Centra TODOS los hijos horizontalmente. Así un margin propio de un hijo (ej. barras de búsqueda)
+     no rompe la alineación: todo queda centrado en el mismo ancho, nada se "sale" hacia un costado. */
+  align-items: center;
   gap: 20px;
 }
 
@@ -625,3 +628,76 @@
 .sa-service-option input { margin-top: 3px; accent-color: var(--primary); }
 .sa-service-option b { display: block; font-size: 13px; color: var(--text-main); }
 .sa-service-option small { display: block; font-size: 12px; color: var(--text-muted); line-height: 1.35; margin-top: 2px; }
+
+/* ---------- Superadmin · tabla de clientes ---------- */
+.sa-clients-tools { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.sa-clients-tools .input { flex: 1 1 220px; max-width: 300px; min-width: 0; }
+.sa-clients-filters { display: flex; gap: 6px; flex-wrap: wrap; }
+/* El ancho que manda es el del panel (no el de la pantalla): con el menú abierto o cerrado se acomoda igual. */
+.sa-clients { container-type: inline-size; container-name: sa-clients; }
+.page-shell .sa-clients th, .page-shell .sa-clients td { padding-left: 12px; padding-right: 12px; }
+.page-shell .sa-clients th:first-child, .page-shell .sa-clients td:first-child { padding-left: 16px; }
+.sa-clients td { vertical-align: middle; }
+.sa-client { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.sa-client-avatar-plain { background: var(--bg-surface-2); color: var(--text-muted); border: 1px solid var(--border-color); }
+.sa-client-text { min-width: 0; }
+/* Las celdas de las tablas no parten el texto; el nombre del cliente sí puede ocupar dos renglones. */
+.sa-client-name, .sa-client-detail, .sa-pills, .sa-services-cell { white-space: normal; }
+.sa-client-name { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 6px; font-weight: 700; color: var(--text-main); line-height: 1.3; }
+.sa-client-name > span:first-child { max-width: 230px; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
+.sa-client-detail { font-size: 12px; line-height: 1.45; color: var(--text-muted); overflow-wrap: anywhere; }
+.sa-two-lines b { display: block; font-weight: 600; color: var(--text-main); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.sa-two-lines small { display: block; font-size: 12px; color: var(--text-muted); white-space: nowrap; }
+.sa-pills { display: inline-flex; flex-wrap: wrap; gap: 4px; }
+.sa-services-cell { display: inline-flex; flex-direction: column; align-items: flex-start; gap: 4px; }
+.sa-row-actions { display: inline-flex; gap: 6px; }
+.page-shell td.actions .sa-row-actions .btn + .btn { margin-left: 0; }
+.sa-detail-summary { margin: -8px 0 0; font-size: 13px; color: var(--text-muted); }
+.sa-user-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 7px 0; border-bottom: 1px solid var(--border-subtle, var(--border-color)); }
+.sa-user-row:last-child { border-bottom: 0; }
+.sa-user-row > span:first-child { min-width: 0; }
+.sa-user-row b { display: block; font-size: 13.5px; color: var(--text-main); overflow-wrap: anywhere; }
+.sa-user-row small { display: block; font-size: 12px; color: var(--text-muted); overflow-wrap: anywhere; }
+/* Eliminar cuenta: apartado al final de «Gestionar» y su ventana de confirmación. */
+.sa-danger { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding: 12px 14px; border: 1px solid color-mix(in srgb, var(--red) 28%, transparent); border-radius: 12px; background: color-mix(in srgb, var(--red-soft) 45%, transparent); }
+.sa-danger > span { flex: 1 1 240px; min-width: 0; }
+.sa-danger b { display: block; font-size: 13.5px; color: var(--text-main); }
+.sa-danger small { display: block; margin-top: 2px; font-size: 12px; line-height: 1.4; color: var(--text-muted); }
+.sa-danger .btn { flex-shrink: 0; }
+.btn.danger:disabled { opacity: .55; cursor: not-allowed; }
+.sa-delete { display: grid; gap: 14px; }
+.sa-delete h4 { margin: 0 0 6px; font-size: 13.5px; }
+.sa-delete-loading { margin: 0; font-size: 13px; color: var(--text-muted); }
+.sa-delete-list { margin: 0; padding-left: 18px; display: grid; gap: 5px; font-size: 13px; line-height: 1.45; color: var(--text-main); }
+.sa-delete-list b { font-variant-numeric: tabular-nums; }
+.sa-delete-note { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px; border: 1px solid var(--border-color); border-radius: 10px; background: var(--bg-surface-2); font-size: 13px; line-height: 1.45; color: var(--text-main); }
+.sa-delete-note > svg { flex-shrink: 0; margin-top: 2px; color: var(--text-muted); }
+.sa-delete-note.danger { border-color: color-mix(in srgb, var(--red) 30%, transparent); background: var(--red-soft); }
+.sa-delete-note.danger > svg { color: var(--red); }
+.sa-delete-note.warn { border-color: color-mix(in srgb, #d97706 35%, transparent); background: color-mix(in srgb, #f59e0b 12%, transparent); }
+.sa-delete-note.warn > svg { color: #b45309; }
+.sa-delete-key { padding: 1px 6px; border-radius: 6px; background: var(--bg-surface-2); border: 1px solid var(--border-color); font-variant-numeric: tabular-nums; user-select: all; overflow-wrap: anywhere; }
+.sa-delete-done { display: flex; align-items: flex-start; gap: 10px; margin: 0; font-size: 14px; line-height: 1.45; color: var(--text-main); }
+.sa-delete-done > svg { flex-shrink: 0; margin-top: 1px; color: var(--success, #16a34a); }
+.sa-delete-actions { display: flex; justify-content: flex-end; gap: 8px; flex-wrap: wrap; }
+
+/* Cuando el panel no da para la tabla entera, cada cliente pasa a ser una tarjeta: nada de deslizar hacia el costado. */
+@container sa-clients (max-width: 1099px) {
+  .sa-clients > table { min-width: 0; display: block; }
+  .sa-clients thead { display: none; }
+  .sa-clients tbody { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); gap: 12px; padding: 12px; }
+  .sa-clients tbody tr { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); align-content: start; gap: 12px 14px; padding: 14px; border: 1px solid var(--border-color); border-radius: 14px; background: var(--bg-surface); }
+  .page-shell .sa-clients tbody tr:hover { background: var(--bg-surface); }
+  .page-shell .sa-clients td, .page-shell .sa-clients td:first-child { display: block; padding: 0; border: 0; text-align: left; min-width: 0; }
+  .sa-clients td[data-label]::before { content: attr(data-label); display: block; margin-bottom: 3px; font-size: 10.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--text-dim); }
+  .page-shell .sa-clients td.sa-cell-client, .page-shell .sa-clients td.actions { grid-column: 1 / -1; }
+  .page-shell .sa-clients td.actions { align-self: end; padding-top: 12px; border-top: 1px solid var(--border-subtle, var(--border-color)); white-space: normal; }
+  .sa-clients .sa-row-actions { display: flex; }
+  .sa-clients .sa-row-actions .btn { flex: 1; justify-content: center; }
+  .sa-client-name > span:first-child { max-width: 100%; }
+  .sa-services-cell { flex-direction: row; flex-wrap: wrap; }
+}
+@media (max-width: 720px) {
+  .sa-clients-tools { justify-content: stretch; width: 100%; }
+  .sa-clients-tools .input { max-width: none; flex-basis: 100%; }
+}

@@ -279,18 +279,20 @@ router.get('/campaigns', async (req, res, next) => {
 router.get('/audience', async (req, res, next) => {
   try {
     const organizationId = req.auth.organizationId;
-    const contacts = await prisma.contact.findMany({
-      where: { organizationId, phone: { not: null } },
-      select: {
-        id: true, name: true, phone: true, email: true, tags: true, avatarUrl: true,
-        callConsentStatus: true, callOptedOutAt: true,
-        conversations: { select: { tags: true }, orderBy: { updatedAt: 'desc' }, take: 3 }
-      },
-      orderBy: [{ name: { sort: 'asc', nulls: 'last' } }, { createdAt: 'desc' }],
-      take: 5000
-    });
+    const crmSegments = require('../lib/crmSegments');
+    const [contacts, crm] = await Promise.all([
+      prisma.contact.findMany({
+        where: { organizationId, phone: { not: null } },
+        select: { id: true, name: true, phone: true, email: true, tags: true, avatarUrl: true, callConsentStatus: true, callOptedOutAt: true },
+        orderBy: [{ name: { sort: 'asc', nulls: 'last' } }, { createdAt: 'desc' }],
+        take: 5000
+      }),
+      crmSegments.overview(organizationId)
+    ]);
+    // Etapas del CRM (crmSegments) calculadas igual que el tablero; crmTags = otras etiquetas de sus conversaciones.
     res.json({
-      contacts: contacts.map(({ conversations, ...c }) => ({ ...c, avatarUrl: contactAvatarUrlFor(c.avatarUrl), crmTags: Array.from(new Set(conversations.flatMap((cv) => cv.tags))) }))
+      contacts: contacts.map((c) => ({ ...c, avatarUrl: contactAvatarUrlFor(c.avatarUrl), ...crmSegments.presentContact(crm.byContact.get(c.id)) })),
+      segments: crm.segments
     });
   } catch (err) { next(err); }
 });

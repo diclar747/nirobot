@@ -16,4 +16,9 @@ const whatsappQrCompleteSchema = z.object({
   adminName: z.string().trim().min(2).max(100).optional()
 });
 
-module.exports = { loginSchema, changePasswordSchema, whatsappQrCompleteSchema };
+// "Entrar con Google": el navegador manda el id_token (JWT) que entrega Google Identity Services.
+const googleLoginSchema = z.object({
+  credential: z.string().min(1).max(8192)
+});
+
+module.exports = { loginSchema, changePasswordSchema, whatsappQrCompleteSchema, googleLoginSchema };

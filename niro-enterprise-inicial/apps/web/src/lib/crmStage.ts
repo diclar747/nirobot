@@ -15,9 +15,12 @@ const STAGE_TAGS = CRM_STAGES.map((s) => s.tag);
 // A conversation's CRM stage is stored as one of a fixed set of tags in Conversation.tags
 // (agent-assignable, independent of the support-ticket `status` field). Falls back to a
 // status-derived stage for conversations nobody has tagged yet, so the board is never empty.
+// Clientes/Interesados are pure classification, so their tag decides. Abiertas/Pendientes/Cerradas mirror the
+// conversation status, so the STATUS decides: a stale "Cerradas" tag (chat closed, then the client wrote again) must
+// not leave the card in the wrong column. Must match deriveFunnelStage in api/src/lib/crmBoards.js.
 export function deriveStage(conversation: Conversation): CrmStage {
-  const stageTag = conversation.tags.find((t) => STAGE_TAGS.includes(t));
-  if (stageTag) return CRM_STAGES.find((s) => s.tag === stageTag)!.key;
+  if (conversation.tags.includes('Clientes')) return 'clientes';
+  if (conversation.tags.includes('Interesados')) return 'interesados';
   if (conversation.status === 'PENDING') return 'pendientes';
   if (conversation.status === 'RESOLVED' || conversation.status === 'CLOSED') return 'cerradas';
   return 'abiertas';

@@ -15,13 +15,17 @@ async function requireAuth(req, _res, next) {
   }
   if (payload.type !== 'access') return next(new HttpError(401, 'Token inválido'));
 
+  // El mismo pedido puede pasar dos veces por aquí (control de plan + la ruta): la segunda no vuelve a consultar.
+  if (req.auth && req.authToken === token) return next();
+
   let user;
   try {
-    user = await prisma.user.findUnique({ where: { id: payload.sub }, include: { organization: { select: { active: true } } } });
+    user = await require('../lib/authCache').authUser(prisma, payload.sub);
   } catch (error) { return next(error); }
   if (!user?.active || (user.organizationId && !user.organization?.active)) return next(new HttpError(401, 'La cuenta ya no está habilitada'));
   if (user.organizationId !== (payload.organizationId ?? null)) return next(new HttpError(401, 'La sesión cambió de organización'));
   req.auth = { userId: user.id, organizationId: user.organizationId, role: user.role, permissions: effectivePermissions(user), impersonatorId: payload.imp || null };
+  req.authToken = token;
   next();
 }
 

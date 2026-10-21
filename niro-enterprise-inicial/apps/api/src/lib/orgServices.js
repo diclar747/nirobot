@@ -7,14 +7,14 @@ const TTL_MS = 30 * 1000; // se consulta en cada mensaje entrante: caché corta
 const cache = new Map();
 
 function fromOrg(org) {
-  return { whatsapp: org ? org.whatsappEnabled !== false : true, facebook: Boolean(org && org.facebookEnabled) };
+  return { whatsapp: org ? org.whatsappEnabled !== false : true, facebook: Boolean(org && org.facebookEnabled), affiliate: Boolean(org && org.affiliateEnabled) };
 }
 
 async function servicesFor(organizationId) {
-  if (!organizationId) return { whatsapp: true, facebook: false };
+  if (!organizationId) return { whatsapp: true, facebook: false, affiliate: false };
   const hit = cache.get(organizationId);
   if (hit && Date.now() - hit.at < TTL_MS) return hit.services;
-  const org = await prisma.organization.findUnique({ where: { id: organizationId }, select: { whatsappEnabled: true, facebookEnabled: true } });
+  const org = await prisma.organization.findUnique({ where: { id: organizationId }, select: { whatsappEnabled: true, facebookEnabled: true, affiliateEnabled: true } });
   const services = fromOrg(org);
   cache.set(organizationId, { at: Date.now(), services });
   return services;
@@ -27,7 +27,7 @@ function clearServicesCache(organizationId) {
 
 // Rutas de /api/org que un cliente SIN WhatsApp puede usar igual: su cuenta, su equipo, su plan, avisos,
 // Facebook y el estado de la sesión de WhatsApp (la usa para ingresar y para el cierre automático).
-const OPEN_WITHOUT_WHATSAPP = ['/facebook', '/billing', '/push', '/users', '/permissions', '/departments', '/notices', '/presence', '/whatsapp/status', '/whatsapp/logout', '/settings'];
+const OPEN_WITHOUT_WHATSAPP = ['/facebook', '/affiliate', '/media-library', '/billing', '/push', '/users', '/permissions', '/departments', '/notices', '/presence', '/whatsapp/status', '/whatsapp/logout', '/settings', '/profile'];
 
 function whatsappOnlyPath(path) {
   if (path === '/' || path === '') return false; // datos de la organización
