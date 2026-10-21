@@ -640,6 +640,9 @@ export class PgStore {
   constructor(connectionString) {
     this.pool = new Pool({ connectionString, max: 5 });
     this.snapshots = new Map();
+    // Por colección: id → { json, position } de lo último guardado. Permite escribir SOLO las filas que cambiaron
+    // (antes, marcar un aviso como leído reescribía todos los avisos: 307 filas → 2,1 millones de actualizaciones).
+    this.items = new Map();
     this.queue = Promise.resolve();
     this.lastError = null;
     this.lastSavedAt = null;
@@ -661,7 +664,7 @@ export class PgStore {
     for (const [name, spec] of Object.entries(COLLECTIONS)) {
       const { rows } = await this.pool.query(`SELECT data FROM ${spec.table} ORDER BY position, id`);
       result[name] = rows.map((row) => row.data);
-      this.snapshots.set(name, JSON.stringify(result[name]));
+      this.items.set(name, this._index(result[name]));
     }
     const { rows: profileRows } = await this.pool.query("SELECT data FROM fb_profile ORDER BY position LIMIT 1");
     result.profile = profileRows[0]?.data || null;
@@ -672,11 +675,40 @@ export class PgStore {
     return result;
   }
 
+  // Índice de una colección en memoria: id → { json, position } (primer elemento con cada id, como al guardar).
+  _index(list) {
+    const index = new Map();
+    (Array.isArray(list) ? list : []).forEach((item, position) => {
+      if (!item || item.id == null) return;
+      const id = String(item.id);
+      if (!index.has(id)) index.set(id, { json: JSON.stringify(item), position });
+    });
+    return index;
+  }
+
   // Serializa las escrituras: dos persist() simultáneos no se mezclan.
   save(store) {
     const snapshot = {};
-    for (const name of [...Object.keys(COLLECTIONS), "profile", "meta"]) {
-      const value = store[name] ?? (name === "profile" ? null : name === "meta" ? {} : []);
+    for (const name of Object.keys(COLLECTIONS)) {
+      const spec = COLLECTIONS[name];
+      const next = this._index(store[name]);
+      const prev = this.items.get(name);
+      const changed = [];
+      const moved = [];
+      for (const [id, entry] of next) {
+        const old = prev?.get(id);
+        if (!old || old.json !== entry.json) changed.push({ id, entry });
+        else if (old.position !== entry.position) moved.push({ id, position: entry.position });
+      }
+      const removed = prev && !spec.append ? [...prev.keys()].filter((id) => !next.has(id)) : [];
+      // Primera vez (colección sin índice): se escribe completa y se borra lo que no esté en memoria.
+      const full = !prev;
+      if (full || changed.length || moved.length || removed.length) {
+        snapshot[name] = { full, next, changed, moved, removed, value: name === "schedules" ? store[name] : null };
+      }
+    }
+    for (const name of ["profile", "meta"]) {
+      const value = store[name] ?? (name === "profile" ? null : {});
       const json = JSON.stringify(value);
       if (this.snapshots.get(name) !== json) snapshot[name] = { value: JSON.parse(json), json };
     }
@@ -690,17 +722,20 @@ export class PgStore {
     const client = await this.pool.connect();
     try {
       await client.query("BEGIN");
-      for (const [name, { value }] of Object.entries(snapshot)) {
-        if (name === "profile") await this._writeProfile(client, value);
+      for (const [name, entry] of Object.entries(snapshot)) {
+        if (name === "profile") await this._writeProfile(client, entry.value);
         else if (name === "meta") await client.query(
           "INSERT INTO app_meta (key, value, updated_at) VALUES ('meta', $1, now()) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()",
-          [JSON.stringify(value)]
+          [JSON.stringify(entry.value)]
         );
-        else await this._writeCollection(client, name, value);
+        else await this._writeCollection(client, name, entry);
       }
-      if (snapshot.schedules) await this._writeScheduleJobs(client, snapshot.schedules.value);
+      if (snapshot.schedules) await this._writeScheduleJobs(client, JSON.parse(JSON.stringify(snapshot.schedules.value || [])));
       await client.query("COMMIT");
-      for (const [name, { json }] of Object.entries(snapshot)) this.snapshots.set(name, json);
+      for (const [name, entry] of Object.entries(snapshot)) {
+        if (COLLECTIONS[name]) this.items.set(name, entry.next);
+        else this.snapshots.set(name, entry.json);
+      }
       this.lastError = null;
       this.lastSavedAt = new Date().toISOString();
     } catch (error) {
@@ -735,19 +770,23 @@ export class PgStore {
     }
   }
 
-  async _writeCollection(client, name, items) {
+  async _writeCollection(client, name, { full, next, changed, moved, removed }) {
     const spec = COLLECTIONS[name];
-    const valid = (Array.isArray(items) ? items : []).filter((item) => item && item.id != null);
-    const seen = new Set();
-    const rows = [];
-    valid.forEach((item, position) => {
-      const id = String(item.id);
-      if (seen.has(id)) return;
-      seen.add(id);
-      rows.push({ id, ...spec.row(item), data: item, position });
+    const rows = (full ? [...next].map(([id, entry]) => ({ id, entry })) : changed).map(({ id, entry }) => {
+      const item = JSON.parse(entry.json);
+      return { id, ...spec.row(item), data: item, position: entry.position };
     });
-    await this._upsert(client, spec.table, spec.columns, rows);
-    if (!spec.append) await client.query(`DELETE FROM ${spec.table} WHERE NOT (id = ANY($1::text[]))`, [[...seen]]);
+    if (rows.length) await this._upsert(client, spec.table, spec.columns, rows);
+    // Solo cambió el orden (ej. llegó un aviso nuevo arriba): se actualiza la posición, sin reescribir los datos.
+    for (let index = 0; index < moved.length; index += CHUNK) {
+      await client.query(
+        `UPDATE ${spec.table} AS t SET position = x.position FROM jsonb_to_recordset($1::jsonb) AS x(id text, position int) WHERE t.id = x.id AND t.position IS DISTINCT FROM x.position`,
+        [JSON.stringify(moved.slice(index, index + CHUNK))]
+      );
+    }
+    if (spec.append) return;
+    if (full) await client.query(`DELETE FROM ${spec.table} WHERE NOT (id = ANY($1::text[]))`, [[...next.keys()]]);
+    else if (removed.length) await client.query(`DELETE FROM ${spec.table} WHERE id = ANY($1::text[])`, [removed]);
   }
 
   async _writeScheduleJobs(client, schedules) {
@@ -777,6 +816,7 @@ export class PgStore {
     const tables = ["schedule_jobs", ...Object.values(COLLECTIONS).map((spec) => spec.table), "fb_profile", "app_meta"];
     await this.pool.query(`TRUNCATE ${[...new Set(tables)].join(", ")}`);
     this.snapshots.clear();
+    this.items.clear();
   }
 
   async stats() {

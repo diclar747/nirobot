@@ -258,3 +258,22 @@ test("al actualizarse la lista de chats el CRM toma el nombre corregido, sin pis
   assert.equal(crm.syncChatNames([{ id: "111", name: "Adán Morínigo" }]), 0);
   assert.equal(store.crmContacts[0].name, "Adán (proveedor)");
 });
+
+test("la tarjeta que nace de un comentario queda etiquetada para el seguimiento, sin pisar las etiquetas puestas a mano", async () => {
+  const { store, crm } = setup();
+  await crm.saveBoard({ name: "Ventas" });
+  const base = {
+    id: "i-tags", dedupeKey: "facebook_notification:tags1", channel: "comment", category: "price",
+    person: { name: "María González" }, text: "¿Cuánto cuesta el plan?", url: "https://www.facebook.com/p9?comment_id=1",
+    post: { text: "Niro: atendé por WhatsApp", url: "https://www.facebook.com/p9" }, account: { name: "Niro" },
+    lead: { is_lead: true, phone: "0981 123 456", interest: "Plan mensual" },
+  };
+  await crm.onInteraction({ ...base, status: "pending" });
+  const card = store.crmOpportunities[0];
+  assert.deepEqual(card.tags, ["Comentario en Facebook", "Consulta de precio", "Prospecto IA"]);
+  // Una etiqueta puesta a mano se conserva; cuando la IA responde y deriva, se suman las del resultado.
+  card.tags.push("Llamar el lunes");
+  await crm.onInteraction({ ...base, status: "sent", finalReply: "¡Hola María! Te escribimos por privado.", assignment: { reason: "Pide precio" } });
+  assert.deepEqual(store.crmOpportunities[0].tags, ["Comentario en Facebook", "Consulta de precio", "Prospecto IA", "Llamar el lunes", "Respondido por IA", "Derivado a un agente"]);
+  assert.equal(store.crmOpportunities.length, 1);
+});

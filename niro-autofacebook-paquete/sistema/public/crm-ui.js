@@ -217,7 +217,7 @@ export function installCrm(ctx) {
     const overdue = task && Date.parse(task.dueAt) <= Date.now();
     const name = contact.name || card.title;
     return `<article class="crm-card prio-${esc(card.priority || "normal")} ${card.status !== "open" ? "closed" : ""}" draggable="true" tabindex="0" data-crm-card="${esc(card.id)}" data-action="crm-open" data-id="${esc(card.id)}" aria-label="${esc(name)}">
-      <div class="crm-card-head">${avatar(name, { size: "sm", seed: contact.id || card.id, image: contact.avatarUrl })}<div class="grow"><strong>${esc(name)}</strong><small>${icon(CHANNEL_ICONS[channel] || "globe", "xs")} ${esc(channelLabel(channel))}</small></div>${card.priority === "high" ? '<span class="tag red">Alta</span>' : ""}</div>
+      <div class="crm-card-head">${avatar(name, { size: "sm", seed: contact.id || card.id, image: contact.avatarUrl })}<div class="grow"><strong>${esc(name)}</strong><small>${icon(CHANNEL_ICONS[channel] || "globe", "xs")} ${esc(channelLabel(channel))}</small></div>${card.priority === "high" ? '<span class="tag red">Alta</span>' : ""}${card.leadScore ? `<span class="tag ${card.leadScore >= 70 ? "red" : card.leadScore >= 40 ? "orange" : "violet"}" title="Interés de compra estimado por la IA (0–100)">Interés ${card.leadScore}</span>` : ""}</div>
       ${card.title && card.title !== name ? `<p class="crm-card-title">${esc(card.title)}</p>` : ""}
       ${origin ? `<p class="crm-card-origin">${icon("layers", "xs")} <span>${esc(origin)}</span></p>` : ""}
       ${card.lastMessage?.text ? `<p class="crm-card-msg">${card.lastMessage.direction === "out" ? "<b>Vos:</b> " : ""}${esc(card.lastMessage.text)} <span class="time">${timeAgo(card.lastMessage.at)}</span></p>` : ""}

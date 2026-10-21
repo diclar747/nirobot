@@ -6,7 +6,7 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
-COPY supervisor.mjs server.mjs db.mjs db-import.mjs ai-replies.mjs crm.mjs groups-explorer.mjs instagram.mjs ./
+COPY supervisor.mjs server.mjs db.mjs db-import.mjs ai-replies.mjs crm.mjs groups-explorer.mjs instagram.mjs schedule-retry.mjs navigation.mjs ./
 COPY public ./public
 
 RUN mkdir -p data/images data/uploads data/browser-profile

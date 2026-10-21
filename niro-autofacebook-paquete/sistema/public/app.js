@@ -1,15 +1,18 @@
 // Niro — panel local. SPA sin dependencias: router por hash, vistas renderizadas
 // como HTML y eventos delegados por data-action.
-import { installExplorer } from "./explorer-ui.js?v=0.9.15";
-import { installCrm } from "./crm-ui.js?v=0.9.15";
-import { installAppearance } from "./appearance.js?v=0.9.15";
-import { createDialogs } from "./dialogs.js?v=0.9.15";
-import { createRemoteView } from "./remote-view.js?v=0.9.15";
+import { installExplorer } from "./explorer-ui.js?v=0.9.28";
+import { installCrm } from "./crm-ui.js?v=0.9.21";
+import { installAppearance } from "./appearance.js?v=0.9.21";
+import { createDialogs } from "./dialogs.js?v=0.9.21";
+import { createRemoteView } from "./remote-view.js?v=0.9.32";
+import { createSessionImport } from "./session-import.js?v=0.9.32";
 
 // Prefijo cuando el panel vive bajo una ruta del sitio principal (ej. /facebook); "" si tiene dominio propio.
 const BASE = window.NIRO_BASE || "";
 // Servidor sin pantalla: Facebook se maneja desde una ventana remota dentro del panel.
-const remoteView = createRemoteView({ base: BASE, toast: (...args) => toast(...args), refresh: (...args) => refresh(...args) });
+// "Conectar con mi sesión": la persona pega las cookies que exportó de Facebook en SU navegador (sin captcha).
+const sessionImport = createSessionImport({ base: BASE, toast: (...args) => toast(...args), onConnected: () => refresh({ soft: false }).catch(() => {}) });
+const remoteView = createRemoteView({ base: BASE, toast: (...args) => toast(...args), refresh: (...args) => refresh(...args), onSessionImport: () => sessionImport.open() });
 const $ = (selector, root = document) => root.querySelector(selector);
 // Diálogos propios (en lugar de alert/confirm/prompt del navegador).
 const dialogs = createDialogs({ icon: (name, size) => icon(name, size) });
@@ -171,7 +174,6 @@ const state = {
   chatSearch: "",
   chatMessages: new Map(),
   groupSearch: "",
-  groupLimit: 60,
   selectedGroupIds: new Set(),
   pageSearch: "",
   selectedPageIds: new Set(),
@@ -182,7 +184,7 @@ const state = {
   busy: 0,
   loaded: false,
   composer: {
-    destination: storage.get("niro-destination", "profile"),
+    destination: (() => { const saved = storage.get("niro-destination", "profile"); return saved === "whatsapp" ? "groups" : saved; })(),
     text: storage.get("niro-composer-text", ""),
     media: [],
     groupIds: new Set(),
@@ -192,9 +194,16 @@ const state = {
     targetSearch: "",
     mode: "now",
     spacing: 60,
+    // Ritmo moderado para publicar en grupos (goteo: cap por día + franja horaria, para que Facebook no limite).
+    paceMode: "equilibrado",
+    perDay: 15,
+    fromHour: 8,
+    toHour: 21,
     auto: storage.get("niro-schedule-auto", true),
     ai: { mode: "inherit", campaign: "", fields: {}, replyMode: "inherit" },
     instagram: { ids: new Set(), format: "post", caption: "" },
+    // Estado y grupos de WhatsApp: se publican por la conexión de WhatsApp que la organización ya tiene en Niro.
+    whatsapp: { status: false, groupIds: new Set() },
     rows: [],
   },
 };
@@ -266,26 +275,36 @@ function toast(message, { error = false, title = null, avatarHtml = null, timeou
 }
 
 /* ------------------------------------------------------------------ Datos */
-async function loadAll() {
-  const [status, events, drafts, groups, pages, profile, chats, schedules, publications, posts, dashboard, sync] = await Promise.all([
-    request("/api/status"), request("/api/events?limit=500"), request("/api/drafts"), request("/api/groups"), request("/api/pages"),
-    request("/api/profile"), request("/api/chats"), request("/api/schedules"), request("/api/publications?limit=1000"), request("/api/posts"), request("/api/dashboard"), request("/api/sync/state"),
-  ]);
-  state.status = status;
-  state.events = events.events || [];
-  state.drafts = drafts.drafts || [];
-  state.groups = groups.groups || [];
-  state.pages = pages.pages || [];
-  state.profile = profile.profile || status.profile || null;
-  state.chats = chats.chats || [];
-  state.schedules = schedules.schedules || [];
-  state.publications = publications.publications || [];
-  state.posts = posts.posts || [];
-  state.dashboard = dashboard;
-  state.sync = sync;
-  try { state.instagram = (await request("/api/instagram/accounts")).accounts || []; } catch { state.instagram = state.instagram || []; }
-  if (!state.ai.prompts.length) request("/api/ai/state").then((aiState) => { state.ai.prompts = aiState.prompts; if (!state.ai.settings) state.ai.settings = null; }).catch(() => {});
+// Cada parte del panel se pide por separado. Al entrar se cargan todas; después, cuando algo cambia, solo las que
+// ese cambio toca (un aviso nuevo no obliga a bajar de nuevo los 1.400 grupos). Además el servidor contesta "sin
+// cambios" cuando una lista sigue igual, así que tampoco se vuelve a descargar.
+const LOADERS = {
+  status: async () => { state.status = await request("/api/status"); if (!state.profile && state.status.profile) state.profile = state.status.profile; },
+  events: async () => { state.events = (await request("/api/events?limit=500")).events || []; },
+  drafts: async () => { state.drafts = (await request("/api/drafts")).drafts || []; },
+  groups: async () => { state.groups = (await request("/api/groups")).groups || []; },
+  pages: async () => { state.pages = (await request("/api/pages")).pages || []; },
+  profile: async () => { state.profile = (await request("/api/profile")).profile || state.status?.profile || null; },
+  chats: async () => { state.chats = (await request("/api/chats")).chats || []; },
+  schedules: async () => { state.schedules = (await request("/api/schedules")).schedules || []; },
+  publications: async () => { state.publications = (await request("/api/publications?limit=1000")).publications || []; },
+  posts: async () => { state.posts = (await request("/api/posts")).posts || []; },
+  dashboard: async () => { state.dashboard = await request("/api/dashboard"); },
+  sync: async () => { state.sync = await request("/api/sync/state"); },
+  instagram: async () => { try { state.instagram = (await request("/api/instagram/accounts")).accounts || []; } catch { state.instagram = state.instagram || []; } },
+  whatsapp: async () => { try { state.whatsapp = await request("/api/whatsapp/state"); } catch { state.whatsapp = state.whatsapp || { enabled: false, connected: false, groups: [] }; } },
+};
+// Lo que puede cambiar solo, sin que la persona toque nada: es lo que se revisa cada minuto.
+const LIVE_PARTS = ["status", "events", "drafts", "chats", "schedules", "dashboard"];
+
+async function loadAll(parts = null) {
+  // status va primero: el perfil y otras partes lo usan de respaldo.
+  const wanted = parts && state.loaded ? [...new Set(parts)] : Object.keys(LOADERS);
+  if (wanted.includes("status")) await LOADERS.status();
+  await Promise.all(wanted.filter((part) => part !== "status").map((part) => LOADERS[part]()));
   state.loaded = true;
+  // Ajustes e instrucciones de la IA: los usan Notificaciones, Messenger y Crear publicación, no solo su pantalla.
+  if (!state.ai.settings && !state.ai.loading) { state.ai.loading = true; loadAi().catch(() => {}).finally(() => { state.ai.loading = false; }); }
   if (state.selectedEventId && !getEvent(state.selectedEventId)) state.selectedEventId = null;
   const validGroups = new Set(state.groups.map((group) => group.id));
   const validPages = new Set(state.pages.map((page) => page.id));
@@ -293,16 +312,72 @@ async function loadAll() {
   for (const id of state.composer.pageIds) if (!validPages.has(id)) state.composer.pageIds.delete(id);
 }
 
-async function refresh({ soft = true } = {}) {
-  await loadAll();
+async function refresh({ soft = true, parts = null } = {}) {
+  await loadAll(parts);
   renderChrome();
   renderView({ soft });
 }
 
+// Varios cambios seguidos se juntan en una sola recarga, con la unión de las partes pedidas (null = todas).
 let refreshTimer = null;
-function scheduleRefresh(delay = 700) {
+let refreshParts = new Set();
+let refreshEverything = false;
+function scheduleRefresh(delay = 700, parts = null) {
+  if (parts) parts.forEach((part) => refreshParts.add(part)); else refreshEverything = true;
   clearTimeout(refreshTimer);
-  refreshTimer = setTimeout(() => refresh().catch(() => {}), delay);
+  refreshTimer = setTimeout(() => {
+    const wanted = refreshEverything ? null : [...refreshParts];
+    refreshParts = new Set();
+    refreshEverything = false;
+    refresh({ parts: wanted }).catch(() => {});
+  }, delay);
+}
+
+/* ------------------------------------------------------------------ Paginación
+   Toda lista larga se muestra por páginas: el navegador dibuja solo lo que se ve y el panel responde rápido aunque
+   haya miles de grupos, avisos o publicaciones. */
+state.pagers = {};
+function pagerOf(key, size = 25) {
+  return state.pagers[key] || (state.pagers[key] = { page: 1, size, baseSize: size, onChange: null });
+}
+function pageInfo(key, total, size = 25) {
+  const pager = pagerOf(key, size);
+  const pages = Math.max(1, Math.ceil(total / pager.size));
+  pager.page = Math.max(1, Math.min(pages, pager.page));
+  const start = (pager.page - 1) * pager.size;
+  return { key, page: pager.page, pages, total, size: pager.size, baseSize: pager.baseSize, start, from: total ? start + 1 : 0, to: Math.min(total, start + pager.size) };
+}
+// Lista completa en el navegador: devuelve la página que toca.
+function pageSlice(key, list, size = 25) {
+  const info = pageInfo(key, list.length, size);
+  return { ...info, items: list.slice(info.start, info.start + info.size) };
+}
+function resetPager(key) { if (state.pagers[key]) state.pagers[key].page = 1; }
+function pagerHtml(info, noun = "") {
+  const sizes = [info.baseSize, info.baseSize * 2, info.baseSize * 4];
+  if (info.total <= sizes[0]) return "";
+  const { key, page, pages } = info;
+  const button = (target, label, { disabled = false, current = false, title = "" } = {}) => `<button class="pager-num ${current ? "active" : ""}" data-action="page" data-pager="${esc(key)}" data-page="${target}" ${disabled ? "disabled" : ""} ${current ? 'aria-current="page"' : ""} ${title ? `aria-label="${title}" title="${title}"` : ""}>${label}</button>`;
+  const numbers = [...new Set([1, page - 1, page, page + 1, pages])].filter((n) => n >= 1 && n <= pages).sort((a, b) => a - b);
+  let middle = "";
+  let previous = 0;
+  for (const n of numbers) {
+    if (n - previous > 1) middle += '<span class="pager-gap">…</span>';
+    middle += button(n, n, { current: n === page });
+    previous = n;
+  }
+  return `<nav class="pager-nav" aria-label="Páginas"><span class="pager-info">${info.from}–${info.to} de ${info.total.toLocaleString("es")}${noun ? ` ${esc(noun)}` : ""}</span>
+    <span class="pager-buttons">${button(page - 1, "‹", { disabled: page <= 1, title: "Página anterior" })}${middle}${button(page + 1, "›", { disabled: page >= pages, title: "Página siguiente" })}</span>
+    <label class="pager-size">Por página <select data-pager-size="${esc(key)}">${sizes.map((size) => `<option value="${size}" ${size === info.size ? "selected" : ""}>${size}</option>`).join("")}</select></label></nav>`;
+}
+function changePage(key, patch) {
+  const pager = state.pagers[key];
+  if (!pager) return;
+  Object.assign(pager, patch);
+  if (pager.onChange) pager.onChange(); else renderView();
+  // La lista arranca desde arriba en la página nueva.
+  const top = document.querySelector(`[data-pager-top="${CSS.escape(key)}"]`);
+  if (top) { if (top.scrollHeight > top.clientHeight + 4) top.scrollTop = 0; else if (top.getBoundingClientRect().top < 0) top.scrollIntoView({ block: "start" }); }
 }
 
 function getEvent(id = state.selectedEventId) { return state.events.find((event) => event.id === id) || null; }
@@ -446,6 +521,8 @@ function onRoute() {
   renderView({ soft: false });
   updateSyncViews();
   if (changed) window.scrollTo({ top: 0 });
+  // La bandeja de la IA se pide al entrar a su pantalla (las otras pantallas solo usan sus ajustes).
+  if (changed && name === "respuestas" && state.ai.settings) loadAi().catch((error) => toast(error.message, { error: true }));
 }
 
 function isTyping() {
@@ -477,6 +554,7 @@ function renderRightRail() {
   const upcoming = pendingJobs().slice(0, 5);
   const contacts = state.chats.slice(0, 12);
   $("#right-rail").innerHTML = `
+    ${connectionsCard({ compact: true })}
     <section class="card">
       <div class="card-head"><h3>Automatizaciones</h3>${status.bulkRunning ? '<span class="tag orange">Publicando…</span>' : ""}</div>
       <div class="card-body" style="padding-top:4px">
@@ -608,7 +686,7 @@ function kindBreakdown(kinds) {
 
 function publicationRow(publication) {
   const target = publication.target || {};
-  const statusTag = publication.status === "published" ? '<span class="tag green">Publicada</span>' : '<span class="tag red">Falló</span>';
+  const statusTag = publication.status === "published" ? '<span class="tag green">Publicada</span>' : publication.status === "pending_review" ? '<span class="tag orange">Pendiente de aprobación</span>' : '<span class="tag red">Falló</span>';
   return `<div class="row">${targetAvatar(target)}<span class="grow"><span class="title">${esc(cleanGroupName(target.name || "Destino"))}</span><span class="sub">${esc(publication.text || "")}</span><span class="sub">${esc(originLabel(publication.origin))} · ${timeAgo(publication.createdAt)}${publication.error ? ` · ${esc(publication.error)}` : ""}</span></span>${statusTag}</div>`;
 }
 
@@ -617,7 +695,7 @@ function originLabel(origin) {
 }
 
 function targetAvatar(target, size = "sm") {
-  const map = { profile: ["home", "solid-violet"], story: ["sparkles", "solid-pink"], group: ["users", "solid-blue"], page: ["flag", "solid-orange"], instagram: ["image", "solid-pink"] };
+  const map = { profile: ["home", "solid-violet"], story: ["sparkles", "solid-pink"], group: ["users", "solid-blue"], page: ["flag", "solid-orange"], instagram: ["image", "solid-pink"], wa_status: ["sparkles", "solid-green"], wa_group: ["message", "solid-green"] };
   const [iconName, toneClass] = map[target?.type] || ["globe", "solid-gray"];
   return `<span class="avatar ${size} ${toneClass}">${icon(iconName, "sm")}</span>`;
 }
@@ -629,9 +707,162 @@ function notifItem(event, { compact = false } = {}) {
   const name = eventSender(event);
   return `<button class="notif ${unread ? "unread" : ""} ${event.id === state.selectedEventId && !compact ? "selected" : ""}" data-action="select-event" data-event="${esc(event.id)}">
     ${avatar(name, { size: "lg", seed: name, image: eventImage(event) })}<span class="badge-ic ${meta.tone}">${icon(meta.icon)}</span>
-    <span class="body"><span class="txt">${esc((event.text || "").slice(0, 220))}</span><span class="when">${timeAgo(event.firstSeenAt)} · ${esc(meta.label)}</span></span>
+    <span class="body"><span class="txt">${esc((event.text || "").slice(0, 220))}</span>${detailPreview(event)}<span class="when">${timeAgo(event.firstSeenAt)} · ${esc(meta.label)}${aiBadge(event.ai)}</span></span>
     ${unread ? '<span class="unread-dot"></span>' : ""}
   </button>`;
+}
+
+// Qué hizo la IA con un aviso o un chat, en una palabra.
+const AI_BADGES = { sent: ["IA respondió", "green"], pending: ["IA: para aprobar", "orange"], approved: ["IA: enviando", "blue"], sending: ["IA: enviando", "blue"], queued: ["IA: en cola", ""], processing: ["IA: redactando", "blue"], error: ["IA: falló", "red"], derived: ["IA: derivada", "violet"] };
+function aiBadge(ai) {
+  const badge = ai && AI_BADGES[ai.status];
+  return badge ? ` <span class="tag ai-badge ${badge[1]}">${icon("sparkles", "xs")} ${badge[0]}</span>` : "";
+}
+
+// Tira "Responder con IA" de una pantalla: Notificaciones (comentarios) y Messenger (mensajes). Prende o apaga ese
+// canal, elige si responde sola o deja para aprobar, y abre las instrucciones (prompt) del canal.
+const AI_STRIPS = {
+  comments: { channel: "comment", title: "Responder comentarios con IA", what: "los comentarios en tus publicaciones", hint: "Ej.: Respondé breve y amable. Si preguntan el precio, invitá a escribir por privado…" },
+  messenger: { channel: "messenger", title: "Responder Messenger con IA", what: "los mensajes de Messenger", hint: "Ej.: Saludá por el nombre, respondé la consulta y pedí el número de WhatsApp para pasarle el presupuesto…" },
+};
+function channelPrompt(channel) { return (state.ai.prompts || []).find((item) => item.scope === "channel" && item.scopeId === channel) || null; }
+function aiStrip(key) {
+  const strip = AI_STRIPS[key];
+  const ai = state.status?.ai || {};
+  const on = Boolean(ai.enabled && ai.channels?.[key]);
+  const prompt = channelPrompt(strip.channel);
+  const ownMode = prompt?.mode && prompt.mode !== "inherit" ? prompt.mode : "inherit";
+  const effective = ownMode === "inherit" ? ai.mode : ownMode;
+  const stopped = on && ai.emergencyStop;
+  const describe = { automatic: "Responde sola, al instante.", supervised: "Redacta la respuesta y espera que la apruebes.", notify: "Solo avisa: no redacta ni responde.", off: "Apagada para este canal." }[effective] || "";
+  const warnings = [];
+  if (on && state.status?.monitor && !state.status.monitor.enabled) warnings.push(`El monitoreo de avisos está apagado: sin él no llegan ${key === "messenger" ? "mensajes" : "comentarios"} nuevos. <button class="link-btn" data-action="toggle-monitor">Prenderlo</button>`);
+  if (on && !(prompt?.fields?.instructions || "").trim() && !(state.ai.prompts || []).some((item) => item.scope === "general")) warnings.push("Todavía no hay instrucciones: la IA responde solo con el texto de la publicación o del chat. Cargalas con el botón «Instrucciones».");
+  const open = state.aiStripOpen === key;
+  return `<section class="card card-pad ai-strip ${on ? "on" : ""}">
+    <div class="ai-strip-row"><span class="kpi-icon bg-violet">${icon("sparkles")}</span>
+      <div class="grow"><strong>${strip.title}</strong><small>${on ? (stopped ? "Parada de emergencia activa: redacta pero no envía nada sola." : esc(describe)) : `Apagado: ${strip.what} los respondés vos.`}</small></div>
+      <label class="ai-strip-mode"><span>Modo</span><select data-ai-channel-mode="${strip.channel}" ${on ? "" : "disabled"} aria-label="Modo de la IA en este canal">
+        <option value="inherit" ${ownMode === "inherit" ? "selected" : ""}>Como el general (${esc(AI_MODE_LABELS[ai.mode] || "Supervisado")})</option>
+        ${["automatic", "supervised", "notify"].map((mode) => `<option value="${mode}" ${ownMode === mode ? "selected" : ""}>${AI_MODE_LABELS[mode]}</option>`).join("")}</select></label>
+      <button class="btn ${open ? "primary" : "soft"} sm" data-action="ai-strip-open" data-strip="${key}" aria-expanded="${open}">${icon("file", "sm")} Instrucciones</button>
+      <button class="switch ${on ? "on" : ""}" data-action="ai-channel-toggle" data-channel="${key}" aria-pressed="${on}" aria-label="${strip.title}"></button></div>
+    ${warnings.map((text) => `<div class="ev-note ai-strip-warn">${icon("alert", "xs")} <span>${text}</span></div>`).join("")}
+    ${open ? `<div class="ai-strip-editor">
+        <p class="ev-hint">Estas instrucciones valen solo para ${strip.what}. Se suman a las generales de <a href="#/respuestas" data-action="ai-go-prompts">Respuestas IA → Instrucciones</a>.</p>
+        ${promptForm(prompt, { scope: "channel", scopeId: strip.channel, scopeName: CHANNEL_LABELS[strip.channel], hint: strip.hint, compact: true })}
+      </div>` : ""}
+  </section>`;
+}
+
+// Respuesta de la IA para un aviso (comentario o mención): qué redactó, en qué quedó y los botones para decidir.
+function eventAiBlock(event) {
+  const ai = event.ai;
+  if (!ai) return "";
+  const [label, tone] = AI_STATUS_META[ai.status] || [ai.status, ""];
+  const sent = ai.status === "sent";
+  const editable = ["pending", "error", "notified", "derived", "ignored"].includes(ai.status);
+  const working = ["queued", "processing", "approved", "sending"].includes(ai.status);
+  return `<div class="draft-box ai-event" style="margin-top:14px"><div class="ai-event-head"><strong>${icon("sparkles", "sm")} Respuesta de la IA</strong><span class="tag ${tone}">${esc(label)}</span></div>
+    ${sent ? `<p class="ai-sent">${esc(ai.reply || "")}</p><small class="sub">Enviada ${timeAgo(ai.sentAt)}${ai.voice ? ` como ${esc(ai.voice)}` : ""}.</small>`
+      : working ? `<p class="ev-hint"><span class="spin-sm"></span> ${ai.status === "queued" ? "En cola: la IA la toma en unos segundos." : ai.status === "processing" ? "Leyendo el comentario y redactando…" : "Enviando la respuesta a Facebook…"}</p>${ai.reply ? `<p class="ai-sent">${esc(ai.reply)}</p>` : ""}`
+      : `<textarea data-ai-reply="${esc(ai.id)}" maxlength="2000" placeholder="Escribí la respuesta…">${esc(ai.reply || "")}</textarea>`}
+    ${ai.error ? `<div class="ev-note error">${esc(ai.error)}</div>` : ""}${ai.reason && !sent ? `<div class="ev-note">${esc(ai.reason)}</div>` : ""}
+    ${editable ? `<div class="actions" style="margin-top:8px"><button class="btn primary sm" data-action="ai-act" data-op="approve" data-id="${esc(ai.id)}">${icon("send", "sm")} Aprobar y enviar</button><button class="btn ghost sm" data-action="ai-act" data-op="regenerate" data-id="${esc(ai.id)}">${icon("refresh", "sm")} Redactar otra</button>${ai.status !== "ignored" ? `<button class="btn ghost sm" data-action="ai-act" data-op="ignore" data-id="${esc(ai.id)}">${icon("x", "sm")} Descartar</button>` : ""}</div>` : ""}
+  </div>`;
+}
+
+// Una línea con lo que dijo la persona o con qué reaccionó (sale del detalle leído en Facebook).
+function detailPreview(event) {
+  const d = event.detail;
+  if (!d) return "";
+  if (d.reaction) return `<span class="notif-quote">${esc(d.reaction.emoji)} ${esc(d.reaction.label)}</span>`;
+  if (d.text) return `<span class="notif-quote">“${esc(d.text.slice(0, 120))}”</span>`;
+  if (d.media?.length) return `<span class="notif-quote">${d.media[0].type === "sticker" ? "Sticker" : d.media[0].type === "gif" ? "GIF" : "Foto"}</span>`;
+  return "";
+}
+
+// Bloque "Qué pasó": comentario completo (con emojis, sticker o foto), reacción y publicación.
+function eventDetailBlock(event) {
+  if (isChatEvent(event)) return "";
+  const d = event.detail;
+  const kindOk = ["comment", "mention", "reaction", "share"].includes(event.kind);
+  if (!kindOk && !d) return "";
+  const refresh = event.url ? `<button class="btn ghost xs" data-action="event-detail" data-event="${esc(event.id)}" title="Volver a leer en Facebook">${icon("refresh", "xs")} Actualizar</button>` : "";
+  if (!d || d.status === "pending") {
+    return `<div class="ev-detail loading"><span class="spin-sm"></span><span>Leyendo en Facebook qué escribió la persona…</span>${refresh}</div>`;
+  }
+  const who = d.author ? `<b>${esc(d.author)}</b>${d.others ? ` y ${d.others} persona${d.others === 1 ? "" : "s"} más` : ""}` : "La persona";
+  const parts = [];
+  if (d.reaction) {
+    parts.push(`<div class="ev-reaction"><span class="ev-emoji" aria-hidden="true">${esc(d.reaction.emoji)}</span><div>${who} reaccionó con <b>${esc(d.reaction.label)}</b></div></div>`);
+  }
+  if (d.text || d.media?.length) {
+    const verb = event.kind === "mention" ? "te mencionó y escribió" : event.kind === "share" ? "compartió y escribió" : "comentó";
+    parts.push(`<div class="ev-comment">${d.avatar ? `<img class="ev-avatar" src="${esc(d.avatar)}" alt="" />` : avatar(d.author || "?", { size: "sm" })}<div class="ev-bubble"><span class="ev-who">${who} ${verb}:</span>${d.text ? `<div class="ev-text">${esc(d.text)}</div>` : ""}${(d.media || []).map((m) => m.url ? `<img class="ev-media ${esc(m.type)}" src="${esc(m.url)}" alt="${esc(m.alt || m.type)}" loading="lazy" />` : `<span class="tag">${m.type === "gif" ? "GIF / video" : m.type === "sticker" ? "Sticker" : "Imagen"}</span>`).join("")}</div></div>`);
+  } else if (d.status === "not_found" && !d.reaction) {
+    parts.push(`<div class="ev-note">No encontré el comentario en la publicación: puede que lo hayan borrado o que Facebook lo oculte. Abrí el hilo original para verlo.</div>`);
+  } else if (d.status === "error" && !d.reaction) {
+    parts.push(`<div class="ev-note error">No pude leer el comentario: ${esc(d.error || "error desconocido")}.</div>`);
+  }
+  const postText = d.post?.text || d.postSnippet;
+  const isComment = d.quoteIsComment || /a tu comentario|to your comment/i.test(event.text || "");
+  if (postText) parts.push(`<div class="ev-post"><span>${isComment && !d.post?.text ? "En tu comentario" : `En la publicación${d.post?.owner ? ` de ${esc(d.post.owner)}` : ""}`}:</span><p>${esc(postText.slice(0, 400))}${postText.length > 400 ? "…" : ""}</p></div>`);
+  if (d.thread?.length > 1) parts.push(`<details class="ev-thread"><summary>Ver la conversación (${d.thread.length})</summary>${d.thread.map((c) => `<div><b>${esc(c.author || "")}</b> ${esc(c.text || "")}</div>`).join("")}</details>`);
+  return `<div class="ev-detail"><div class="ev-detail-head"><strong>Qué pasó</strong>${refresh}</div>${parts.join("") || '<div class="ev-note">Facebook no dio más detalle de este aviso.</div>'}</div>`;
+}
+
+// Avisos que son chats (Messenger y mensajes de compradores de Marketplace): se ven y se responden como chat.
+function isChatEvent(event) {
+  return event?.source === "messenger" || /facebook\.com\/messages\/|messenger\.com\//.test(String(event?.url || ""));
+}
+const replyDrafts = new Map();
+const replyMedia = new Map();
+
+function replyBubble(reply) {
+  const media = (reply.media || []).map((m) => `<span class="tag">${icon(m.mimeType?.startsWith("video/") ? "image" : "image", "xs")} ${esc(m.name || "adjunto")}</span>`).join(" ");
+  return `<div class="bubble me">${reply.text ? esc(reply.text) : ""}${media ? `<div class="bubble-media">${media}</div>` : ""}<small>Enviado desde Niro · ${timeAgo(reply.at)}</small></div>`;
+}
+
+// Conversación de un chat: lo que se leyó en Messenger + lo que respondiste desde Niro.
+function eventChatBlock(event) {
+  const d = event.detail;
+  if (!d || d.status === "pending") return `<div class="ev-detail loading"><span class="spin-sm"></span><span>Cargando la conversación de Messenger…</span></div>`;
+  const rows = d.chat || [];
+  const mine = (event.replies || []).filter((reply) => !rows.some((m) => m.fromMe && reply.text && m.text === reply.text));
+  const bubbles = rows.map((m) => `<div class="bubble ${m.fromMe ? "me" : ""}">${!m.fromMe && m.sender ? `<b class="bubble-who">${esc(m.sender)}</b>` : ""}${esc(m.text)}<small>${esc(m.timestamp || "")}</small></div>`).join("") + mine.map(replyBubble).join("");
+  const note = d.status === "error" ? `<div class="ev-note error">No pude leer el chat: ${esc(d.error || "error")}</div>` : "";
+  return `<div class="ev-detail"><div class="ev-detail-head"><strong>Conversación</strong><button class="btn ghost xs" data-action="event-detail" data-event="${esc(event.id)}">${icon("refresh", "xs")} Actualizar</button></div>${note}<div class="conv-body ev-chat" id="ev-chat">${bubbles || '<div class="ev-note">Todavía no hay mensajes para mostrar.</div>'}</div></div>`;
+}
+
+// Tus respuestas a un comentario, debajo del comentario (como en Facebook).
+function eventRepliesBlock(event) {
+  if (isChatEvent(event) || !(event.replies || []).length) return "";
+  return `<div class="ev-detail"><div class="ev-detail-head"><strong>Tus respuestas</strong></div><div class="conv-body ev-chat">${event.replies.map(replyBubble).join("")}</div></div>`;
+}
+
+// Cuadro para responder: emojis, fotos/videos y envío directo (sin ventana de confirmación).
+function replyComposer(event) {
+  const chat = isChatEvent(event);
+  const media = replyMedia.get(event.id) || [];
+  const chips = media.map((item) => `<div class="media-tile" title="${esc(item.name)}">${isImage(item) ? `<img src="${mediaUrl(item)}" alt="" />` : isVideo(item) ? `<video src="${mediaUrl(item)}" muted></video>` : `<div class="file-face">${icon("file")}<span>${esc(item.name)}</span></div>`}<button class="remove" data-action="remove-reply-media" data-event="${esc(event.id)}" data-media="${esc(item.id)}" aria-label="Quitar ${esc(item.name)}">${icon("x", "xs")}</button></div>`).join("");
+  return `<div class="reply">
+    <div style="display:flex;justify-content:space-between;gap:10px;margin-bottom:8px;flex-wrap:wrap"><strong>${chat ? "Responder por Messenger" : "Responder al comentario"}</strong><span style="color:var(--muted);font-size:12px">Enter envía · Shift+Enter nueva línea</span></div>
+    ${chips ? `<div class="media-grid reply-media">${chips}</div>` : ""}
+    <textarea id="reply-text" data-reply-event="${esc(event.id)}" maxlength="2000" placeholder="${chat ? "Escribí un mensaje…" : "Escribí tu respuesta…"}">${esc(replyDrafts.get(event.id) || "")}</textarea>
+    <div class="foot"><div class="tools"><button class="tool emoji" title="Emoji" data-action="emoji" data-target="#reply-text">${icon("smile")}</button><button class="tool photo" title="Foto o video" data-action="attach" data-target="reply" data-event="${esc(event.id)}">${icon("image")}</button></div><button class="btn primary sm" data-action="prepare-reply" data-event="${esc(event.id)}">${icon("send", "sm")} Enviar</button></div>
+  </div>`;
+}
+
+// Sugerencia de Niro IA (mismas instrucciones que "Respuestas IA"). Reemplaza al borrador de plantilla.
+function eventSuggestBlock(event) {
+  const sug = event.suggestion;
+  const body = sug
+    ? sug.shouldReply === false
+      ? `<div class="ev-note">La IA sugiere <b>no responder</b>${sug.reason ? `: ${esc(sug.reason)}` : "."}</div>`
+      : `<textarea id="ai-suggestion" maxlength="2000">${esc(sug.reply || "")}</textarea>${sug.escalate ? '<div class="ev-note">La IA recomienda que responda una persona.</div>' : ""}${sug.problems?.length ? `<div class="ev-note error">Revisar: ${esc(sug.problems.join(", "))}</div>` : ""}`
+    : `<p class="ev-hint">Niro lee el comentario y la publicación y te propone una respuesta con tus instrucciones de «Respuestas IA». No se envía sola.</p>`;
+  return `<div class="draft-box" style="margin-top:14px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:8px;flex-wrap:wrap"><strong>${icon("sparkles", "sm")} Respuesta sugerida por Niro IA</strong>${sug?.category ? `<span class="tag">${esc(sug.category)}</span>` : ""}</div>${body}<div class="actions" style="margin-top:8px"><button class="btn soft sm" data-action="event-suggest" data-event="${esc(event.id)}">${icon("sparkles", "sm")} ${sug ? "Sugerir otra" : "Sugerir respuesta"}</button>${sug && sug.shouldReply !== false ? '<button class="btn ghost sm" data-action="use-suggestion">Usar como respuesta</button>' : ""}</div></div>`;
 }
 
 function filteredNotifications() {
@@ -650,12 +881,14 @@ function renderNotifications() {
     .filter(([key]) => ["all", "unread"].includes(key) || counts[key] || state.notifFilter === key);
   const list = filteredNotifications();
   const event = getEvent();
+  const paged = pageSlice("notif", list, 30);
   $("#view").innerHTML = `
     <div class="page-title"><div><span class="eyebrow">Bandeja</span><h1>Notificaciones</h1><p>Comentarios, reacciones, menciones y mensajes detectados en tu cuenta. Las nuevas llegan en tiempo real.</p></div>
       <div class="actions"><button class="btn gray" data-action="mark-all-read">${icon("checks", "sm")} Marcar todo como leído</button><button class="btn primary" data-action="scan-now">${icon("refresh", "sm")} Actualizar avisos</button></div></div>
+    ${aiStrip("comments")}
     <div class="pills">${filters.map(([key, label]) => `<button class="pill ${state.notifFilter === key ? "active" : ""}" data-action="set-notif-filter" data-filter="${key}">${label}<span class="n">${counts[key] || 0}</span></button>`).join("")}</div>
     <div class="split">
-      <section class="card list-pane" data-keep-scroll="notif-list" style="padding:8px">${list.length ? list.map((item) => notifItem(item)).join("") : emptyState("inbox", "No hay avisos en esta vista", "Cambiá el filtro o actualizá la bandeja.")}</section>
+      <section class="card list-pane" data-keep-scroll="notif-list" data-pager-top="notif" style="padding:8px">${list.length ? paged.items.map((item) => notifItem(item)).join("") + pagerHtml(paged, "avisos") : emptyState("inbox", "No hay avisos en esta vista", "Cambiá el filtro o actualizá la bandeja.")}</section>
       <section class="card">${event ? eventDetail(event) : emptyState("eye", "Elegí un aviso", "Seleccioná una notificación para ver el contexto, el borrador de Niro y responder.")}</section>
     </div>`;
 }
@@ -663,17 +896,17 @@ function renderNotifications() {
 function eventDetail(event) {
   const meta = KIND_META[event.kind] || KIND_META.other;
   const draft = state.drafts.find((item) => item.eventId === event.id);
-  const isMessenger = event.source === "messenger";
+  const isMessenger = isChatEvent(event);
   return `<div class="card-head"><div style="display:flex;gap:12px;align-items:center;min-width:0">${avatar(eventSender(event), { size: "lg", image: eventImage(event) })}<div style="min-width:0"><h3>${esc(eventTitle(event))}</h3><span class="sub">${esc(meta.label)} · ${when(event.firstSeenAt)}</span></div></div><span class="tag ${isMessenger ? "blue" : "violet"}">${isMessenger ? "Messenger" : "Facebook"}</span></div>
     <div class="card-body">
       <div class="detail-text">${esc(event.text || "Sin texto disponible.")}</div>
+      ${isChatEvent(event) ? eventChatBlock(event) : eventDetailBlock(event)}
+      ${eventRepliesBlock(event)}
       <div class="actions" style="margin-top:10px"><button class="btn ghost sm" data-action="open-url" data-url="${esc(event.url)}">${icon("external", "sm")} Abrir hilo original</button><button class="btn ghost sm" data-action="toggle-read" data-event="${esc(event.id)}">${icon("check", "sm")} Marcar como ${event.read ? "no leído" : "leído"}</button>${hooks.eventActions.map((render) => render(event)).join("")}</div>
-      <div class="reply">
-        <div style="display:flex;justify-content:space-between;gap:10px;margin-bottom:8px;flex-wrap:wrap"><strong>${isMessenger ? "Responder por Messenger" : "Responder en el hilo"}</strong><span style="color:var(--muted);font-size:12px">${isMessenger ? "Se envía directo" : "Se pide confirmación antes de enviar"}</span></div>
-        <textarea id="reply-text" maxlength="2000" placeholder="Escribí una respuesta…"></textarea>
-        <div class="foot"><span>${isMessenger ? "Mensaje privado" : "Respuesta visible en Facebook"} · usa tu sesión conectada</span><button class="btn primary sm" data-action="prepare-reply" data-event="${esc(event.id)}">${icon("send", "sm")} ${isMessenger ? "Enviar mensaje" : "Preparar respuesta"}</button></div>
-      </div>
-      ${draft ? `<div class="draft-box" style="margin-top:14px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><strong>Borrador de Niro</strong><span class="tag ${draft.status === "reviewed" ? "green" : "orange"}">${draft.status === "reviewed" ? "Revisado" : "Para revisar"}</span></div><textarea data-draft-id="${esc(draft.id)}">${esc(draft.body)}</textarea><div class="actions" style="margin-top:8px"><button class="btn soft sm" data-action="save-draft" data-draft="${esc(draft.id)}">Guardar revisión</button><button class="btn ghost sm" data-action="use-draft" data-draft="${esc(draft.id)}">Usar como respuesta</button></div></div>` : ""}
+      ${eventAiBlock(event)}
+      ${replyComposer(event)}
+      ${event.ai && event.ai.status !== "ignored" ? "" : eventSuggestBlock(event)}
+      ${draft && !/^BORRADOR PARA REVISIÓN HUMANA/.test(draft.body || "") ? `<div class="draft-box" style="margin-top:14px"><div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px"><strong>Borrador de Niro</strong><span class="tag ${draft.status === "reviewed" ? "green" : "orange"}">${draft.status === "reviewed" ? "Revisado" : "Para revisar"}</span></div><textarea data-draft-id="${esc(draft.id)}">${esc(draft.body)}</textarea><div class="actions" style="margin-top:8px"><button class="btn soft sm" data-action="save-draft" data-draft="${esc(draft.id)}">Guardar revisión</button><button class="btn ghost sm" data-action="use-draft" data-draft="${esc(draft.id)}">Usar como respuesta</button></div></div>` : ""}
     </div>`;
 }
 
@@ -688,23 +921,63 @@ async function selectEvent(id) {
   renderChrome();
   if (state.route !== "notificaciones") navigate("#/notificaciones");
   else renderView();
+  // Avisos anteriores a esta función (o con error): se lee el detalle en Facebook al abrirlos.
+  const needsDetail = event.url && (isChatEvent(event) || ["comment", "mention", "reaction", "share"].includes(event.kind)) && (!event.detail || ["pending", "error", "partial"].includes(event.detail.status) || (isChatEvent(event) && !event.detail.chat));
+  if (needsDetail && !detailLoading.has(id)) {
+    detailLoading.add(id);
+    event.detail = { ...(event.detail || {}), status: event.detail?.reaction ? event.detail.status : "pending" };
+    if (state.route === "notificaciones") renderView();
+    request(`/api/events/${encodeURIComponent(id)}/detail`, { method: "POST", body: "{}" })
+      .then((result) => { const target = getEvent(id); if (target && result.event) target.detail = result.event.detail; })
+      .catch(() => { const target = getEvent(id); if (target) target.detail = { ...(target.detail || {}), status: "error", error: "No se pudo leer en Facebook" }; })
+      .finally(() => { detailLoading.delete(id); if (state.route === "notificaciones") renderView(); });
+  }
 }
+const detailLoading = new Set();
 
 /* ------------------------------------------------------------------ Messenger */
 function renderMessenger() {
   const search = state.chatSearch.toLowerCase();
   const chats = state.chats.filter((chat) => !search || `${chat.name} ${chat.preview}`.toLowerCase().includes(search));
   const chat = state.chats.find((item) => item.id === state.selectedChatId) || null;
+  const paged = pageSlice("chats", chats, 30);
+  const takeovers = state.ai.settings?.takeovers || {};
   $("#view").innerHTML = `
+    ${aiStrip("messenger")}
     <section class="card messenger">
-      <div class="chat-list" data-keep-scroll="chat-list">
+      <div class="chat-list" data-keep-scroll="chat-list" data-pager-top="chats">
         <div class="chat-list-head"><div style="display:flex;justify-content:space-between;align-items:center"><h3>Chats</h3><div class="actions"><button class="round-btn" title="Sincronizar chats completos" data-action="sync-chats">${icon("refresh", "sm")}</button><a class="round-btn" title="Descargar chats" href="${BASE}/api/export?kind=chats&format=json" download>${icon("download", "sm")}</a></div></div>
           <div class="search" style="max-width:none;margin-top:10px">${icon("search", "sm")}<input id="chat-search" type="search" placeholder="Buscar en Messenger" value="${esc(state.chatSearch)}" /></div></div>
-        <div style="padding:0 6px 8px">${chats.length ? chats.map((item) => `<button class="chat-item ${item.id === state.selectedChatId ? "active" : ""} ${item.unreadCount ? "unread" : ""}" data-action="select-chat" data-chat="${esc(item.id)}">${avatar(item.name, { size: "lg", seed: item.id, image: item.avatarUrl })}<span class="grow"><strong>${esc(chatName(item))}</strong><small>${esc((item.lastMessage || item.preview || "Sin vista previa").slice(0, 90))}</small></span>${item.kind === "encrypted" ? `<span title="Cifrado de extremo a extremo" style="color:var(--muted)">${icon("lock", "xs")}</span>` : ""}${item.unreadCount ? `<span class="dot">${item.unreadCount}</span>` : ""}</button>`).join("") : emptyState("message", "Sin chats", "Usá el botón de sincronizar para cargar la bandeja de Messenger.")}</div>
+        <div style="padding:0 6px 8px">${chats.length ? paged.items.map((item) => `<button class="chat-item ${item.id === state.selectedChatId ? "active" : ""} ${item.unreadCount ? "unread" : ""}" data-action="select-chat" data-chat="${esc(item.id)}">${avatar(item.name, { size: "lg", seed: item.id, image: item.avatarUrl })}<span class="grow"><strong>${esc(chatName(item))}</strong><small>${esc((item.lastMessage || item.preview || "Sin vista previa").slice(0, 90))}</small></span>${takeovers[`chat:${item.id}`] ? `<span title="IA pausada en este chat" style="color:var(--orange)">${icon("pause", "xs")}</span>` : ""}${item.kind === "encrypted" ? `<span title="Cifrado de extremo a extremo" style="color:var(--muted)">${icon("lock", "xs")}</span>` : ""}${item.unreadCount ? `<span class="dot">${item.unreadCount}</span>` : ""}</button>`).join("") + pagerHtml(paged, "chats") : emptyState("message", "Sin chats", "Usá el botón de sincronizar para cargar la bandeja de Messenger.")}</div>
       </div>
       <div class="conversation">${chat ? conversation(chat) : emptyState("message", "Elegí una conversación", "Seleccioná un chat para ver el historial guardado y responder desde Niro.")}</div>
     </section>`;
   if (chat && !state.chatMessages.has(chat.id)) loadChatMessages(chat.id);
+  if (chat && !state.chatAi.has(chat.id)) loadChatAi(chat.id);
+}
+
+// Lo que la IA tiene para este chat (lo último): se muestra arriba del cuadro de mensaje.
+state.chatAi = new Map();
+async function loadChatAi(chatId, { render = true } = {}) {
+  try {
+    const result = await request(`/api/ai/interactions?thread=${encodeURIComponent(`chat:${chatId}`)}&pageSize=1`);
+    state.chatAi.set(chatId, result.interactions?.[0] || null);
+  } catch { state.chatAi.set(chatId, null); }
+  if (render && state.route === "messenger" && state.selectedChatId === chatId && !isTyping()) renderView();
+}
+
+function chatAiBlock(chat) {
+  const item = state.chatAi.get(chat.id);
+  const paused = state.ai.settings?.takeovers?.[`chat:${chat.id}`];
+  if (paused) return `<div class="chat-ai paused">${icon("pause", "sm")}<span class="grow">La IA está pausada en este chat (lo atiende ${esc(paused.agent || "una persona")}).</span><button class="btn soft xs" data-action="chat-ai-pause" data-chat="${esc(chat.id)}" data-release="1">Reanudar IA</button></div>`;
+  if (!item || !["pending", "queued", "processing", "approved", "sending", "error"].includes(item.status)) return "";
+  if (item.status === "pending" || item.status === "error") {
+    return `<div class="chat-ai"><div class="chat-ai-head">${icon("sparkles", "sm")}<strong>${item.status === "error" ? "La IA no pudo enviar su respuesta" : "La IA redactó esta respuesta"}</strong><span class="grow"></span><button class="link-btn" data-action="ai-act" data-op="ignore" data-id="${esc(item.id)}">Descartar</button></div>
+      <textarea data-ai-reply="${esc(item.id)}" maxlength="2000">${esc(item.finalReply || item.suggestion || "")}</textarea>
+      ${item.error ? `<div class="ev-note error">${esc(item.error)}</div>` : item.reason ? `<div class="ev-note">${esc(item.reason)}</div>` : ""}
+      <div class="actions"><button class="btn primary xs" data-action="ai-act" data-op="approve" data-id="${esc(item.id)}">${icon("send", "xs")} Aprobar y enviar</button><button class="btn ghost xs" data-action="ai-act" data-op="regenerate" data-id="${esc(item.id)}">${icon("refresh", "xs")} Redactar otra</button></div></div>`;
+  }
+  return `<div class="chat-ai working"><span class="spin-sm"></span><span class="grow">${item.status === "queued" ? "La IA va a responder este chat en unos segundos…" : item.status === "processing" ? "La IA está leyendo el chat y redactando…" : "La IA está enviando su respuesta…"}</span></div>`;
 }
 
 function chatEvent(chat) {
@@ -713,16 +986,21 @@ function chatEvent(chat) {
 
 function conversation(chat) {
   const messages = state.chatMessages.get(chat.id);
-  const linked = chatEvent(chat);
+  const paused = state.ai.settings?.takeovers?.[`chat:${chat.id}`];
+  const aiOn = Boolean(state.status?.ai?.enabled && state.status.ai.channels?.messenger);
   const bubbles = messages === undefined
     ? '<div class="empty"><strong>Cargando historial…</strong></div>'
     : messages.length
       ? messages.map((message) => `<div class="bubble ${message.fromMe || /^(tú|you)$/i.test(message.sender || "") ? "me" : ""}">${esc(message.text)}<small>${esc(message.sentAt ? when(message.sentAt) : message.timestamp || "")}</small></div>`).join("")
       : `<div class="bubble">${esc(chat.lastMessage || chat.preview || "Sin mensajes guardados.")}<small>Vista previa · ${timeAgo(chat.lastSeenAt || chat.observedAt)}</small></div><p style="text-align:center;color:var(--muted);font-size:12px;margin-top:10px">Sincronizá chats completos para guardar el historial de esta conversación.</p>`;
-  return `<div class="conv-head">${avatar(chat.name, { seed: chat.id, image: chat.avatarUrl })}<div class="grow"><strong>${esc(chatName(chat))}</strong><span style="color:var(--muted);font-size:12px">${chat.messageCount ? `${chat.messageCount} mensajes guardados` : "Sin historial profundo"}${chat.kind === "encrypted" ? " · cifrado" : ""}</span></div>${hooks.conversationActions.map((render) => render(chat)).join("")}<button class="btn soft sm" data-action="sync-chat" data-chat="${esc(chat.id)}">${icon("refresh", "sm")} Sincronizar</button><button class="btn ghost sm" data-action="open-url" data-url="${esc(chat.url)}">${icon("external", "sm")} Abrir</button></div>
+  return `<div class="conv-head">${avatar(chat.name, { seed: chat.id, image: chat.avatarUrl })}<div class="grow"><strong>${esc(chatName(chat))}</strong><span style="color:var(--muted);font-size:12px">${chat.messageCount ? `${chat.messageCount} mensajes guardados` : "Sin historial profundo"}${chat.kind === "encrypted" ? " · cifrado" : ""}</span></div>${hooks.conversationActions.map((render) => render(chat)).join("")}${aiOn && !paused ? `<button class="btn ghost sm" data-action="chat-ai-pause" data-chat="${esc(chat.id)}" title="La IA deja de responder en este chat hasta que la reanudes">${icon("pause", "sm")} Pausar IA aquí</button>` : ""}<button class="btn soft sm" data-action="sync-chat" data-chat="${esc(chat.id)}">${icon("refresh", "sm")} Sincronizar</button><button class="btn ghost sm" data-action="open-url" data-url="${esc(chat.url)}">${icon("external", "sm")} Abrir</button></div>
     <div class="conv-body" data-keep-scroll="conv">${bubbles}</div>
-    <div class="conv-foot"><textarea id="chat-reply" rows="1" maxlength="2000" placeholder="${linked ? "Escribí un mensaje… (Enter para enviar)" : "Actualizá avisos para poder responder este chat"}" ${linked ? "" : "disabled"}></textarea><button class="round-btn" style="background:var(--violet);color:var(--on-accent)" data-action="chat-reply" data-chat="${esc(chat.id)}" ${linked ? "" : "disabled"} aria-label="Enviar mensaje">${icon("send", "sm")}</button></div>`;
+    ${chatAiBlock(chat)}
+    <div class="conv-foot"><button class="round-btn ai-suggest-btn" data-action="chat-suggest" data-chat="${esc(chat.id)}" title="Que la IA proponga la respuesta (no la envía)" aria-label="Sugerir respuesta con IA">${icon("sparkles", "sm")}</button><textarea id="chat-reply" rows="1" maxlength="2000" placeholder="Escribí un mensaje… (Enter para enviar)">${esc(chatDrafts.get(chat.id) || "")}</textarea><button class="round-btn" style="background:var(--violet);color:var(--on-accent)" data-action="chat-reply" data-chat="${esc(chat.id)}" aria-label="Enviar mensaje">${icon("send", "sm")}</button></div>`;
 }
+
+// Lo que se está escribiendo en cada chat: no se pierde si la pantalla se redibuja.
+const chatDrafts = new Map();
 
 async function loadChatMessages(chatId) {
   try {
@@ -749,14 +1027,93 @@ function instagramTargets() {
     .map((account) => ({ type: "instagram", id: account.id, format: c.instagram.format, name: `@${account.username} · ${IG_FORMATS[c.instagram.format]}` }));
 }
 
+// WhatsApp (vía Niro): el Estado y los grupos elegidos. Solo cuenta lo que existe en la lista actual de Niro.
+function whatsappInfo() { return state.whatsapp || { enabled: false, connected: false, groups: [] }; }
+
+// Las tres conexiones de las que dependen las publicaciones, con su estado y cómo reconectar cada una.
+function connectionsCard({ compact = false } = {}) {
+  const status = state.status || {};
+  const wa = whatsappInfo();
+  const accounts = instagramAccounts();
+  const igOk = accounts.filter((account) => account.status === "connected");
+  const igAttention = accounts.filter((account) => account.status === "attention");
+  const igChecked = accounts.map((account) => account.checkedAt).filter(Boolean).sort().pop();
+  const session = status.sessionCheck;
+  const row = (tone, iconName, title, detail, tag, actions = "") => `<div class="row"><span class="avatar sm ${tone}">${icon(iconName, "sm")}</span><span class="grow"><span class="title">${title}</span><span class="sub">${detail}</span></span>${tag}${actions}</div>`;
+  const tag = (tone, text) => `<span class="tag ${tone}">${text}</span>`;
+
+  const waRow = wa.error && !wa.enabled
+    ? row("solid-gray", "message", "WhatsApp", "Niro no respondió al consultar el estado.", tag("orange", "Sin datos"))
+    : !wa.enabled
+      ? row("solid-gray", "message", "WhatsApp", "No está incluido en el servicio de esta cuenta.", tag("", "No disponible"))
+      : wa.connected
+        ? row("solid-green", "message", "WhatsApp", `Número ${esc(wa.phone ? "+" + wa.phone : "vinculado")}`, tag("green", "Conectado"))
+        : row("solid-gray", "message", "WhatsApp", "El número no está vinculado: no salen estados ni grupos de WhatsApp.", tag("red", "Desconectado"), `<button class="btn ghost xs" data-action="open-niro-whatsapp">Conectar en Niro</button>`);
+
+  const fbName = esc(status.profile?.name || "Perfil");
+  const fbRow = session?.loggedOut
+    ? row("solid-gray", "home", "Facebook", `La sesión se cerró (revisado ${timeAgo(session.at)}): no se publica ni se leen avisos.`, tag("red", "Sesión cerrada"), status.remoteView ? `<button class="btn soft xs" data-action="session-import">Conectar con mi sesión</button><button class="btn ghost xs" data-action="remote-view">Iniciar sesión acá</button>` : "")
+    : status.browserOpen || session
+      ? row("solid-blue", "home", "Facebook", `${fbName}${session ? ` · revisado ${timeAgo(session.at)}` : ""}`, tag("green", "Conectado"), status.remoteView ? `<button class="btn ghost xs" data-action="remote-view">Abrir</button>` : "")
+      : row("solid-gray", "home", "Facebook", "El navegador está cerrado; se abre solo al publicar o revisar avisos.", tag("", "En espera"), status.remoteView ? `<button class="btn ghost xs" data-action="remote-view">Abrir</button>` : "");
+
+  // Región del Chrome del servidor: la hora e idioma de quien inicia sesión (y su conexión de país, si hay proxy).
+  const region = status.browserLaunchedRegion || status.browserRegion;
+  const zoneName = region?.timezone && region.timezone !== "UTC" ? region.timezone.split("/").pop().replace(/_/g, " ") : null;
+  const regionRow = !compact && region ? row("solid-violet", "globe", "Navegador del servidor", `${zoneName ? `Hora de ${esc(zoneName)}` : "Hora del servidor"} · español (${esc(region.locale || "es-419")}) · ${region.proxy ? `conexión por ${esc(region.country || "proxy")}` : "conexión directa del servidor"}`, region.proxy ? tag("green", "Con conexión local") : tag("", "Sin conexión local")) : "";
+
+  const igDetail = accounts.length
+    ? `${igOk.length} de ${accounts.length} cuentas vinculadas${igAttention.length ? ` · ${igAttention.length} para reconectar` : ""}${igChecked ? ` · revisadas ${timeAgo(igChecked)}` : ""}`
+    : "Todavía no se revisaron las cuentas de Instagram de tus páginas.";
+  const igTag = igAttention.length ? tag("orange", "Reconectar") : igOk.length ? tag("green", "Conectado") : tag("", "Sin cuentas");
+  const igRow = row(igAttention.length ? "solid-orange" : igOk.length ? "solid-pink" : "solid-gray", "image", "Instagram", igDetail, igTag,
+    compact ? `<a class="btn ghost xs" href="#/datos">Ver</a>` : `<button class="btn ghost xs" data-action="ig-discover">Revisar ahora</button>`);
+
+  const attention = !compact && igAttention.length ? `<div class="rows" style="margin-top:6px">${igAttention.map((account) => row("solid-orange", "image", `@${esc(account.username || account.pageName)}`, esc(account.statusDetail || "Business Suite pide reconectar la cuenta."), tag("orange", "Reconectar"), `<button class="btn ghost xs" data-action="ig-connect" data-page="${esc(account.pageId)}" title="Abre Business Suite en una pestaña nueva de tu navegador">Reconectar ${icon("external", "xs")}</button>`)).join("")}</div>` : "";
+
+  return `<section class="card">
+      <div class="card-head"><div><h3>Conexiones</h3>${compact ? "" : '<span class="sub">De estas tres conexiones dependen las publicaciones y los avisos. Si alguna falla, reconectala desde acá.</span>'}</div></div>
+      <div class="card-body"><div class="rows">${waRow}${fbRow}${regionRow}${igRow}</div>${attention}</div>
+    </section>`;
+}
+
+function whatsappTargets() {
+  const c = state.composer;
+  const info = whatsappInfo();
+  if (!info.enabled) return [];
+  const targets = [];
+  if (c.whatsapp.status) targets.push({ type: "wa_status", id: "wa_status", name: "Estado de WhatsApp" });
+  for (const id of c.whatsapp.groupIds) {
+    const group = (info.groups || []).find((item) => item.id === id);
+    if (group) targets.push({ type: "wa_group", id: group.id, name: group.name });
+  }
+  return targets;
+}
+
+function waOption(type, id, label, sub, checked, disabled = false) {
+  return `<label class="target-option"><span class="avatar sm solid-green">${icon(type === "wa_status" ? "sparkles" : "users", "sm")}</span><span class="grow"><strong>${esc(label)}</strong><small>${esc(sub)}</small></span><input type="checkbox" data-target-type="${type}" data-target-id="${esc(id)}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""} /></label>`;
+}
+const WA_STATUS_SUB = "Visible 24 horas para tus contactos · máx. 700 caracteres";
+const waGroupSub = (group) => (group.canSend === false ? "Solo escriben administradores" : `${group.size || 0} integrantes`);
+
+// Pestaña Historia: la historia de Facebook (siempre) y, si hay WhatsApp conectado, también tu Estado.
+function storyBlock() {
+  const c = state.composer;
+  const info = whatsappInfo();
+  const fb = `<label class="target-option"><span class="avatar sm solid-pink">${icon("sparkles", "sm")}</span><span class="grow"><strong>Historia de Facebook</strong><small>Visible 24 horas</small></span><input type="checkbox" checked disabled /></label>`;
+  const wa = !info.enabled ? "" : info.connected ? waOption("wa_status", "wa_status", "Mi Estado de WhatsApp", WA_STATUS_SUB, c.whatsapp.status) : `<p class="ig-warning" style="margin:6px 8px">${icon("alert", "xs")} WhatsApp no está conectado en Niro: no se puede publicar en tu Estado.</p>`;
+  return `<div class="targets"><div class="targets-list" style="max-height:none">${fb}${wa}</div></div>`;
+}
+
 function composerTargets() {
   const c = state.composer;
   if (c.destination === "instagram") return instagramTargets();
   if (c.destination === "profile") return [{ type: "profile", id: "profile", name: profileName() }];
-  if (c.destination === "story") return [{ type: "story", id: "story", name: "Historia / estado" }];
+  if (c.destination === "story") return [{ type: "story", id: "story", name: "Historia / estado" }, ...whatsappTargets().filter((target) => target.type === "wa_status")];
   const groups = [...c.groupIds].map((id) => state.groups.find((group) => group.id === id)).filter(Boolean).map((group) => ({ type: "group", id: group.id, name: cleanGroupName(group.name) }));
   const pages = [...c.pageIds].map((id) => state.pages.find((page) => page.id === id)).filter(Boolean).map((page) => ({ type: "page", id: page.id, name: page.name }));
-  if (c.destination === "groups") return groups;
+  // Pestaña Grupos: los de Facebook y los de WhatsApp juntos.
+  if (c.destination === "groups") return [...groups, ...whatsappTargets().filter((target) => target.type === "wa_group")];
   if (c.destination === "pages") return pages;
   return [
     ...(c.includeProfile ? [{ type: "profile", id: "profile", name: profileName() }] : []),
@@ -764,6 +1121,7 @@ function composerTargets() {
     ...groups,
     ...pages,
     ...instagramTargets(),
+    ...whatsappTargets(),
   ];
 }
 
@@ -807,7 +1165,7 @@ function renderComposer() {
     <div class="composer-grid">
       <section class="card composer">
         <div class="card-body">
-          <div class="segmented" role="tablist">${tabs.map(([key, iconName, label]) => `<button class="${c.destination === key ? "active" : ""}" data-action="set-destination" data-dest="${key}">${icon(iconName, "sm")} ${label}</button>`).join("")}</div>
+          <div class="segmented dest-tabs" role="tablist">${tabs.map(([key, iconName, label]) => `<button class="${c.destination === key ? "active" : ""}" data-action="set-destination" data-dest="${key}">${icon(iconName, "sm")} ${label}</button>`).join("")}</div>
           <div id="targets-box"></div>
           <div class="author" style="margin-top:14px">${avatar(profileName(), { image: state.profile?.avatarUrl })}<div><strong>${esc(profileName())}</strong><span id="dest-note" style="color:var(--muted);font-size:12px"></span></div></div>
           <textarea id="composer-text" class="main-text" maxlength="5000" placeholder="${c.destination === "story" ? "Escribí el texto de tu historia…" : esc(greeting())}">${esc(c.text)}</textarea>
@@ -819,6 +1177,7 @@ function renderComposer() {
             <button class="tool emoji" title="Emoji" data-action="emoji" data-target="#composer-text">${icon("smile")}</button>
             <button class="tool clock" title="Programar" data-action="set-mode" data-mode="${c.mode === "schedule" ? "now" : "schedule"}">${icon("clock")}</button>
           </div></div>
+          ${niroLibraryBox()}
           ${composerAiSection()}
           ${hooks.composerSections.map((section) => section()).join("")}
           <div class="segmented" style="margin-top:14px"><button class="${c.mode === "now" ? "active" : ""}" data-action="set-mode" data-mode="now">${icon("send", "sm")} Publicar ahora</button><button class="${c.mode === "schedule" ? "active" : ""}" data-action="set-mode" data-mode="schedule">${icon("calendar", "sm")} Programar</button></div>
@@ -834,8 +1193,11 @@ function renderComposer() {
 function publishNowBar() {
   const c = state.composer;
   return `<div class="publish-bar"><span class="hint" id="now-hint"></span><div class="actions">
-    <label class="spacing" title="Pausa entre destinos al publicar en varios">Pausa <select id="spacing">${[20, 45, 60, 120, 300, 600].map((seconds) => `<option value="${seconds}" ${Number(c.spacing) === seconds ? "selected" : ""}>${seconds < 60 ? `${seconds} s` : `${seconds / 60} min`}</option>`).join("")}</select></label>
-    <label class="check-chip" title="Muestra una ventana para revisar antes de enviar"><input type="checkbox" id="confirm-publish" ${confirmPublishing() ? "checked" : ""} /> Confirmar antes</label>
+    <div class="pace-picker" title="Ritmo para publicar en GRUPOS: de a poco, con tope por día y franja horaria, para que Facebook no te limite.">
+      <label class="spacing">Ritmo de grupos <select id="pace-mode">${[["conservador", "🛡️ Conservador", 8], ["equilibrado", "⚖️ Equilibrado", 15], ["rendimiento", "⚡ Mejor rendimiento", 25], ["alto", "🚀 Alto rendimiento", 40]].map(([id, label, pd]) => `<option value="${id}" ${c.paceMode === id ? "selected" : ""}>${label} · ${pd}/día</option>`).join("")}</select></label>
+      <label class="spacing" title="Cuántos grupos por día como máximo">Grupos/día <input id="pace-perday" type="number" min="1" max="200" value="${Number(c.perDay) || 15}" style="width:62px" /></label>
+      <label class="spacing" title="Franja horaria en la que publica (no de madrugada)">Horario <input id="pace-from" type="number" min="0" max="23" value="${Number(c.fromHour)}" style="width:52px" />h a <input id="pace-to" type="number" min="1" max="24" value="${Number(c.toHour)}" style="width:52px" />h</label>
+    </div>
     <button class="btn primary" data-action="publish-now">${icon("send", "sm")} <span id="publish-label">Publicar</span></button></div></div>`;
 }
 
@@ -866,7 +1228,8 @@ function renderTargets() {
   const targets = composerTargets();
   if (note) note.innerHTML = { profile: `${icon("globe", "xs")} Tu perfil personal`, story: `${icon("sparkles", "xs")} Historia · visible 24 h`, groups: `${icon("users", "xs")} ${targets.length} grupo(s)`, pages: `${icon("flag", "xs")} ${targets.length} página(s)`, all: `${icon("rocket", "xs")} ${targets.length} destino(s)` }[c.destination];
   if (note && c.destination === "instagram") note.innerHTML = `${icon("image", "xs")} ${targets.length} cuenta(s) de Instagram`;
-  if (["profile", "story"].includes(c.destination)) { box.innerHTML = ""; updateComposerHints(); return; }
+  if (c.destination === "profile") { box.innerHTML = ""; updateComposerHints(); return; }
+  if (c.destination === "story") { box.innerHTML = storyBlock(); updateComposerHints(); return; }
   if (c.destination === "instagram") { box.innerHTML = instagramBlock(); updateComposerHints(); return; }
   const search = c.targetSearch.toLowerCase();
   const showGroups = c.destination !== "pages";
@@ -875,19 +1238,39 @@ function renderTargets() {
   const pages = showPages ? state.pages.filter((page) => !search || page.name.toLowerCase().includes(search)) : [];
   const option = (type, item, checked) => {
     const label = type === "group" ? cleanGroupName(item.name) : item.name;
-    return `<label class="target-option">${avatar(label, { size: "sm", seed: item.id, square: type === "group", image: item.avatarUrl })}<span class="grow"><strong>${esc(label)}</strong><small>${type === "group" ? "Grupo" : "Página"}${item.notificationCount ? ` · ${item.notificationCount} notificaciones` : ""}</small></span><input type="checkbox" data-target-type="${type}" data-target-id="${esc(item.id)}" ${checked ? "checked" : ""} /></label>`;
+    return `<label class="target-option">${avatar(label, { size: "sm", seed: item.id, square: type === "group", image: item.avatarUrl })}<span class="grow"><strong>${esc(label)}</strong><small>${type === "group" ? "Grupo de Facebook" : "Página"}${item.notificationCount ? ` · ${item.notificationCount} notificaciones` : ""}</small></span><input type="checkbox" data-target-type="${type}" data-target-id="${esc(item.id)}" ${checked ? "checked" : ""} /></label>`;
   };
+  // "Todo": el Estado y los grupos de WhatsApp van en la MISMA lista (mismo buscador y botones).
+  const waInfo = whatsappInfo();
+  const inAll = c.destination === "all";
+  const withWaGroups = inAll || c.destination === "groups";
+  const waReady = withWaGroups && waInfo.enabled && waInfo.connected;
+  const waGroups = waReady ? (waInfo.groups || []).filter((group) => !search || group.name.toLowerCase().includes(search)) : [];
+  const waNotice = withWaGroups && waInfo.enabled && !waInfo.connected ? `<p class="ig-warning" style="margin:6px 8px">${icon("alert", "xs")} WhatsApp no está conectado en Niro: conectalo para publicar en ${inAll ? "tu Estado y en " : ""}grupos de WhatsApp.</p>` : "";
   const scrollTop = $(".targets-list", box)?.scrollTop || 0;
+  // Con cientos de grupos la lista se muestra por páginas (antes dibujaba hasta 700 filas cada vez que algo cambiaba).
+  // Lo elegido se guarda aparte: cambiar de página no pierde la selección.
+  pagerOf("composer-groups", 100).onChange = renderTargets;
+  pagerOf("composer-wa", 100).onChange = renderTargets;
+  const pagedGroups = pageSlice("composer-groups", groups, 100);
+  const pagedWa = pageSlice("composer-wa", waGroups, 100);
+  const selectable = groups.length + pages.length + waGroups.filter((group) => group.canSend !== false).length;
   box.innerHTML = `<div class="targets">
     <div class="targets-head"><input id="target-search" type="search" placeholder="Buscar ${c.destination === "pages" ? "páginas" : c.destination === "groups" ? "grupos" : "destinos"}…" value="${esc(c.targetSearch)}" />
       ${showGroups ? `<button class="btn ghost xs" data-action="scan-groups">${icon("refresh", "xs")} Grupos</button>` : ""}${showPages ? `<button class="btn ghost xs" data-action="scan-pages">${icon("refresh", "xs")} Páginas</button>` : ""}</div>
     <div class="targets-list">
-      ${c.destination === "all" ? `<label class="target-option">${avatar(profileName(), { size: "sm", image: state.profile?.avatarUrl })}<span class="grow"><strong>Tu perfil</strong><small>Perfil personal</small></span><input type="checkbox" data-target-type="profile" ${c.includeProfile ? "checked" : ""} /></label><label class="target-option"><span class="avatar sm solid-pink">${icon("sparkles", "sm")}</span><span class="grow"><strong>Historia / estado</strong><small>Visible 24 horas</small></span><input type="checkbox" data-target-type="story" ${c.includeStory ? "checked" : ""} /></label>` : ""}
+      ${c.destination === "all" ? `<label class="target-option">${avatar(profileName(), { size: "sm", image: state.profile?.avatarUrl })}<span class="grow"><strong>Tu perfil</strong><small>Perfil personal</small></span><input type="checkbox" data-target-type="profile" ${c.includeProfile ? "checked" : ""} /></label><label class="target-option"><span class="avatar sm solid-pink">${icon("sparkles", "sm")}</span><span class="grow"><strong>Historia de Facebook</strong><small>Visible 24 horas</small></span><input type="checkbox" data-target-type="story" ${c.includeStory ? "checked" : ""} /></label>` : ""}
+      ${pagedGroups.items.length ? `<div class="target-section">${icon("users", "xs")} Grupos de Facebook (${groups.length})</div>` : ""}
+      ${pagedGroups.items.map((group) => option("group", group, c.groupIds.has(group.id))).join("")}
+      ${pages.length ? `<div class="target-section">${icon("flag", "xs")} Páginas (${pages.length})</div>` : ""}
       ${pages.map((page) => option("page", page, c.pageIds.has(page.id))).join("")}
-      ${groups.slice(0, 400).map((group) => option("group", group, c.groupIds.has(group.id))).join("")}
-      ${!groups.length && !pages.length ? `<div class="empty" style="padding:18px"><p>${showGroups && !state.groups.length ? "Todavía no hay grupos cargados. " : ""}${showPages && !state.pages.length ? "Todavía no hay páginas cargadas. " : ""}${search ? "Sin resultados para la búsqueda." : "Usá los botones de arriba para leerlos desde Facebook."}</p></div>` : ""}
+      ${(waReady && inAll) || pagedWa.items.length ? `<div class="target-section">${icon("message", "xs")} WhatsApp${pagedWa.items.length ? ` · grupos (${waGroups.length})` : ""}</div>` : ""}
+      ${waReady && inAll ? waOption("wa_status", "wa_status", "Mi Estado de WhatsApp", WA_STATUS_SUB, c.whatsapp.status) : ""}${waNotice}
+      ${pagedWa.items.map((group) => waOption("wa_group", group.id, group.name, `Grupo de WhatsApp · ${waGroupSub(group)}`, c.whatsapp.groupIds.has(group.id), group.canSend === false)).join("")}${pagerHtml(pagedWa, "grupos de WhatsApp")}
+      ${!groups.length && !pages.length && !waGroups.length ? `<div class="empty" style="padding:18px"><p>${showGroups && !state.groups.length ? "Todavía no hay grupos cargados. " : ""}${showPages && !state.pages.length ? "Todavía no hay páginas cargadas. " : ""}${search ? "Sin resultados para la búsqueda." : "Usá los botones de arriba para leerlos desde Facebook."}</p></div>` : ""}
     </div>
-    <div class="targets-foot"><span><b>${targets.length}</b> seleccionado(s)${groups.length > 400 ? " · refiná la búsqueda para ver más" : ""}</span><span class="actions"><button class="link-btn" data-action="select-visible">Seleccionar visibles</button><button class="link-btn" data-action="clear-targets">Limpiar</button></span></div>
+    ${pagerHtml(pagedGroups, "grupos")}
+    <div class="targets-foot"><span><b>${targets.length}</b> seleccionado(s)</span><span class="actions"><button class="link-btn" data-action="select-visible">Seleccionar ${pagedGroups.pages > 1 || pagedWa.pages > 1 ? "esta página" : "visibles"}</button>${pagedGroups.pages > 1 || pagedWa.pages > 1 ? `<button class="link-btn" data-action="select-all-targets">Seleccionar los ${selectable}${search ? " encontrados" : ""}</button>` : ""}<button class="link-btn" data-action="clear-targets">Limpiar</button></span></div>
   </div>${c.destination === "all" && instagramAccounts().some((account) => account.status === "connected") ? instagramBlock() : ""}`;
   $(".targets-list", box).scrollTop = scrollTop;
   updateComposerHints();
@@ -896,9 +1279,10 @@ function renderTargets() {
 function updateComposerHints() {
   const targets = composerTargets();
   const label = $("#publish-label");
-  if (label) label.textContent = targets.length > 1 ? `Publicar en ${targets.length} destinos` : targets[0]?.type === "story" ? "Compartir en historia" : "Publicar";
+  if (label) label.textContent = targets.length > 1 ? `Publicar en ${targets.length} destinos` : targets[0]?.type === "story" ? "Compartir en historia" : targets[0]?.type === "wa_status" ? "Publicar en mi Estado" : "Publicar";
   const hint = $("#now-hint");
-  if (hint) hint.textContent = !targets.length ? "Elegí al menos un destino." : targets.length > 1 ? "Se publica uno por uno con la pausa elegida. Podés seguir el avance en Programación." : (confirmPublishing() ? "Se prepara en Facebook y confirmás antes de publicar." : "Se publica directo en Facebook al presionar el botón.");
+  const onlyWhatsapp = targets.length === 1 && targets[0].type.startsWith("wa_");
+  if (hint) hint.textContent = !targets.length ? "Elegí al menos un destino." : targets.length > 1 ? "Se publica uno por uno con la pausa elegida. Podés seguir el avance en Programación." : onlyWhatsapp ? "Se envía directo por el WhatsApp conectado en Niro." : (confirmPublishing() ? "Se prepara en Facebook y confirmás antes de publicar." : "Se publica directo en Facebook al presionar el botón.");
   const scheduleHint = $("#schedule-hint");
   if (scheduleHint) scheduleHint.textContent = `${targets.length} destino(s) × ${state.composer.rows.length} fecha(s) = ${targets.length * state.composer.rows.length} publicación(es).`;
   const sub = $("#preview-sub");
@@ -943,6 +1327,31 @@ function renderPreview() {
   </article>`;
 }
 
+// Imágenes aprobadas en la biblioteca de Niro ("Imágenes con IA"): se eligen acá y se adjuntan como un archivo más.
+const niroLibrary = { open: false, loading: false, assets: [], error: null, available: true };
+function niroLibraryBox() {
+  if (!niroLibrary.open) return `<div class="niro-lib-toggle"><button class="btn ghost xs" data-action="niro-library">${icon("sparkles", "xs")} Desde la biblioteca de Niro</button></div>`;
+  let body;
+  if (niroLibrary.loading) body = `<div class="niro-lib-empty">Cargando imágenes…</div>`;
+  else if (!niroLibrary.available) body = `<div class="niro-lib-empty">${esc(niroLibrary.error || "La biblioteca de Niro no está disponible.")}</div>`;
+  else if (!niroLibrary.assets.length) body = `<div class="niro-lib-empty">No hay imágenes aprobadas todavía. Creálas o aprobálas en Niro → <b>Imágenes con IA</b>.</div>`;
+  else body = `<div class="niro-lib-grid">${niroLibrary.assets.map((a) => `<button class="niro-lib-item" data-action="niro-pick" data-id="${esc(a.id)}" title="${esc(a.title || "Imagen")}"><img src="${BASE}/api/niro-media/${esc(a.id)}/file" alt="" loading="lazy" /><span>${esc(a.format === "vertical" ? "9:16" : a.format === "horizontal" ? "16:9" : "1:1")}</span></button>`).join("")}</div>`;
+  return `<div class="niro-lib"><div class="niro-lib-head"><strong>${icon("sparkles", "xs")} Biblioteca de Niro</strong><small>Solo imágenes aprobadas</small><button class="btn ghost xs" data-action="niro-library-reload" title="Actualizar">${icon("refresh", "xs")}</button><button class="btn ghost xs" data-action="niro-library" title="Cerrar">${icon("x", "xs")}</button></div>${body}</div>`;
+}
+async function loadNiroLibrary() {
+  niroLibrary.loading = true;
+  if (state.route === "publicar") renderView();
+  try {
+    const result = await request("/api/niro-media");
+    Object.assign(niroLibrary, { assets: result.assets || [], available: result.available !== false, error: result.error || null });
+  } catch (error) {
+    Object.assign(niroLibrary, { assets: [], available: false, error: error.message });
+  } finally {
+    niroLibrary.loading = false;
+    if (state.route === "publicar") renderView();
+  }
+}
+
 async function uploadMediaFiles(files) {
   const uploaded = [];
   for (const file of files) {
@@ -967,12 +1376,12 @@ async function publishNow(button) {
   if (!targets.length) { toast("Elegí al menos un destino.", { error: true }); return; }
   const igProblem = instagramProblem(targets, c.media);
   if (igProblem) { toast(igProblem, { error: true }); return; }
-  if (!confirmPublishing() || targets.some((target) => target.type === "instagram")) {
+  if (!confirmPublishing() || targets.some((target) => target.type === "instagram" || target.type.startsWith("wa_"))) {
     await publishDirect(button, text, targets, c.media, Number(c.spacing) || 60);
     return;
   }
   if (targets.length > 1) {
-    openModal({ kind: "bulk", text, targets, media: c.media, spacing: Number(c.spacing) || 60 });
+    openModal({ kind: "bulk", text, targets, media: c.media, spacing: Number(c.spacing) || 60, mode: c.paceMode, perDay: c.perDay, fromHour: c.fromHour, toHour: c.toHour });
     return;
   }
   const [target] = targets;
@@ -987,14 +1396,17 @@ async function publishNow(button) {
   });
 }
 
-function confirmPublishing() { return storage.get("niro-confirm-publish", false) === true; }
+// Publicar es siempre directo: al presionar "Publicar" sale en el acto (varios destinos → envío/goteo, visible en
+// Programación). Se quitó el checkbox "Confirmar antes" para no agregar un paso extra.
+function confirmPublishing() { return false; }
 
 // Publica en el acto: un destino con su endpoint directo, varios como envío masivo.
 async function publishDirect(button, text, targets, media, spacing) {
   await run(button, targets.length > 1 ? "Iniciando envío…" : "Publicando…", async () => {
     const igCaption = state.composer.instagram.caption.trim() || text;
-    if (targets.length > 1) {
-      await request("/api/publish/bulk", { method: "POST", body: JSON.stringify({ text, targets: targets.filter((target) => target.type !== "instagram"), instagramTargets: targets.filter((target) => target.type === "instagram").map(({ id, format }) => ({ id, format })), instagramCaption: igCaption, media, spacingSeconds: spacing, ai: composerAiPayload() }) });
+    // WhatsApp (Estado / grupos) siempre sale por el envío en cola: usa la conexión de Niro, no el navegador de Facebook.
+    if (targets.length > 1 || targets[0].type.startsWith("wa_")) {
+      await request("/api/publish/bulk", { method: "POST", body: JSON.stringify({ text, targets: targets.filter((target) => target.type !== "instagram"), instagramTargets: targets.filter((target) => target.type === "instagram").map(({ id, format }) => ({ id, format })), instagramCaption: igCaption, media, spacingSeconds: spacing, mode: state.composer.paceMode, perDay: state.composer.perDay, fromHour: state.composer.fromHour, toHour: state.composer.toHour, ai: composerAiPayload() }) });
     } else if (targets[0].type === "instagram") {
       await request("/api/instagram/publish", { method: "POST", body: JSON.stringify({ accountId: targets[0].id, format: targets[0].format, media, caption: igCaption, ai: composerAiPayload() }) });
     } else {
@@ -1008,9 +1420,10 @@ async function publishDirect(button, text, targets, media, spacing) {
     state.composer.text = "";
     state.composer.media = [];
     storage.set("niro-composer-text", "");
-    toast(targets.length > 1 ? `Publicando en ${targets.length} destinos, uno por uno.` : `Publicado en ${cleanGroupName(targets[0].name)}.`, { title: "Listo" });
+    const queued = targets.length > 1 || targets[0].type.startsWith("wa_");
+    toast(targets.length > 1 ? `Publicando en ${targets.length} destinos, uno por uno.` : queued ? `Enviando a ${cleanGroupName(targets[0].name)}. Mirá el resultado en Programación.` : `Publicado en ${cleanGroupName(targets[0].name)}.`, { title: "Listo" });
     await refresh({ soft: false });
-    if (targets.length > 1) navigate("#/programacion");
+    if (queued) navigate("#/programacion");
   });
 }
 
@@ -1032,6 +1445,7 @@ async function saveSchedule(button) {
     destination,
     instagramTargets: targets.filter((target) => target.type === "instagram").map(({ id, format }) => ({ id, format })),
     instagramCaption: c.instagram.caption.trim(),
+    whatsappTargets: targets.filter((target) => target.type.startsWith("wa_")).map(({ type, id, name }) => ({ type, id, name })),
     groupIds: targets.filter((target) => target.type === "group").map((target) => target.id),
     pageIds: targets.filter((target) => target.type === "page").map((target) => target.id),
     includeProfile: destination === "all" && c.includeProfile,
@@ -1066,13 +1480,41 @@ function renderSchedule() {
       <button class="btn ${schedulerOn ? "gray" : "success"}" data-action="toggle-scheduler">${icon(schedulerOn ? "pause" : "play", "sm")} ${schedulerOn ? "Pausar automatización" : "Activar automatización"}</button>
     </section>
     <section class="card">
-      <div class="card-head"><h3>${capitalize(state.calMonth.toLocaleDateString("es", { month: "long", year: "numeric" }))}</h3><div class="actions"><button class="round-btn" data-action="cal-prev" aria-label="Mes anterior">${icon("left", "sm")}</button><button class="btn gray sm" data-action="cal-today">Hoy</button><button class="round-btn" data-action="cal-next" aria-label="Mes siguiente">${icon("right", "sm")}</button></div></div>
-      <div class="card-body">${monthGrid()}</div>
+      <div class="card-head"><h3>${calendar.view === "week" ? weekTitle() : capitalize(state.calMonth.toLocaleDateString("es", { month: "long", year: "numeric" }))}</h3><div class="actions"><div class="segmented cal-views"><button class="${calendar.view === "month" ? "active" : ""}" data-action="cal-view" data-view="month">Mes</button><button class="${calendar.view === "week" ? "active" : ""}" data-action="cal-view" data-view="week">Semana</button></div><button class="round-btn" data-action="cal-prev" aria-label="${calendar.view === "week" ? "Semana anterior" : "Mes anterior"}">${icon("left", "sm")}</button><button class="btn gray sm" data-action="cal-today">Hoy</button><button class="round-btn" data-action="cal-next" aria-label="${calendar.view === "week" ? "Semana siguiente" : "Mes siguiente"}">${icon("right", "sm")}</button></div></div>
+      <div class="card-body">${calendar.view === "week" ? weekGrid() : monthGrid()}</div>
+      <div class="cal-legend">${Object.entries(JOB_STATUS_LABEL).map(([key, label]) => `<span class="ev ${key}">${label}</span>`).join("")}</div>
     </section>
     <section class="card">
       <div class="card-head"><h3>Programaciones</h3><span class="tag violet">${state.schedules.length}</span></div>
       <div class="card-body">${state.schedules.length ? state.schedules.map(scheduleCard).join("") : emptyState("calendar", "Aún no hay programaciones", "Creá una publicación y elegí “Programar” para agregar fechas.")}</div>
     </section>`;
+  tickCountdowns();
+}
+
+// Vista del calendario: mes (resumen) o semana (cada destino con su estado). Se recuerda por navegador.
+const JOB_STATUS_LABEL = { queued: "Programado", running: "En proceso", published: "Publicado", pending_review: "Pendiente de aprobación", failed: "Fallido", cancelled: "Cancelado" };
+function mondayOf(date) { const d = new Date(date); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d; }
+const calendar = { view: storage.get("niro-cal-view") === "week" ? "week" : "month", weekStart: mondayOf(new Date()) };
+function weekTitle() {
+  const end = new Date(calendar.weekStart); end.setDate(end.getDate() + 6);
+  const fmt = (d) => d.toLocaleDateString("es", { day: "numeric", month: "short" });
+  return `Semana del ${fmt(calendar.weekStart)} al ${fmt(end)}`;
+}
+function weekGrid() {
+  const today = new Date().toDateString();
+  const days = Array.from({ length: 7 }, (_, i) => { const d = new Date(calendar.weekStart); d.setDate(d.getDate() + i); return d; });
+  const items = new Map(days.map((d) => [d.toDateString(), []]));
+  for (const schedule of state.schedules) {
+    for (const job of schedule.jobs || []) {
+      const date = new Date(job.status === "published" && job.publishedAt ? job.publishedAt : job.runAt);
+      const list = items.get(date.toDateString());
+      if (list) list.push({ job, date, paused: schedule.status === "paused" && job.status === "queued" });
+    }
+  }
+  return `<div class="week">${days.map((day) => {
+    const list = items.get(day.toDateString()).sort((a, b) => a.date - b.date);
+    return `<div class="week-day ${day.toDateString() === today ? "today" : ""}"><div class="week-head" data-action="cal-day" data-date="${day.toISOString()}" title="Agregar publicación este día"><b>${capitalize(day.toLocaleDateString("es", { weekday: "short" }))}</b> ${day.getDate()}</div>${list.length ? list.map(({ job, date, paused }) => `<div class="week-ev ev ${job.status}" title="${esc(job.lastError || job.text || "")}"><span class="t">${date.toLocaleTimeString("es", { hour: "2-digit", minute: "2-digit" })} · ${paused ? "Pausado" : JOB_STATUS_LABEL[job.status] || job.status}</span><b>${esc(cleanGroupName(job.target?.name || ""))}</b><small>${esc((job.text || "").slice(0, 60))}</small></div>`).join("") : '<div class="week-empty">—</div>'}</div>`;
+  }).join("")}</div>`;
 }
 
 function monthGrid() {
@@ -1107,6 +1549,9 @@ function scheduleCard(schedule) {
   const total = jobs.length || 1;
   const published = jobs.filter((job) => job.status === "published").length;
   const failed = jobs.filter((job) => job.status === "failed").length;
+  const review = jobs.filter((job) => job.status === "pending_review").length;
+  const cancelled = jobs.filter((job) => job.status === "cancelled").length;
+  const cancellable = jobs.some((job) => ["queued", "failed"].includes(job.status));
   const running = jobs.some((job) => job.status === "running");
   const next = jobs.filter((job) => job.status === "queued").sort((a, b) => String(a.runAt).localeCompare(String(b.runAt)))[0];
   const targets = schedule.targets || [];
@@ -1115,23 +1560,31 @@ function scheduleCard(schedule) {
     : schedule.status === "paused" ? '<span class="tag">Pausada</span>'
       : schedule.status === "failed" ? '<span class="tag red">Revisar errores</span>'
         : schedule.status === "completed" ? '<span class="tag green">Completada</span>'
+        : schedule.status === "pending_review" ? '<span class="tag orange">Pendiente de aprobación</span>'
+        : schedule.status === "cancelled" ? '<span class="tag">Cancelada</span>'
           : schedule.mode === "bulk" ? '<span class="tag blue">Envío masivo</span>'
             : schedule.autoPublish ? '<span class="tag orange">Automática</span>' : '<span class="tag violet">Manual</span>';
   return `<article class="schedule-card">
-    <div class="top">${targetAvatar(targets[0] || { type: schedule.destination === "story" ? "story" : "profile" }, "")}<div class="grow"><strong>${esc(names || "Destino")}</strong><p>${esc(schedule.text || "")}</p><span class="time">${published}/${jobs.length} publicadas${failed ? ` · ${failed} con error` : ""} · ${next ? `próxima ${when(next.runAt)}` : "sin pendientes"}</span></div>${statusTag}</div>
+    <div class="top">${targetAvatar(targets[0] || { type: schedule.destination === "story" ? "story" : "profile" }, "")}<div class="grow"><strong>${esc(names || "Destino")}</strong><p>${esc(schedule.text || "")}</p><span class="time">${published}/${jobs.length} publicadas${review ? ` · ${review} esperando aprobación del admin` : ""}${failed ? ` · ${failed} con error` : ""}${cancelled ? ` · ${cancelled} cancelada(s)` : ""} · ${next ? `próxima ${when(next.runAt)}` : "sin pendientes"}</span></div>${statusTag}</div>
     <div class="progress"><span class="ok" style="width:${(published / total) * 100}%"></span><span class="ko" style="width:${(failed / total) * 100}%"></span></div>
-    <details class="jobs-toggle"><summary>Ver ${jobs.length} publicación(es)</summary><div class="jobs">${jobs.map((job) => `<div class="job">${jobStatusIcon(job)}<span class="grow"><b>${esc(cleanGroupName(job.target?.name || ""))}</b> · ${esc((job.text || "").slice(0, 80))}${job.lastError ? `<br /><span class="err">${esc(job.lastError)}</span>` : ""}</span><span class="time">${when(job.publishedAt || job.runAt)}</span>${job.status === "queued" ? `<button class="btn ghost xs" data-action="prepare-job" data-schedule="${esc(schedule.id)}" data-job="${esc(job.id)}">Preparar</button>` : ""}</div>`).join("")}</div></details>
+    ${next && !["paused", "cancelled", "completed"].includes(schedule.status) ? `<div class="sched-live">
+      <span class="sched-countdown ${running ? "now" : ""}" data-next="${esc(next.runAt)}">${icon("clock", "sm")} <b>próxima en …</b></span>
+      ${schedule.intervalMinutes ? `<span class="sched-pace">una cada ${schedule.intervalMinutes} min</span>` : schedule.perDay ? `<span class="sched-pace">hasta ${schedule.perDay}/día</span>` : ""}
+      <span class="sched-count">${published}/${jobs.length} · ${Math.round((published / total) * 100)}%</span>
+    </div>` : ""}
+    <details class="jobs-toggle"><summary>Ver ${jobs.length} publicación(es)</summary><div class="jobs">${jobs.map((job) => `<div class="job">${jobStatusIcon(job)}<span class="grow"><b>${esc(cleanGroupName(job.target?.name || ""))}</b> · ${esc((job.text || "").slice(0, 80))}${job.lastError ? `<br /><span class="err">${esc(job.lastError)}</span>` : ""}</span><span class="time">${job.status === "pending_review" ? "Pendiente de aprobación · " : job.status === "cancelled" ? "Cancelada · " : ""}${when(job.publishedAt || job.sentAt || job.cancelledAt || job.runAt)}</span>${job.status === "queued" ? `<button class="btn ghost xs" data-action="prepare-job" data-schedule="${esc(schedule.id)}" data-job="${esc(job.id)}">Preparar</button><button class="btn ghost xs" data-action="cancel-job" data-schedule="${esc(schedule.id)}" data-job="${esc(job.id)}" title="No publicar este destino">${icon("x", "xs")}</button>` : ""}</div>`).join("")}</div></details>
     <div class="actions">
       ${next ? `<button class="btn soft sm" data-action="prepare-job" data-schedule="${esc(schedule.id)}" data-job="${esc(next.id)}">${icon("eye", "sm")} ${schedule.autoPublish ? "Revisar siguiente" : "Preparar siguiente"}</button><button class="btn ghost sm" data-action="run-schedule" data-schedule="${esc(schedule.id)}">${icon("rocket", "sm")} Publicar pendientes ahora</button>` : ""}
       ${schedule.autoPublish && schedule.status !== "completed" ? `<button class="btn ghost sm" data-action="toggle-schedule" data-schedule="${esc(schedule.id)}" data-next="${schedule.status === "paused" ? "queued" : "paused"}">${icon(schedule.status === "paused" ? "play" : "pause", "sm")} ${schedule.status === "paused" ? "Reanudar" : "Pausar"}</button>` : ""}
       ${failed ? `<button class="btn ghost sm" data-action="retry-schedule" data-schedule="${esc(schedule.id)}">${icon("refresh", "sm")} Reintentar fallidas</button>` : ""}
+      ${cancellable ? `<button class="btn ghost sm" data-action="cancel-schedule" data-schedule="${esc(schedule.id)}">${icon("x", "sm")} Cancelar pendientes</button>` : ""}
       <button class="btn danger sm" data-action="delete-schedule" data-schedule="${esc(schedule.id)}">${icon("trash", "sm")} Quitar</button>
     </div>
   </article>`;
 }
 
 function jobStatusIcon(job) {
-  const map = { published: ["check", "var(--green)"], failed: ["alert", "var(--red)"], running: ["refresh", "var(--orange)"], queued: ["clock", "var(--violet)"] };
+  const map = { published: ["check", "var(--green)"], failed: ["alert", "var(--red)"], running: ["refresh", "var(--orange)"], queued: ["clock", "var(--violet)"], pending_review: ["eye", "var(--orange)"], cancelled: ["x", "var(--muted)"] };
   const [name, color] = map[job.status] || map.queued;
   return `<span style="color:${color}">${icon(name, "sm")}</span>`;
 }
@@ -1142,22 +1595,24 @@ function renderGroups() {
   const search = state.groupSearch.toLowerCase();
   const groups = state.groups.filter((group) => !search || group.name.toLowerCase().includes(search));
   const selected = state.selectedGroupIds.size;
+  const paged = pageSlice("groups", groups, 48);
   $("#view").innerHTML = `
     <div class="page-title"><div><span class="eyebrow">Comunidades</span><h1>Grupos</h1><p>${state.groups.length} grupos sincronizados. Seleccioná varios para publicar en todos o descargar sus publicaciones.</p></div>
       <div class="actions"><a class="btn soft" href="#/explorar">${icon("search", "sm")} Explorar grupos nuevos</a><button class="btn gray" data-action="scan-groups">${icon("refresh", "sm")} Actualizar grupos</button><a class="btn ghost" href="${BASE}/api/export?kind=groups&format=csv" download>${icon("download", "sm")} CSV</a></div></div>
-    <section class="card card-pad"><div class="toolbar"><input id="group-search" type="search" placeholder="Buscar grupos…" value="${esc(state.groupSearch)}" /><span class="tag violet">${selected} seleccionado(s)</span><button class="btn soft sm" data-action="groups-select-visible">Seleccionar visibles</button><button class="btn ghost sm" data-action="groups-clear">Limpiar</button><button class="btn primary sm" data-action="groups-publish" ${selected ? "" : "disabled"}>${icon("send", "sm")} Publicar en seleccionados</button><button class="btn gray sm" data-action="groups-posts" ${selected ? "" : "disabled"} title="Máximo 25 grupos por lectura">${icon("download", "sm")} Leer publicaciones</button></div></section>
-    ${groups.length ? `<div class="entity-grid">${groups.slice(0, state.groupLimit).map((group) => entityCard("group", group, state.selectedGroupIds.has(group.id))).join("")}</div>${groups.length > state.groupLimit ? `<div class="pager"><button class="btn gray" data-action="groups-more">Ver más (${groups.length - state.groupLimit} restantes)</button></div>` : ""}` : `<section class="card">${emptyState("users", search ? "Sin resultados" : "Sin grupos", search ? "Probá con otra búsqueda." : "Conectá Facebook y presioná “Actualizar grupos”.")}</section>`}`;
+    <section class="card card-pad"><div class="toolbar"><input id="group-search" type="search" placeholder="Buscar grupos…" value="${esc(state.groupSearch)}" /><span class="tag violet">${selected} seleccionado(s)</span><button class="btn soft sm" data-action="groups-select-visible">Seleccionar esta página</button>${groups.length ? `<button class="btn ghost sm" data-action="groups-select-all">Seleccionar todos (${groups.length})${search ? " encontrados" : ""}</button>` : ""}<button class="btn ghost sm" data-action="groups-clear">Limpiar</button><button class="btn primary sm" data-action="groups-publish" ${selected ? "" : "disabled"}>${icon("send", "sm")} Publicar en seleccionados</button><button class="btn gray sm" data-action="groups-posts" ${selected ? "" : "disabled"} title="Máximo 25 grupos por lectura">${icon("download", "sm")} Leer publicaciones</button></div></section>
+    ${groups.length ? `<div class="entity-grid" data-pager-top="groups">${paged.items.map((group) => entityCard("group", group, state.selectedGroupIds.has(group.id))).join("")}</div>${pagerHtml(paged, "grupos")}` : `<section class="card">${emptyState("users", search ? "Sin resultados" : "Sin grupos", search ? "Probá con otra búsqueda." : "Conectá Facebook y presioná “Actualizar grupos”.")}</section>`}`;
 }
 
 function renderPages() {
   const search = state.pageSearch.toLowerCase();
   const pages = state.pages.filter((page) => !search || page.name.toLowerCase().includes(search));
   const selected = state.selectedPageIds.size;
+  const paged = pageSlice("pages", pages, 48);
   $("#view").innerHTML = `
     <div class="page-title"><div><span class="eyebrow">Marcas</span><h1>Páginas</h1><p>Páginas que administrás. Publicá en una o en todas a la vez y descargá sus publicaciones.</p></div>
       <div class="actions"><button class="btn gray" data-action="scan-pages">${icon("refresh", "sm")} Actualizar páginas</button><a class="btn ghost" href="${BASE}/api/export?kind=pages&format=csv" download>${icon("download", "sm")} CSV</a></div></div>
     <section class="card card-pad"><div class="toolbar"><input id="page-search" type="search" placeholder="Buscar páginas…" value="${esc(state.pageSearch)}" /><span class="tag violet">${selected} seleccionada(s)</span><button class="btn soft sm" data-action="pages-select-visible">Seleccionar visibles</button><button class="btn primary sm" data-action="pages-publish" ${selected ? "" : "disabled"}>${icon("send", "sm")} Publicar en seleccionadas</button><button class="btn gray sm" data-action="pages-posts" ${state.pages.length ? "" : "disabled"}>${icon("download", "sm")} Leer publicaciones</button></div></section>
-    ${pages.length ? `<div class="entity-grid">${pages.map((page) => entityCard("page", page, state.selectedPageIds.has(page.id))).join("")}</div>` : `<section class="card">${emptyState("flag", search ? "Sin resultados" : "Sin páginas", search ? "Probá con otra búsqueda." : "Conectá Facebook y presioná “Actualizar páginas”. Solo aparecen las páginas que administra la cuenta.")}</section>`}`;
+    ${pages.length ? `<div class="entity-grid" data-pager-top="pages">${paged.items.map((page) => entityCard("page", page, state.selectedPageIds.has(page.id))).join("")}</div>${pagerHtml(paged, "páginas")}` : `<section class="card">${emptyState("flag", search ? "Sin resultados" : "Sin páginas", search ? "Probá con otra búsqueda." : "Conectá Facebook y presioná “Actualizar páginas”. Solo aparecen las páginas que administra la cuenta.")}</section>`}`;
 }
 
 function entityCard(type, item, selected) {
@@ -1176,12 +1631,13 @@ function entityCard(type, item, selected) {
 /* ------------------------------------------------------------------ Borradores */
 function renderDrafts() {
   const drafts = dedupedDrafts();
+  const paged = pageSlice("drafts", drafts, 15);
   $("#view").innerHTML = `
     <div class="page-title"><div><span class="eyebrow">Revisión humana</span><h1>Borradores de Niro</h1><p>Cada aviso nuevo genera un borrador de respuesta. Nada se envía sin tu confirmación.</p></div></div>
-    ${drafts.length ? drafts.slice(0, 60).map((draft) => {
+    ${drafts.length ? `<div data-pager-top="drafts">` + paged.items.map((draft) => {
       const event = state.events.find((item) => item.id === draft.eventId) || draft.event;
       return `<section class="card"><div class="card-head"><div style="display:flex;gap:10px;align-items:center;min-width:0">${avatar(event ? eventSender(event) : "Niro", { size: "sm", image: eventImage(event) })}<div style="min-width:0"><strong>${esc(event ? eventTitle(event) : "Aviso")}</strong><div class="time">${timeAgo(draft.createdAt)}</div></div></div><span class="tag ${draft.status === "reviewed" ? "green" : "orange"}">${draft.status === "reviewed" ? "Revisado" : "Para revisar"}</span></div><div class="card-body draft-box"><textarea data-draft-id="${esc(draft.id)}">${esc(draft.body)}</textarea><div class="actions" style="margin-top:8px"><button class="btn soft sm" data-action="save-draft" data-draft="${esc(draft.id)}">Guardar revisión</button>${event ? `<button class="btn ghost sm" data-action="select-event" data-event="${esc(event.id)}">Ver aviso</button>` : ""}</div></div></section>`;
-    }).join("") : `<section class="card">${emptyState("file", "Aún no hay borradores", "Los eventos nuevos generan un borrador para revisión humana.")}</section>`}`;
+    }).join("") + `</div>${pagerHtml(paged, "borradores")}` : `<section class="card">${emptyState("file", "Aún no hay borradores", "Los eventos nuevos generan un borrador para revisión humana.")}</section>`}`;
 }
 
 /* ------------------------------------------------------------------ Datos */
@@ -1192,15 +1648,16 @@ function renderData() {
   const exportsList = [["all", "json", "Todo (JSON)"], ["groups", "csv", "Grupos (CSV)"], ["pages", "csv", "Páginas (CSV)"], ["chats", "json", "Chats (JSON)"], ["messages", "csv", "Mensajes (CSV)"], ["events", "csv", "Avisos (CSV)"], ["publications", "csv", "Historial publicado (CSV)"], ["posts", "csv", "Publicaciones descargadas (CSV)"], ["schedules", "json", "Programaciones (JSON)"]];
   $("#view").innerHTML = `
     <div class="page-title"><div><span class="eyebrow">Sistema</span><h1>Datos y sincronización</h1><p>Conexión con Facebook, sincronizaciones, base de datos PostgreSQL y descargas.</p></div></div>
+    ${connectionsCard()}
     <section class="card">
       <div class="card-head"><h3>Conexión con Facebook</h3><span class="tag ${connected ? "green" : ""}">${connected ? "Conectado" : "Sin conectar"}</span></div>
       <div class="card-body"><p style="color:var(--muted);font-size:13px">Niro usa un perfil de navegador separado (${esc(status.profilePath || "")}). La sesión se guarda solo en este equipo; tratá esa carpeta como una credencial.</p>
         ${status.remoteView ? "" : `<div class="automation" style="margin-top:10px"><span class="kpi-icon bg-violet">${icon("eye")}</span><div class="grow"><strong>Trabajar en segundo plano (sin ventana)</strong><small>${status.headless ? "Chrome publica y lee Facebook por detrás, sin abrir ventanas." : "Chrome se muestra en pantalla mientras trabaja."} ${status.browserMode ? `Ahora: ${status.browserMode === "headless" ? "segundo plano" : "ventana visible"}.` : ""}</small></div><button class="switch ${status.headless ? "on" : ""}" data-action="browser-mode" data-headless="${status.headless ? "false" : "true"}" aria-pressed="${Boolean(status.headless)}" aria-label="Segundo plano"></button></div>`}
-        ${status.remoteView ? `<div class="actions" style="margin-top:12px"><button class="btn primary" data-action="remote-view">${icon("login", "sm")} Abrir Facebook (iniciar sesión / revisar)</button>${connected ? `<button class="btn gray" data-action="close-browser">${icon("logout", "sm")} Cerrar navegador</button>` : ""}</div></div>` : `<div class="actions" style="margin-top:12px"><button class="btn primary" data-action="open-browser">${icon("login", "sm")} ${connected ? (status.browserMode === "headless" ? "Conectado en segundo plano" : "Traer ventana al frente") : "Conectar Facebook"}</button>${status.headless ? `<button class="btn gray" data-action="browser-mode" data-headless="false">${icon("eye", "sm")} Mostrar navegador (para iniciar sesión)</button>` : `<button class="btn gray" data-action="browser-mode" data-headless="true">${icon("eye", "sm")} Volver a segundo plano</button>`}${connected ? `<button class="btn gray" data-action="close-browser">${icon("logout", "sm")} Cerrar navegador</button>` : ""}</div></div>`}
+        ${status.remoteView ? `<div class="si-cta" style="margin-top:12px"><span class="kpi-icon bg-violet">${icon("login")}</span><div class="grow"><strong>Conectá sin captcha</strong><small>Iniciá sesión en Facebook en tu navegador de siempre (tu compu o tu celu) y pegá tu sesión acá: el servidor queda conectado sin pedir captcha. Es la forma recomendada.</small></div><button class="btn primary" data-action="session-import">${icon("login", "sm")} Conectar con mi sesión</button></div><div class="actions" style="margin-top:12px"><button class="btn gray" data-action="remote-view">${icon("eye", "sm")} Iniciar sesión acá (puede pedir captcha)</button>${connected ? `<button class="btn gray" data-action="close-browser">${icon("logout", "sm")} Cerrar navegador</button>` : ""}</div></div>` : `<div class="actions" style="margin-top:12px"><button class="btn primary" data-action="open-browser">${icon("login", "sm")} ${connected ? (status.browserMode === "headless" ? "Conectado en segundo plano" : "Traer ventana al frente") : "Conectar Facebook"}</button>${status.headless ? `<button class="btn gray" data-action="browser-mode" data-headless="false">${icon("eye", "sm")} Mostrar navegador (para iniciar sesión)</button>` : `<button class="btn gray" data-action="browser-mode" data-headless="true">${icon("eye", "sm")} Volver a segundo plano</button>`}${connected ? `<button class="btn gray" data-action="close-browser">${icon("logout", "sm")} Cerrar navegador</button>` : ""}</div></div>`}
     </section>
     <section class="card">
       <div class="card-head"><div><h3>Instagram · cuentas conectadas</h3><span class="sub">Se publica con Meta Business Suite usando la cuenta de Instagram vinculada a cada página. No se guardan contraseñas de Instagram.</span></div><button class="btn gray sm" data-action="ig-discover">${icon("refresh", "sm")} Revisar cuentas</button></div>
-      <div class="card-body"><div class="rows">${instagramAccounts().length ? instagramAccounts().map((account) => `<div class="row"><span class="avatar sm ${account.status === "connected" ? "solid-pink" : "solid-gray"}">${icon("image", "sm")}</span><span class="grow"><span class="title">${account.username ? "@" + esc(account.username) : "Sin Instagram"} · ${esc(account.pageName)}</span><span class="sub">${esc(account.statusDetail || "")} · revisada ${timeAgo(account.checkedAt)}</span></span><span class="tag ${account.status === "connected" ? "green" : account.status === "attention" ? "orange" : ""}">${{ connected: "Conectada", disconnected: "Desconectada", attention: "Requiere atención" }[account.status] || account.status}</span>${account.status !== "connected" ? `<button class="btn ghost xs" data-action="ig-connect" data-page="${esc(account.pageId)}">Conectar Instagram</button>` : ""}</div>`).join("") : '<p class="sub">Todavía no se revisaron las cuentas. Presioná “Revisar cuentas”.</p>'}</div></div>
+      <div class="card-body"><div class="rows">${instagramAccounts().length ? instagramAccounts().map((account) => `<div class="row"><span class="avatar sm ${account.status === "connected" ? "solid-pink" : "solid-gray"}">${icon("image", "sm")}</span><span class="grow"><span class="title">${account.username ? "@" + esc(account.username) : "Sin Instagram"} · ${esc(account.pageName)}</span><span class="sub">${esc(account.statusDetail || "")} · revisada ${timeAgo(account.checkedAt)}</span></span><span class="tag ${account.status === "connected" ? "green" : account.status === "attention" ? "orange" : ""}">${{ connected: "Conectada", disconnected: "Desconectada", attention: "Requiere atención" }[account.status] || account.status}</span>${account.status !== "connected" ? `<button class="btn ghost xs" data-action="ig-connect" data-page="${esc(account.pageId)}" title="Abre Business Suite en una pestaña nueva de tu navegador">${account.status === "attention" ? "Reconectar" : "Conectar"} Instagram ${icon("external", "xs")}</button><button class="btn ghost xs" data-action="ig-connect-remote" data-page="${esc(account.pageId)}" title="Hacerlo en el Chrome del servidor (ventana remota)">En el servidor</button>` : ""}</div>`).join("") : '<p class="sub">Todavía no se revisaron las cuentas. Presioná “Revisar cuentas”.</p>'}</div></div>
     </section>
     <section class="card" id="sync-panel">${renderSyncPanel()}</section>
     <section class="card">
@@ -1324,7 +1781,7 @@ function openModal(action) {
     story: ["Historia", "¿Compartir en tu historia?", "Será visible en tu historia de Facebook durante 24 horas.", "Compartir ahora"],
     group: ["Grupo", `¿Publicar en ${targets[0]?.name || "este grupo"}?`, "Será visible para los miembros del grupo.", "Publicar ahora"],
     page: ["Página", `¿Publicar en ${targets[0]?.name || "esta página"}?`, "Será visible para quienes siguen la página.", "Publicar ahora"],
-    bulk: ["Envío masivo", `¿Publicar en ${targets.length} destinos?`, `Niro publicará uno por uno con una pausa de ${spacingLabel} entre cada destino. Podés pausarlo desde Programación.`, `Publicar en ${targets.length}`],
+    bulk: ["Envío en grupos", `¿Publicar en ${targets.length} destino(s)?`, `${targets.filter((target) => target.type === "group").length > (action.perDay || 15) ? `Para no superar los límites de Facebook, Niro publicará de a poco: hasta ${action.perDay || 15} grupos por día (entre las ${action.fromHour ?? 8} y las ${action.toHour ?? 21} h), con pausas variables, y sigue al día siguiente hasta terminar. ` : "Niro publicará uno por uno con pausas variables entre cada grupo. "}Si Facebook limita el perfil, frena solo y retoma mañana. Podés pausarlo desde Programación.`, `Publicar en ${targets.length}`],
     schedule: ["Programación", `¿Publicar en ${cleanGroupName(targets[0]?.name || "el destino")}?`, "Se publicará esta entrada de la cola.", "Publicar ahora"],
     "run-schedule": ["Programación", "¿Publicar los pendientes ahora?", "Todas las publicaciones pendientes se enviarán una tras otra, con 45 s entre cada una.", "Publicar pendientes"],
     reply: ["Respuesta", "¿Enviar esta respuesta?", action.isMessenger ? "Se enviará un mensaje privado desde tu cuenta de Messenger." : "Se publicará una respuesta visible en el hilo original.", "Enviar respuesta"],
@@ -1362,7 +1819,7 @@ async function confirmModal() {
     else if (action.kind === "story") await request("/api/story", { method: "POST", body: JSON.stringify({ text: action.text, media, ai }) });
     else if (action.kind === "group") await request("/api/group-post", { method: "POST", body: JSON.stringify({ groupId: action.groupId, text: action.text, media, ai }) });
     else if (action.kind === "page") await request("/api/page-post", { method: "POST", body: JSON.stringify({ pageId: action.pageId, text: action.text, media, ai }) });
-    else if (action.kind === "bulk") await request("/api/publish/bulk", { method: "POST", body: JSON.stringify({ text: action.text, targets: action.targets, media, spacingSeconds: action.spacing, ai }) });
+    else if (action.kind === "bulk") await request("/api/publish/bulk", { method: "POST", body: JSON.stringify({ text: action.text, targets: action.targets, media, spacingSeconds: action.spacing, mode: action.mode, perDay: action.perDay, fromHour: action.fromHour, toHour: action.toHour, ai }) });
     else if (action.kind === "schedule") await request(`/api/schedules/${encodeURIComponent(action.scheduleId)}/publish`, { method: "POST", body: JSON.stringify({ jobId: action.jobId }) });
     else if (action.kind === "run-schedule") await request(`/api/schedules/${encodeURIComponent(action.scheduleId)}/run`, { method: "POST", body: "{}" });
     else if (action.kind === "reply") await request("/api/reply", { method: "POST", body: JSON.stringify({ eventId: action.eventId, text: action.text, actor: action.actor || null }) });
@@ -1475,6 +1932,33 @@ function insertEmoji(emoji) {
 /* ------------------------------------------------------------------ Acciones */
 let attachTarget = { owner: "composer", rowId: null };
 
+// La ventana del Chrome del servidor se abre en una pestaña nueva a pantalla completa (remote.html) en vez del
+// recuadro dentro del panel. Tiene que abrirse en el mismo clic (si no, el navegador la bloquea); si igual la
+// bloquea, queda el recuadro de siempre.
+let serverTabOpen = false;
+function openServerTab(mode, pageId, fallback) {
+  const query = new URLSearchParams({ modo: mode, ...(pageId ? { pagina: pageId } : {}) });
+  const tab = window.open(`${BASE}/remote.html?${query}`, "_blank");
+  if (!tab) { fallback(); return false; }
+  serverTabOpen = true;
+  return true;
+}
+
+// Al volver de la pestaña de Business Suite (Reconectar Instagram) se revisa sola esa página.
+let igReconnectWatch = null;
+function checkIgAfterReconnect() {
+  // Volvió de la pestaña del servidor (inició sesión, PIN…): se actualiza el estado de la conexión.
+  if (serverTabOpen && document.visibilityState === "visible") { serverTabOpen = false; refresh({ soft: false }).catch(() => {}); }
+  const watch = igReconnectWatch;
+  if (!watch || document.visibilityState !== "visible" || Date.now() - watch.at < 4000) return;
+  igReconnectWatch = null;
+  request("/api/instagram/discover", { method: "POST", body: JSON.stringify({ pageIds: [watch.pageId] }) })
+    .then(() => toast("Revisando la cuenta de Instagram… en un momento se actualiza su estado.", { timeout: 8000 }))
+    .catch((error) => toast(error.message, { error: true }));
+}
+window.addEventListener("focus", checkIgAfterReconnect);
+document.addEventListener("visibilitychange", checkIgAfterReconnect);
+
 function scanPosts(button, body = {}) {
   return startSync({ items: ["posts"], postsProfile: Boolean(body.postsProfile), postPageIds: body.postPageIds || [], postGroupIds: body.postGroupIds || [] }, button);
 }
@@ -1502,14 +1986,41 @@ const actions = {
   "ig-format": (el) => { state.composer.instagram.format = el.dataset.format; renderView(); },
   "go-accounts": () => navigate("#/datos"),
   "ig-discover": (el) => run(el, "Revisando…", async () => { await request("/api/instagram/discover", { method: "POST", body: "{}" }); toast("Revisando las cuentas de Instagram de tus páginas. Tarda unos minutos."); }),
-  "ig-connect": (el) => run(el, "Abriendo…", async () => {
-    const result = await request("/api/instagram/connect", { method: "POST", body: JSON.stringify({ pageId: el.dataset.page }) });
-    if (state.status?.remoteView) remoteView.open({ title: "Vincular Instagram", hint: "Completá la vinculación en Business Suite. Al terminar tocá Listo y después “Revisar cuentas”." });
-    else toast(result.message, { timeout: 12000 });
-    await refresh();
-  }),
+  // La vinculación queda guardada en la cuenta de Meta: se hace en una pestaña nueva del navegador de la persona
+  // (rápido, con su sesión y su huella). Al volver al panel se revisa sola esa página.
+  "ig-connect": (el) => {
+    const pageId = el.dataset.page;
+    window.open(`https://business.facebook.com/latest/settings/instagram_account?asset_id=${encodeURIComponent(pageId)}`, "_blank", "noopener");
+    igReconnectWatch = { pageId, at: Date.now() };
+    toast("Se abrió Business Suite en una pestaña nueva. Iniciá sesión en Instagram ahí y, al volver a esta pestaña, Niro revisa la cuenta sola.", { timeout: 14000 });
+  },
+  // Alternativa: hacerlo en el Chrome del servidor (ventana remota), por ejemplo desde un equipo sin sesión de Facebook.
+  "ig-connect-remote": (el) => {
+    const fallback = () => run(el, "Abriendo…", async () => {
+      const result = await request("/api/instagram/connect", { method: "POST", body: JSON.stringify({ pageId: el.dataset.page }) });
+      if (state.status?.remoteView) remoteView.open({ title: "Vincular Instagram", hint: "Completá la vinculación en Business Suite. Al terminar tocá Listo y después “Revisar cuentas”." });
+      else toast(result.message, { timeout: 12000 });
+      await refresh();
+    });
+    if (!state.status?.remoteView) return fallback();
+    if (openServerTab("instagram", el.dataset.page, fallback)) igReconnectWatch = { pageId: el.dataset.page, at: Date.now() };
+  },
   "set-mode": (el) => { state.composer.mode = el.dataset.mode; renderView(); },
-  attach: (el) => { attachTarget = { owner: el.dataset.target, rowId: el.dataset.rowId || null }; $("#file-input").click(); },
+  "niro-library": () => { niroLibrary.open = !niroLibrary.open; if (niroLibrary.open) loadNiroLibrary(); else renderView(); },
+  "niro-library-reload": () => loadNiroLibrary(),
+  "niro-pick": (el) => run(el, null, async () => {
+    const asset = niroLibrary.assets.find((a) => a.id === el.dataset.id);
+    const res = await fetch(`${BASE}/api/niro-media/${encodeURIComponent(el.dataset.id)}/file?use=1`);
+    if (!res.ok) { const p = await res.json().catch(() => ({})); throw new Error(p.error || "No se pudo traer la imagen de Niro."); }
+    const blob = await res.blob();
+    const ext = blob.type === "image/png" ? "png" : blob.type === "image/webp" ? "webp" : "jpg";
+    const name = `${String(asset?.title || "imagen-niro").replace(/[^\w\- ]+/g, "").trim().slice(0, 50) || "imagen-niro"}.${ext}`;
+    const uploaded = await uploadMediaFiles([new File([blob], name, { type: blob.type || "image/png" })]);
+    state.composer.media.push(...uploaded);
+    renderView();
+    if (uploaded.length) toast("Imagen de la biblioteca adjuntada.");
+  }),
+  attach: (el) => { attachTarget = { owner: el.dataset.target, rowId: el.dataset.rowId || null, eventId: el.dataset.event || null }; $("#file-input").click(); },
   emoji: (el) => { const target = $(el.dataset.target); if (target) openEmoji(el, target); },
   "remove-media": (el) => {
     const c = state.composer;
@@ -1529,23 +2040,42 @@ const actions = {
       const date = new Date(); date.setDate(date.getDate() + 1); date.setHours(9, 0, 0, 0);
       c.rows.push(newRow(date));
     } else {
+      // Cada fecha que se agrega va al día siguiente de la anterior, A LA MISMA HORA (una publicación por día).
+      // Antes se sumaban +10 min por día: la hora se iba corriendo y, tras varios días, la tanda terminaba cayendo
+      // de madrugada. La primera, 10 minutos desde ahora.
       const last = c.rows.at(-1);
-      c.rows.push(newRow(last ? new Date(Date.parse(last.runAt) + 60 * 60_000) : new Date(Date.now() + 10 * 60_000)));
+      c.rows.push(newRow(last ? new Date(Date.parse(last.runAt) + 24 * 60 * 60_000) : new Date(Date.now() + 10 * 60_000)));
     }
     renderView();
   },
   "remove-row": (el) => { state.composer.rows = state.composer.rows.filter((row) => row.id !== el.dataset.rowId); renderView(); },
   "select-visible": () => {
     const c = state.composer;
-    $$("#targets-box input[data-target-id]").forEach((input) => (input.dataset.targetType === "group" ? c.groupIds : c.pageIds).add(input.dataset.targetId));
+    $$("#targets-box input[data-target-id]:not(:disabled)").forEach((input) => {
+      const { targetType, targetId } = input.dataset;
+      if (targetType === "group") c.groupIds.add(targetId);
+      else if (targetType === "page") c.pageIds.add(targetId);
+      else if (targetType === "wa_group") c.whatsapp.groupIds.add(targetId);
+    });
     renderTargets(); renderPreview();
   },
-  "clear-targets": () => { const c = state.composer; c.groupIds.clear(); c.pageIds.clear(); c.includeProfile = false; c.includeStory = false; renderTargets(); renderPreview(); },
+  // Todos los de la búsqueda actual, estén o no en la página que se ve.
+  "select-all-targets": () => {
+    const c = state.composer;
+    const search = c.targetSearch.toLowerCase();
+    const matches = (item) => !search || item.name.toLowerCase().includes(search);
+    if (c.destination !== "pages") state.groups.filter(matches).forEach((group) => c.groupIds.add(group.id));
+    if (c.destination !== "groups") state.pages.filter(matches).forEach((page) => c.pageIds.add(page.id));
+    const waInfo = whatsappInfo();
+    if (["all", "groups"].includes(c.destination) && waInfo.enabled && waInfo.connected) (waInfo.groups || []).filter((group) => matches(group) && group.canSend !== false).forEach((group) => c.whatsapp.groupIds.add(group.id));
+    renderTargets(); renderPreview();
+  },
+  "clear-targets": () => { const c = state.composer; c.groupIds.clear(); c.pageIds.clear(); c.includeProfile = false; c.includeStory = false; c.whatsapp.status = false; c.whatsapp.groupIds.clear(); renderTargets(); renderPreview(); },
   "publish-now": (el) => publishNow(el),
   "save-schedule": (el) => saveSchedule(el),
 
   "select-event": (el) => { closeDropdown(); selectEvent(el.dataset.event); },
-  "set-notif-filter": (el) => { state.notifFilter = el.dataset.filter; navigate("#/notificaciones"); },
+  "set-notif-filter": (el) => { state.notifFilter = el.dataset.filter; resetPager("notif"); navigate("#/notificaciones"); },
   "toggle-read": async (el) => {
     const item = getEvent(el.dataset.event);
     if (!item) return;
@@ -1562,25 +2092,42 @@ const actions = {
   "bell-filter": (el) => { state.bellFilter = el.dataset.filter; showDropdown("bell", $("#top-bell"), { force: true }); },
   "prepare-reply": async (el) => {
     const item = getEvent(el.dataset.event);
-    const text = $("#reply-text")?.value.trim();
     if (!item) return;
-    if (!text) { toast("Escribí una respuesta.", { error: true }); return; }
-    // Mensaje privado (Messenger): directo, como un chat. Comentario público: con confirmación.
-    if (item.source === "messenger") {
-      await run(el, "Enviando…", async () => {
-        await request("/api/reply", { method: "POST", body: JSON.stringify({ eventId: item.id, text }) });
-        const field = $("#reply-text");
-        if (field) field.value = "";
-        toast("Mensaje enviado.");
-        await refresh({ soft: true });
-      });
-      return;
-    }
-    await run(el, "Abriendo hilo…", async () => {
-      await request("/api/reply/prepare", { method: "POST", body: JSON.stringify({ eventId: item.id, text }) });
-      openModal({ kind: "reply", text, eventId: item.id, isMessenger: false });
+    const text = ($("#reply-text")?.value || "").trim();
+    const media = replyMedia.get(item.id) || [];
+    if (!text && !media.length) { toast("Escribí un mensaje o adjuntá una imagen.", { error: true }); return; }
+    // Chat o comentario: se envía directo, como en Facebook (sin ventana de confirmación).
+    await run(el, "Enviando…", async () => {
+      const result = await request("/api/reply", { method: "POST", body: JSON.stringify({ eventId: item.id, text, media: media.map((m) => m.id) }) });
+      replyDrafts.delete(item.id);
+      replyMedia.delete(item.id);
+      const target = getEvent(item.id);
+      if (target && result.event) { target.replies = result.event.replies; target.read = true; }
+      toast(isChatEvent(item) ? "Mensaje enviado." : "Respuesta publicada.");
+      renderView();
+      const box = $("#ev-chat"); if (box) box.scrollTop = box.scrollHeight;
     });
   },
+  "remove-reply-media": (el) => {
+    replyMedia.set(el.dataset.event, (replyMedia.get(el.dataset.event) || []).filter((m) => m.id !== el.dataset.media));
+    renderView();
+  },
+
+  "event-detail": (el) => run(el, null, async () => {
+    const item = getEvent(el.dataset.event);
+    if (item) { item.detail = { ...(item.detail || {}), status: "pending" }; renderView(); }
+    const result = await request(`/api/events/${encodeURIComponent(el.dataset.event)}/detail`, { method: "POST", body: "{}" });
+    const target = getEvent(el.dataset.event);
+    if (target && result.event) target.detail = result.event.detail;
+    renderView();
+  }),
+  "event-suggest": (el) => run(el, "Pensando…", async () => {
+    const result = await request(`/api/events/${encodeURIComponent(el.dataset.event)}/suggest`, { method: "POST", body: "{}" });
+    const target = getEvent(el.dataset.event);
+    if (target) target.suggestion = result.suggestion;
+    renderView();
+  }),
+  "use-suggestion": () => { const sug = $("#ai-suggestion"); const reply = $("#reply-text"); if (sug && reply) { reply.value = sug.value; if (reply.dataset.replyEvent) replyDrafts.set(reply.dataset.replyEvent, sug.value); reply.focus(); reply.scrollIntoView({ block: "center", behavior: "smooth" }); } },
   "use-draft": (el) => { const draft = $(`[data-draft-id="${CSS.escape(el.dataset.draft)}"]`); const reply = $("#reply-text"); if (draft && reply) { reply.value = draft.value; reply.focus(); } },
   "save-draft": (el) => {
     const textarea = $(`[data-draft-id="${CSS.escape(el.dataset.draft)}"]`);
@@ -1591,21 +2138,43 @@ const actions = {
     });
   },
 
-  "select-chat": (el) => { state.selectedChatId = el.dataset.chat; renderView(); },
+  "select-chat": (el) => { state.selectedChatId = el.dataset.chat; state.chatAi.delete(el.dataset.chat); renderView(); },
+  "chat-suggest": (el) => run(el, null, async () => {
+    const chatId = el.dataset.chat;
+    const result = await request(`/api/chats/${encodeURIComponent(chatId)}/suggest`, { method: "POST", body: "{}" });
+    const sug = result.suggestion;
+    if (sug.shouldReply === false || !sug.reply) { toast(sug.reason || "La IA sugiere no responder este mensaje.", { title: "Sugerencia de la IA" }); return; }
+    chatDrafts.set(chatId, sug.reply);
+    const field = $("#chat-reply");
+    if (field && state.selectedChatId === chatId) { field.value = sug.reply; field.focus(); field.style.height = "auto"; field.style.height = `${Math.min(140, field.scrollHeight)}px`; }
+    toast(sug.escalate ? "La IA recomienda que lo revise una persona antes de enviar." : "Revisala y enviala cuando quieras.", { title: "Respuesta sugerida por la IA" });
+  }),
+  "chat-ai-pause": (el) => run(el, null, async () => {
+    const release = el.dataset.release === "1";
+    const result = await request("/api/ai/threads/takeover", { method: "POST", body: JSON.stringify({ threadKey: `chat:${el.dataset.chat}`, release, agent: profileName() }) });
+    if (state.ai.settings) state.ai.settings.takeovers = result.takeovers;
+    toast(release ? "La IA vuelve a responder este chat." : "IA pausada en este chat: lo atendés vos.");
+    renderView();
+  }),
   "open-chat-view": (el) => { state.selectedChatId = el.dataset.chat; closeDropdown(); navigate("#/messenger"); },
   "chat-reply": async (el) => {
     const chat = state.chats.find((item) => item.id === el.dataset.chat);
-    const linked = chat && chatEvent(chat);
     const text = $("#chat-reply")?.value.trim();
-    if (!linked) return;
+    if (!chat) return;
     if (!text) { toast("Escribí un mensaje.", { error: true }); return; }
     // Es un chat: se envía directo, sin ventana de confirmación (como en WhatsApp/Messenger).
-    await run(el, "Enviando…", async () => {
-      await request("/api/reply", { method: "POST", body: JSON.stringify({ eventId: linked.id, text }) });
+    await run(el, null, async () => {
+      await request("/api/reply", { method: "POST", body: JSON.stringify({ chatId: chat.id, text }) });
+      chatDrafts.delete(chat.id);
       const field = $("#chat-reply");
       if (field) field.value = "";
+      // Se ve enseguida en la conversación, sin esperar a la próxima sincronización.
+      const shown = state.chatMessages.get(chat.id) || [];
+      state.chatMessages.set(chat.id, [...shown, { text, fromMe: true, sentAt: new Date().toISOString() }]);
+      state.chatAi.delete(chat.id);
       toast("Mensaje enviado.");
-      await refresh({ soft: true });
+      await refresh({ soft: true, parts: ["status", "events", "chats"] });
+      const body = $(".conv-body"); if (body) body.scrollTop = body.scrollHeight;
     });
   },
   "sync-chat": (el) => run(el, "Sincronizando…", async () => {
@@ -1628,8 +2197,20 @@ const actions = {
     }
     return runOpenUrl(el);
   },
-  "open-browser": (el) => run(el, "Conectando…", async () => { closeDropdown(); await request("/api/browser/open", { method: "POST", body: "{}" }); await refresh(); if (state.status?.remoteView) remoteView.open(); else toast("Perfil de Facebook abierto. Iniciá sesión si lo solicita."); }),
-  "remote-view": (el) => run(el, "Abriendo…", async () => { closeDropdown(); await request("/api/browser/open", { method: "POST", body: "{}" }); remoteView.open(); }),
+  "open-browser": (el) => {
+    closeDropdown();
+    if (state.status?.remoteView) return actions["remote-view"](el);
+    return run(el, "Conectando…", async () => { await request("/api/browser/open", { method: "POST", body: "{}" }); await refresh(); toast("Perfil de Facebook abierto. Iniciá sesión si lo solicita."); });
+  },
+  // La conexión de WhatsApp se maneja en Niro (el panel no se vincula a WhatsApp): se abre el inicio de Niro,
+  // que tiene el botón de estado/QR de WhatsApp.
+  "open-niro-whatsapp": () => { window.top.location.assign("/dashboard"); },
+  "remote-view": (el) => {
+    closeDropdown();
+    openServerTab("login", null, () => run(el, "Abriendo…", async () => { await request("/api/browser/open", { method: "POST", body: "{}" }); remoteView.open(); }));
+  },
+  // Pegar la sesión exportada desde el navegador propio (sin captcha); alternativa a iniciar sesión en el servidor.
+  "session-import": () => { closeDropdown(); sessionImport.open(); },
   "close-browser": (el) => run(el, null, async () => { closeDropdown(); await request("/api/browser/close", { method: "POST", body: "{}" }); await refresh(); toast("Navegador cerrado. Monitoreo y automatización detenidos."); }),
   "scan-now": (el) => run(el, "Actualizando…", async () => { const result = await request("/api/scan", { method: "POST", body: "{}" }); await refresh(); toast(`${result.newCount} aviso(s) nuevo(s).`, { title: "Bandeja actualizada" }); }),
   "sync-all": () => { closeDropdown(); navigate("#/datos"); },
@@ -1644,7 +2225,7 @@ const actions = {
   "sync-pages-all": () => saveSyncSettings({ postPageIds: state.pages.map((page) => page.id) }),
   "sync-pages-none": () => saveSyncSettings({ postPageIds: [] }),
   "scan-profile": (el) => run(el, "Leyendo…", async () => { await request("/api/profile/scan", { method: "POST", body: "{}" }); await refresh(); toast("Perfil actualizado."); }),
-  "scan-groups": (el) => run(el, "Leyendo grupos…", async () => { const result = await request("/api/groups/scan", { method: "POST", body: "{}" }); await refresh(); toast(`${result.groups.length} grupo(s) encontrados.`); }),
+  "scan-groups": (el) => run(el, "Leyendo grupos…", async () => { const result = await request("/api/groups/scan", { method: "POST", body: "{}" }); await refresh(); try { state.whatsapp = await request("/api/whatsapp/state?force=1"); renderTargets(); } catch { /* WhatsApp no disponible */ } toast(`${result.groups.length} grupo(s) encontrados.`); }),
   "scan-pages": (el) => run(el, "Leyendo páginas…", async () => { const result = await request("/api/pages/scan", { method: "POST", body: "{}" }); await refresh(); toast(`${result.pages.length} página(s) encontradas.`); }),
   "scan-posts": (el) => startSync({ items: ["posts"] }, el),
   demo: (el) => run(el, null, async () => { const result = await request("/api/demo", { method: "POST", body: "{}" }); await refresh(); toast(`${result.newCount} ejemplo(s) cargados.`); }),
@@ -1663,9 +2244,10 @@ const actions = {
     toast(enabled ? "Publicaciones automáticas pausadas." : "Publicaciones automáticas activadas.");
   }),
 
-  "cal-prev": () => { state.calMonth.setMonth(state.calMonth.getMonth() - 1); renderView(); },
-  "cal-next": () => { state.calMonth.setMonth(state.calMonth.getMonth() + 1); renderView(); },
-  "cal-today": () => { const d = new Date(); d.setDate(1); d.setHours(0, 0, 0, 0); state.calMonth = d; renderView(); },
+  "cal-prev": () => { if (calendar.view === "week") calendar.weekStart.setDate(calendar.weekStart.getDate() - 7); else state.calMonth.setMonth(state.calMonth.getMonth() - 1); renderView(); },
+  "cal-next": () => { if (calendar.view === "week") calendar.weekStart.setDate(calendar.weekStart.getDate() + 7); else state.calMonth.setMonth(state.calMonth.getMonth() + 1); renderView(); },
+  "cal-today": () => { const d = new Date(); d.setDate(1); d.setHours(0, 0, 0, 0); state.calMonth = d; calendar.weekStart = mondayOf(new Date()); renderView(); },
+  "cal-view": (el) => { calendar.view = el.dataset.view === "week" ? "week" : "month"; storage.set("niro-cal-view", calendar.view); renderView(); },
   "cal-day": (el) => {
     const date = new Date(el.dataset.date);
     date.setHours(9, 0, 0, 0);
@@ -1708,6 +2290,20 @@ const actions = {
     await refresh({ soft: false });
     toast("Publicaciones fallidas listas para reintentar.");
   }),
+  "cancel-schedule": async (el) => {
+    const confirmed = await dialogs.confirm({ title: "¿Cancelar lo pendiente?", message: "Las publicaciones que todavía no salieron quedan como «Cancelada» en el historial. Lo que ya se publicó no se toca.", confirmLabel: "Cancelar pendientes", tone: "danger" });
+    if (!confirmed) return null;
+    return run(el, null, async () => {
+      await request(`/api/schedules/${encodeURIComponent(el.dataset.schedule)}`, { method: "PATCH", body: JSON.stringify({ status: "cancelled" }) });
+      await refresh({ soft: false });
+      toast("Publicaciones pendientes canceladas.");
+    });
+  },
+  "cancel-job": (el) => run(el, null, async () => {
+    await request(`/api/schedules/${encodeURIComponent(el.dataset.schedule)}`, { method: "PATCH", body: JSON.stringify({ cancelJobId: el.dataset.job }) });
+    await refresh({ soft: false });
+    toast("Ese destino no se va a publicar.");
+  }),
   "delete-schedule": async (el) => {
     const confirmed = await dialogs.confirm({ title: "¿Quitar esta programación?", message: "Se quitan también todas sus publicaciones pendientes. Lo que ya se publicó no se toca.", confirmLabel: "Quitar programación", tone: "danger" });
     if (!confirmed) return null;
@@ -1720,8 +2316,8 @@ const actions = {
 
   "posts-tab": (el) => { state.postsTab = el.dataset.tab; renderView(); },
 
-  "groups-more": () => { state.groupLimit += 60; renderView(); },
-  "groups-select-visible": () => { const q = state.groupSearch.toLowerCase(); state.groups.filter((group) => !q || group.name.toLowerCase().includes(q)).slice(0, state.groupLimit).forEach((group) => state.selectedGroupIds.add(group.id)); renderView(); },
+  "groups-select-visible": () => { const q = state.groupSearch.toLowerCase(); pageSlice("groups", state.groups.filter((group) => !q || group.name.toLowerCase().includes(q)), 48).items.forEach((group) => state.selectedGroupIds.add(group.id)); renderView(); },
+  "groups-select-all": () => { const q = state.groupSearch.toLowerCase(); state.groups.filter((group) => !q || group.name.toLowerCase().includes(q)).forEach((group) => state.selectedGroupIds.add(group.id)); renderView(); },
   "groups-clear": () => { state.selectedGroupIds.clear(); renderView(); },
   "groups-publish": () => { const c = state.composer; c.destination = "groups"; c.groupIds = new Set(state.selectedGroupIds); c.mode = "now"; navigate("#/publicar"); },
   "groups-posts": (el) => scanPosts(el, { postGroupIds: [...state.selectedGroupIds].slice(0, 50) }),
@@ -1802,6 +2398,7 @@ document.addEventListener("input", (event) => {
     renderPreview();
   } else if (target.id === "target-search") {
     c.targetSearch = target.value;
+    resetPager("composer-groups"); resetPager("composer-wa");
     const position = target.selectionStart;
     renderTargets();
     const field = $("#target-search"); field.focus(); field.setSelectionRange(position, position);
@@ -1809,9 +2406,10 @@ document.addEventListener("input", (event) => {
     const row = c.rows.find((item) => item.id === target.closest("[data-row]")?.dataset.row);
     if (row) row[target.dataset.rowField] = target.value;
     updateComposerHints();
-  } else if (target.id === "group-search") { state.groupSearch = target.value; state.groupLimit = 60; rerenderKeepingFocus("group-search"); }
-  else if (target.id === "page-search") { state.pageSearch = target.value; rerenderKeepingFocus("page-search"); }
-  else if (target.id === "chat-search") { state.chatSearch = target.value; rerenderKeepingFocus("chat-search"); }
+  } else if (target.id === "group-search") { state.groupSearch = target.value; resetPager("groups"); rerenderKeepingFocus("group-search"); }
+  else if (target.id === "page-search") { state.pageSearch = target.value; resetPager("pages"); rerenderKeepingFocus("page-search"); }
+  else if (target.id === "chat-search") { state.chatSearch = target.value; resetPager("chats"); rerenderKeepingFocus("chat-search"); }
+  else if (target.id === "chat-reply" && state.selectedChatId) chatDrafts.set(state.selectedChatId, target.value);
   else if (target.id === "global-search") renderSearch(target.value);
   else if (target.id === "sync-group-search") {
     state.syncGroupSearch = target.value;
@@ -1841,13 +2439,18 @@ document.addEventListener("change", async (event) => {
   if (target.dataset.targetType) {
     const { targetType, targetId } = target.dataset;
     if (targetType === "instagram") { c.instagram.ids[target.checked ? "add" : "delete"](targetId); renderTargets(); renderPreview(); return; }
+    if (targetType === "wa_status") { c.whatsapp.status = target.checked; renderTargets(); renderPreview(); return; }
+    if (targetType === "wa_group") { c.whatsapp.groupIds[target.checked ? "add" : "delete"](targetId); renderTargets(); renderPreview(); return; }
     if (targetType === "profile") c.includeProfile = target.checked;
     else if (targetType === "story") c.includeStory = target.checked;
     else (targetType === "group" ? c.groupIds : c.pageIds)[target.checked ? "add" : "delete"](targetId);
     renderTargets();
     renderPreview();
   } else if (target.id === "spacing") c.spacing = Number(target.value);
-  else if (target.id === "confirm-publish") { storage.set("niro-confirm-publish", target.checked); updateComposerHints(); }
+  else if (target.id === "pace-mode") { c.paceMode = target.value; const preset = { conservador: 8, equilibrado: 15, rendimiento: 25, alto: 40 }[target.value]; if (preset) c.perDay = preset; renderView(); }
+  else if (target.id === "pace-perday") c.perDay = Math.max(1, Math.min(200, Number(target.value) || 15));
+  else if (target.id === "pace-from") c.fromHour = Math.max(0, Math.min(23, Number(target.value) || 0));
+  else if (target.id === "pace-to") c.toHour = Math.max(1, Math.min(24, Number(target.value) || 21));
   else if (target.id === "schedule-auto") { c.auto = target.checked; storage.set("niro-schedule-auto", target.checked); }
   else if (target.dataset.selectGroup) { state.selectedGroupIds[target.checked ? "add" : "delete"](target.dataset.selectGroup); renderView(); }
   else if (target.dataset.selectPage) { state.selectedPageIds[target.checked ? "add" : "delete"](target.dataset.selectPage); renderView(); }
@@ -1858,6 +2461,11 @@ document.addEventListener("change", async (event) => {
     if (!files.length) return;
     await run(null, null, async () => {
       const uploaded = await uploadMediaFiles(files);
+      if (attachTarget.owner === "reply" && attachTarget.eventId) {
+        replyMedia.set(attachTarget.eventId, [...(replyMedia.get(attachTarget.eventId) || []), ...uploaded].slice(0, 10));
+        if (state.route === "notificaciones") renderView();
+        return;
+      }
       if (attachTarget.owner === "row") { const row = c.rows.find((item) => item.id === attachTarget.rowId); if (row) row.media.push(...uploaded); }
       else c.media.push(...uploaded);
       if (state.route === "publicar") renderView();
@@ -1866,12 +2474,20 @@ document.addEventListener("change", async (event) => {
   }
 });
 
+document.addEventListener("input", (event) => {
+  if (event.target?.id === "reply-text" && event.target.dataset.replyEvent) replyDrafts.set(event.target.dataset.replyEvent, event.target.value);
+});
+
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape") {
     if (!$("#modal").classList.contains("hidden")) closeModal();
     closeDropdown();
     $("#emoji-picker").classList.add("hidden");
     $("#search-results").classList.add("hidden");
+  }
+  if (event.key === "Enter" && !event.shiftKey && event.target.id === "reply-text") {
+    event.preventDefault();
+    $("[data-action='prepare-reply']")?.click();
   }
   if (event.key === "Enter" && !event.shiftKey && event.target.id === "chat-reply") {
     event.preventDefault();
@@ -1901,6 +2517,12 @@ const AI_STATUS_META = {
 const AI_MODE_LABELS = { inherit: "Heredar", automatic: "Automático", supervised: "Supervisado", notify: "Solo notificar", off: "Apagado" };
 const PROMPT_FIELDS = [
   ["topic", "Tema", "producto, servicio, soporte, opinión…"],
+  ["product", "Producto o servicio", "nombre del producto de esta campaña"],
+  ["price", "Precio o condición comercial", "Gs. 1.500.000 / 12 cuotas…"],
+  ["stock", "Disponibilidad / stock", "en stock, por encargo, últimas unidades…"],
+  ["promo", "Promoción vigente", "10% off, 2x1, envío gratis…"],
+  ["delivery", "Entrega / envío", "retiro, delivery a todo el país, costo…"],
+  ["warranty", "Garantía", "6 meses, 1 año…"],
   ["offer", "Qué se ofrece o comunica", ""],
   ["facts", "Datos autorizados para responder", "precios, condiciones, horarios, stock…"],
   ["faq", "Preguntas frecuentes", "P: … R: …"],
@@ -1910,17 +2532,37 @@ const PROMPT_FIELDS = [
   ["instructions", "Instrucciones adicionales", ""],
 ];
 
-state.ai = { settings: null, stats: null, prompts: [], departments: [], interactions: [], leads: [], audit: [], tab: "bandeja", status: "pending", category: "", channel: "", test: null, editingPrompt: null, openAudit: null };
+const CHANNEL_LABELS = { comment: "Comentarios", mention: "Menciones", messenger: "Messenger", marketplace: "Marketplace" };
+const CHANNEL_KEYS = { comment: "comments", mention: "mentions", messenger: "messenger", marketplace: "marketplace" };
+state.ai = { settings: null, stats: null, prompts: [], departments: [], requirements: null, interactions: [], total: 0, leads: [], leadsTotal: 0, audit: [], auditTotal: 0, tab: "bandeja", status: "pending", category: "", channel: "", test: null, editingPrompt: null, openAudit: null };
+state.aiStripOpen = null;
 
+// La bandeja, los prospectos y el historial se piden de a una página al servidor.
 async function loadAi({ render = true } = {}) {
+  const inbox = pagerOf("ai-inbox", 10);
+  inbox.onChange = () => loadAi().catch((error) => toast(error.message, { error: true }));
+  const onRoute = state.route === "respuestas";
+  const filters = Object.entries({ status: state.ai.status, category: state.ai.category, channel: state.ai.channel }).filter(([, value]) => value);
   const [aiState, list] = await Promise.all([
     request("/api/ai/state"),
-    request(`/api/ai/interactions?${new URLSearchParams(Object.entries({ status: state.ai.status, category: state.ai.category, channel: state.ai.channel }).filter(([, value]) => value))}`),
+    onRoute ? request(`/api/ai/interactions?${new URLSearchParams([...filters, ["page", inbox.page], ["pageSize", inbox.size]])}`) : null,
   ]);
-  Object.assign(state.ai, { settings: aiState.settings, stats: aiState.stats, prompts: aiState.prompts, departments: aiState.departments, interactions: list.interactions });
-  if (state.ai.tab === "prospectos") state.ai.leads = (await request("/api/ai/leads")).leads;
-  if (state.ai.tab === "historial") state.ai.audit = (await request("/api/ai/audit")).audit;
-  if (render && state.route === "respuestas" && !isTyping()) renderView();
+  Object.assign(state.ai, { settings: aiState.settings, stats: aiState.stats, prompts: aiState.prompts, departments: aiState.departments, requirements: aiState.requirements });
+  if (list) { Object.assign(state.ai, { interactions: list.interactions, total: list.total, inboxLoaded: true }); inbox.page = list.page; }
+  if (onRoute && state.ai.tab === "prospectos") {
+    const pager = pagerOf("ai-leads", 25);
+    pager.onChange = inbox.onChange;
+    const result = await request(`/api/ai/leads?page=${pager.page}&pageSize=${pager.size}`);
+    Object.assign(state.ai, { leads: result.leads, leadsTotal: result.total });
+  }
+  if (onRoute && state.ai.tab === "historial") {
+    const pager = pagerOf("ai-audit", 50);
+    pager.onChange = inbox.onChange;
+    const result = await request(`/api/ai/audit?page=${pager.page}&pageSize=${pager.size}`);
+    Object.assign(state.ai, { audit: result.audit, auditTotal: result.total });
+  }
+  if (state.route === "messenger" && state.selectedChatId) await loadChatAi(state.selectedChatId, { render: false });
+  if (render && ["respuestas", "notificaciones", "messenger"].includes(state.route) && !isTyping()) renderView();
 }
 
 function accountOptions() {
@@ -1932,9 +2574,9 @@ function accountOptions() {
 
 function renderAi() {
   const ai = state.ai;
-  if (!ai.settings) {
+  if (!ai.settings || !ai.inboxLoaded) {
     $("#view").innerHTML = `<div class="card empty"><span class="empty-icon">${icon("sparkles")}</span><strong>Cargando respuestas con IA…</strong></div>`;
-    loadAi().catch((error) => toast(error.message, { error: true }));
+    if (!ai.loadingInbox) { ai.loadingInbox = true; loadAi().catch((error) => toast(error.message, { error: true })).finally(() => { ai.loadingInbox = false; }); }
     return;
   }
   const settings = ai.settings;
@@ -1949,6 +2591,7 @@ function renderAi() {
       <button class="btn ${settings.emergencyStop ? "success" : "danger"}" data-action="ai-emergency">${icon(settings.emergencyStop ? "play" : "pause", "sm")} ${settings.emergencyStop ? "Reanudar envíos automáticos" : "Parada de emergencia"}</button>
     </section>
     ${settings.emergencyStop ? `<section class="card card-pad" style="border-color:var(--red);background:var(--red-soft)"><strong>Parada de emergencia activa.</strong> Niro sigue recibiendo y redactando, pero nada se envía solo: todo queda pendiente de aprobación.</section>` : ""}
+    ${aiChecklist()}
     <section class="kpis">
       ${kpi("clock", "bg-orange", counts.pending || 0, "Pendientes de aprobar", "#/respuestas")}
       ${kpi("send", "bg-green", counts.sent || 0, "Enviadas", "#/respuestas")}
@@ -1960,6 +2603,24 @@ function renderAi() {
     ${{ bandeja: aiInbox, publicaciones: aiByPost, instrucciones: aiPrompts, configuracion: aiSettings, prospectos: aiLeads, historial: aiAudit, probar: aiTest }[ai.tab]()}`;
 }
 
+// Qué le falta al módulo para funcionar. Solo aparece si está prendido y algo no está en orden.
+function aiChecklist() {
+  const settings = state.ai.settings;
+  const need = state.ai.requirements;
+  if (!settings?.enabled || !need) return "";
+  const problems = [];
+  if (!state.ai.stats?.apiConfigured) problems.push("Falta la clave de la IA de Niro (NIRO_AI_API_KEY) en el servidor: sin ella no se puede redactar ninguna respuesta.");
+  if (!need.session) problems.push('La sesión de Facebook no está iniciada. Conectala en <a href="#/datos">Datos y sincronización</a>.');
+  if (!need.monitor) problems.push('El monitoreo de avisos está apagado: no llega ningún comentario ni mensaje nuevo. <button class="link-btn" data-action="toggle-monitor">Prenderlo ahora</button>');
+  else if (need.monitorError) problems.push(`La última revisión de avisos falló: ${esc(need.monitorError)}`);
+  else if (!need.browserOpen) problems.push('Facebook todavía no está abierto en el servidor: se abre solo con la próxima revisión de avisos (en un minuto). Si sigue así, conectalo en <a href="#/datos">Datos y sincronización</a>.');
+  if (need.needsNotifications && !need.notifications) problems.push('El monitoreo no está revisando las notificaciones: los comentarios no llegan. Activalo en <a href="#/datos">Datos y sincronización</a>.');
+  if (need.needsChats && !need.chats) problems.push('El monitoreo no está revisando los chats: los mensajes de Messenger no llegan. Activalo en <a href="#/datos">Datos y sincronización</a>.');
+  if (!Object.values(settings.channels).some(Boolean)) problems.push("No hay ningún canal activado: elegí al menos uno en Configuración.");
+  if (!problems.length) return `<section class="card card-pad ai-check ok">${icon("check", "sm")} <span>Todo listo: el monitoreo está activo${need.lastScanAt ? ` (última revisión ${timeAgo(need.lastScanAt)})` : ""} y la IA responde ${Object.entries(settings.channels).filter(([, on]) => on).map(([key]) => ({ comments: "comentarios", mentions: "menciones", messenger: "Messenger", marketplace: "Marketplace" })[key]).join(", ")}.</span></section>`;
+  return `<section class="card card-pad ai-check"><strong>${icon("alert", "sm")} Para que la IA responda falta:</strong><ul>${problems.map((text) => `<li>${text}</li>`).join("")}</ul></section>`;
+}
+
 function aiInbox() {
   const ai = state.ai;
   const counts = ai.stats?.counts || {};
@@ -1967,22 +2628,23 @@ function aiInbox() {
   return `<div class="toolbar">
       <div class="pills">${statuses.map(([key, label]) => `<button class="pill ${ai.status === key ? "active" : ""}" data-action="ai-filter" data-status="${key}">${label}<span class="n">${key ? counts[key] || 0 : Object.values(counts).reduce((a, b) => a + b, 0)}</span></button>`).join("")}</div>
       <select id="ai-category" class="btn ghost sm"><option value="">Todas las categorías</option>${Object.entries(AI_CATEGORY_LABELS).map(([key, label]) => `<option value="${key}" ${ai.category === key ? "selected" : ""}>${label}</option>`).join("")}</select>
-      <select id="ai-channel" class="btn ghost sm"><option value="">Todos los canales</option><option value="comment" ${ai.channel === "comment" ? "selected" : ""}>Comentarios</option><option value="mention" ${ai.channel === "mention" ? "selected" : ""}>Menciones</option><option value="messenger" ${ai.channel === "messenger" ? "selected" : ""}>Messenger</option></select>
+      <select id="ai-channel" class="btn ghost sm"><option value="">Todos los canales</option>${Object.entries(CHANNEL_LABELS).map(([key, label]) => `<option value="${key}" ${ai.channel === key ? "selected" : ""}>${label}</option>`).join("")}</select>
     </div>
-    ${ai.interactions.length ? ai.interactions.map(aiCard).join("") : `<section class="card">${emptyState("inbox", "No hay interacciones en esta vista", ai.settings.enabled ? "Las nuevas llegan automáticamente cuando se actualizan los avisos o corre el monitoreo." : "Activá el módulo arriba para empezar a recibir interacciones.")}</section>`}`;
+    ${ai.interactions.length ? `<div data-pager-top="ai-inbox">${ai.interactions.map(aiCard).join("")}</div>${pagerHtml(pageInfo("ai-inbox", ai.total, 10), "interacciones")}` : `<section class="card">${emptyState("inbox", "No hay interacciones en esta vista", ai.settings.enabled ? "Las nuevas llegan automáticamente cuando se actualizan los avisos o corre el monitoreo." : "Activá el módulo arriba para empezar a recibir interacciones.")}</section>`}`;
 }
 
 function aiCard(item) {
   const [statusLabel, statusTone] = AI_STATUS_META[item.status] || [item.status, ""];
   const editable = ["pending", "error", "derived", "notified", "ignored", "queued"].includes(item.status);
   const takeover = state.ai.settings.takeovers?.[item.threadKey];
-  const channel = { comment: "Comentario", mention: "Mención", messenger: "Messenger" }[item.channel] || item.channel;
+  const channel = { comment: "Comentario", mention: "Mención", messenger: "Messenger", marketplace: "Marketplace" }[item.channel] || item.channel;
+  const waiting = ["queued", "approved"].includes(item.status) && item.notBefore && Date.parse(item.notBefore) > Date.now();
   return `<article class="card ai-card" data-ai="${esc(item.id)}">
     <div class="ai-card-head">${avatar(item.person?.name || "?", { size: "lg", seed: item.person?.name || item.id, image: item.person?.avatarUrl })}
-      <div class="grow"><strong>${esc(item.person?.name || "Persona")}</strong><div class="actions" style="gap:6px;margin-top:4px"><span class="tag blue">${esc(channel)}</span>${item.category ? `<span class="tag violet">${esc(AI_CATEGORY_LABELS[item.category] || item.category)}${item.confidence != null ? ` · ${Math.round(item.confidence * 100)}%` : ""}</span>` : ""}<span class="tag ${statusTone}">${esc(statusLabel)}</span>${item.account ? `<span class="tag">${esc(item.account.name)}</span>` : ""}${item.mode ? `<span class="tag">${esc(AI_MODE_LABELS[item.mode] || item.mode)}</span>` : ""}${takeover ? `<span class="tag orange">Hilo tomado por ${esc(takeover.agent)}</span>` : ""}</div></div>
+      <div class="grow"><strong>${esc(item.person?.name || "Persona")}</strong><div class="actions" style="gap:6px;margin-top:4px"><span class="tag blue">${esc(channel)}</span>${item.category ? `<span class="tag violet">${esc(AI_CATEGORY_LABELS[item.category] || item.category)}${item.confidence != null ? ` · ${Math.round(item.confidence * 100)}%` : ""}</span>` : ""}<span class="tag ${statusTone}">${esc(statusLabel)}</span>${waiting ? `<span class="tag" title="Espera entre respuestas a la misma persona, o reintento">${icon("clock", "xs")} sigue a las ${new Date(item.notBefore).toLocaleTimeString("es", { hour: "2-digit", minute: "2-digit" })}</span>` : ""}${item.account ? `<span class="tag">${esc(item.account.name)}</span>` : ""}${item.mode ? `<span class="tag">${esc(AI_MODE_LABELS[item.mode] || item.mode)}</span>` : ""}${takeover ? `<span class="tag orange">Hilo tomado por ${esc(takeover.agent)}</span>` : ""}</div></div>
       <span class="time">${timeAgo(item.createdAt)}</span></div>
     ${item.post?.text ? `<div class="ai-post"><span class="eyebrow">Publicación</span><p>${esc(item.post.text.slice(0, 280))}${item.post.text.length > 280 ? "…" : ""}</p>${item.publication ? `<small>Asociada a ${item.publication.kind === "niro" ? "una publicación de Niro" : "una publicación descargada"} (${Math.round(item.publication.score * 100)}%)${item.publication.campaign ? ` · campaña ${esc(item.publication.campaign)}` : ""}</small>` : ""}</div>` : ""}
-    <div class="ai-comment"><span class="eyebrow">${item.channel === "messenger" ? "Mensaje" : "Comentario"}</span><p>${esc(item.text || item.notificationText || "")}</p></div>
+    <div class="ai-comment"><span class="eyebrow">${["messenger", "marketplace"].includes(item.channel) ? "Mensaje" : "Comentario"}</span><p>${esc(item.text || item.notificationText || "")}</p></div>
     ${item.suggestion || editable ? `<div class="ai-reply"><span class="eyebrow">${item.status === "sent" ? `Enviado${item.voice ? ` como ${esc(item.voice)}` : ""}` : "Respuesta sugerida por Niro"}${item.edited ? " · editada" : ""}</span>
       ${item.status === "sent" ? `<p>${esc(item.sentText || item.finalReply)}</p>` : `<textarea data-ai-reply="${esc(item.id)}" maxlength="2000" placeholder="${item.status === "queued" ? "Niro todavía no redactó la respuesta…" : "Escribí la respuesta…"}">${esc(item.finalReply || item.suggestion || "")}</textarea>`}</div>` : ""}
     ${item.reason || item.error || item.assignment ? `<div class="ai-reason">${item.error ? `<span style="color:var(--red)">${icon("alert", "xs")} ${esc(item.error)}</span>` : ""}${item.reason ? `<span>${icon("eye", "xs")} ${esc(item.reason)}</span>` : ""}${item.assignment ? `<span>${icon("users", "xs")} Derivada a ${esc(item.assignment.departmentName || "agentes")}${item.assignment.agent ? ` · ${esc(item.assignment.agent)}` : ""}: ${esc(item.assignment.reason || "")}</span>` : ""}${item.promptVersions?.length ? `<span>${icon("file", "xs")} Instrucciones: ${item.promptVersions.map((layer) => `${esc(layer.name)} v${layer.version}`).join(" · ")}</span>` : ""}</div>` : ""}
@@ -2001,18 +2663,29 @@ function aiCard(item) {
 }
 
 function aiByPost() {
-  const rows = state.ai.stats?.byPost || [];
-  return `<section class="card"><div class="card-body">${rows.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Publicación</th><th>Cuenta</th><th>Recibidas</th><th>Automáticas</th><th>Aprobadas</th><th>Derivadas</th><th>Ignoradas</th><th>Pendientes</th></tr></thead><tbody>${rows.map((row) => `<tr><td class="text"><span class="clamp">${esc(row.text || row.url || "")}</span></td><td>${esc(row.account || "")}</td><td class="mono">${row.total}</td><td class="mono">${row.automatic}</td><td class="mono">${row.approved}</td><td class="mono">${row.derived}</td><td class="mono">${row.ignored}</td><td class="mono">${row.pending}</td></tr>`).join("")}</tbody></table></div>` : emptyState("layers", "Sin datos todavía", "Cuando lleguen interacciones vas a ver el resumen por publicación.")}</div></section>`;
+  const all = state.ai.stats?.byPost || [];
+  const paged = pageSlice("ai-posts", all, 25);
+  const rows = paged.items;
+  return `<section class="card"><div class="card-body" data-pager-top="ai-posts">${rows.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Publicación</th><th>Cuenta</th><th>Recibidas</th><th>Automáticas</th><th>Aprobadas</th><th>Derivadas</th><th>Ignoradas</th><th>Pendientes</th></tr></thead><tbody>${rows.map((row) => `<tr><td class="text"><span class="clamp">${esc(row.text || row.url || "")}</span></td><td>${esc(row.account || "")}</td><td class="mono">${row.total}</td><td class="mono">${row.automatic}</td><td class="mono">${row.approved}</td><td class="mono">${row.derived}</td><td class="mono">${row.ignored}</td><td class="mono">${row.pending}</td></tr>`).join("")}</tbody></table></div>${pagerHtml(paged, "publicaciones")}` : emptyState("layers", "Sin datos todavía", "Cuando lleguen interacciones vas a ver el resumen por publicación.")}</div></section>`;
 }
 
-function promptForm(prompt, { scope, scopeId = "", scopeName = "" } = {}) {
+// Primero el prompt (lo que la persona quiere decirle a la IA, en sus palabras); los datos sueltos (tono, contacto,
+// preguntas frecuentes…) quedan plegados como opcionales. compact: dentro de Notificaciones o Messenger, sin el modo
+// (ahí se elige con el selector de la tira).
+function promptForm(prompt, { scope, scopeId = "", scopeName = "", hint = "", compact = false } = {}) {
   const fields = prompt?.fields || {};
-  return `<form class="prompt-form" data-prompt-form data-scope="${esc(prompt?.scope || scope)}" data-scope-id="${esc(prompt?.scopeId || scopeId)}" data-scope-name="${esc(prompt?.scopeName || scopeName)}">
-    ${(prompt?.scope || scope) === "campaign" && !prompt ? `<label class="field">Nombre de la campaña<input name="scopeName" required placeholder="Ej: Niro Bot" /></label>` : ""}
-    ${(prompt?.scope || scope) === "account" && !prompt ? `<label class="field">Cuenta<select name="account">${accountOptions().map((account) => `<option value="${esc(account.key)}" data-name="${esc(account.name)}">${esc(account.name)}</option>`).join("")}</select></label>` : ""}
-    <div class="prompt-grid">${PROMPT_FIELDS.map(([key, label, placeholder]) => `<label class="field">${label}<textarea name="${key}" placeholder="${esc(placeholder)}">${esc(fields[key] || "")}</textarea></label>`).join("")}</div>
-    <div class="actions"><label class="field" style="min-width:200px">Modo para esta capa<select name="mode">${Object.entries(AI_MODE_LABELS).map(([key, label]) => `<option value="${key}" ${(prompt?.mode || "inherit") === key ? "selected" : ""}>${label}</option>`).join("")}</select></label>
-      <span style="flex:1"></span>${prompt ? `<button type="button" class="btn danger sm" data-action="ai-prompt-delete" data-id="${esc(prompt.id)}">${icon("trash", "sm")} Quitar</button>` : ""}<button type="submit" class="btn primary sm">${icon("check", "sm")} Guardar${prompt ? ` (v${prompt.version + 1})` : ""}</button></div>
+  const kind = prompt?.scope || scope;
+  const extras = PROMPT_FIELDS.filter(([key]) => key !== "instructions");
+  const filled = extras.filter(([key]) => (fields[key] || "").trim()).length;
+  const placeholder = hint || { general: "Ej.: Somos una ferretería de Asunción. Respondé breve y amable, tratando de vos. Si preguntan precios, usá solo los de la base de conocimiento…", account: "Instrucciones solo para esta cuenta…", campaign: "Instrucciones solo para las publicaciones de esta campaña…", publication: "Instrucciones solo para esta publicación…" }[kind] || "Escribí acá cómo querés que responda la IA…";
+  return `<form class="prompt-form" data-prompt-form data-scope="${esc(kind)}" data-scope-id="${esc(prompt?.scopeId || scopeId)}" data-scope-name="${esc(prompt?.scopeName || scopeName)}">
+    ${kind === "campaign" && !prompt ? `<label class="field">Nombre de la campaña<input name="scopeName" required placeholder="Ej: Niro Bot" /></label>` : ""}
+    ${kind === "account" && !prompt ? `<label class="field">Cuenta<select name="account">${accountOptions().map((account) => `<option value="${esc(account.key)}" data-name="${esc(account.name)}">${esc(account.name)}</option>`).join("")}</select></label>` : ""}
+    <label class="field prompt-main">Instrucciones para la IA (prompt)<textarea name="instructions" maxlength="8000" placeholder="${esc(placeholder)}">${esc(fields.instructions || "")}</textarea></label>
+    <details class="prompt-extras" ${filled ? "open" : ""}><summary>Más datos para la IA (opcional)${filled ? ` <span class="tag violet">${filled} cargado${filled === 1 ? "" : "s"}</span>` : ""}</summary>
+      <div class="prompt-grid">${extras.map(([key, label, sample]) => `<label class="field">${label}<textarea name="${key}" placeholder="${esc(sample)}">${esc(fields[key] || "")}</textarea></label>`).join("")}</div></details>
+    <div class="actions">${kind === "general" || compact ? (compact ? `<input type="hidden" name="mode" value="${esc(prompt?.mode || "inherit")}" />` : "") : `<label class="field" style="min-width:220px">Modo ${kind === "channel" ? "de este canal" : "para esta capa"}<select name="mode">${Object.entries(AI_MODE_LABELS).map(([key, label]) => `<option value="${key}" ${(prompt?.mode || "inherit") === key ? "selected" : ""}>${key === "inherit" ? "Como el general" : label}</option>`).join("")}</select></label>`}
+      <span style="flex:1"></span>${prompt && !compact ? `<button type="button" class="btn danger sm" data-action="ai-prompt-delete" data-id="${esc(prompt.id)}">${icon("trash", "sm")} Quitar</button>` : ""}<button type="submit" class="btn primary sm">${icon("check", "sm")} Guardar instrucciones${prompt ? ` (v${prompt.version + 1})` : ""}</button></div>
   </form>`;
 }
 
@@ -2020,8 +2693,16 @@ function aiPrompts() {
   const prompts = state.ai.prompts;
   const general = prompts.find((prompt) => prompt.scope === "general");
   const groups = [["account", "Por cuenta"], ["campaign", "Por campaña"], ["publication", "Por publicación"]];
-  return `<section class="card"><div class="card-head"><div><h3>Prioridad de instrucciones</h3><span class="sub">Publicación → campaña → cuenta → general. Niro recibe todas las capas y la más específica manda.</span></div></div>
+  const channelNotes = { comment: "Comentarios en tus publicaciones.", messenger: "Mensajes privados de Messenger.", mention: "Comentarios donde te mencionan.", marketplace: "Mensajes de compradores de Marketplace." };
+  return `<section class="card"><div class="card-head"><div><h3>Instrucciones generales</h3><span class="sub">Valen para todo. Escribí con tus palabras qué es tu negocio y cómo querés que responda la IA.</span></div></div>
       <div class="card-body"><details class="prompt-block" open><summary><b>General</b>${general ? ` <span class="tag">v${general.version}</span>` : ' <span class="tag orange">Sin configurar</span>'}</summary>${promptForm(general, { scope: "general", scopeId: "general", scopeName: "General" })}</details></div></section>
+    <section class="card"><div class="card-head"><div><h3>Por canal</h3><span class="sub">Se suman a las generales. Cada canal puede tener su propio modo: por ejemplo, Messenger automático y comentarios para aprobar.</span></div></div>
+      <div class="card-body">${Object.entries(CHANNEL_LABELS).map(([channel, label]) => {
+        const prompt = prompts.find((item) => item.scope === "channel" && item.scopeId === channel);
+        const active = state.ai.settings.channels[CHANNEL_KEYS[channel]];
+        return `<details class="prompt-block"><summary><b>${label}</b> ${active ? '<span class="tag green">Canal activo</span>' : '<span class="tag">Canal apagado</span>'}${prompt ? ` <span class="tag">v${prompt.version}</span>${prompt.mode !== "inherit" ? ` <span class="tag violet">${esc(AI_MODE_LABELS[prompt.mode])}</span>` : ""}` : ""} <span class="sub">${channelNotes[channel]}</span></summary>${promptForm(prompt, { scope: "channel", scopeId: channel, scopeName: label })}</details>`;
+      }).join("")}</div></section>
+    <section class="card card-pad"><span class="sub">Prioridad: publicación → campaña → cuenta → canal → general. La IA recibe todas las capas y la más específica manda.</span></section>
     ${groups.map(([scope, title]) => {
       const items = prompts.filter((prompt) => prompt.scope === scope);
       return `<section class="card"><div class="card-head"><h3>${title}</h3>${scope !== "publication" ? `<button class="btn soft sm" data-action="ai-prompt-new" data-scope="${scope}">${icon("plus", "sm")} Nueva</button>` : '<span class="sub">Se crean desde “Crear publicación”.</span>'}</div>
@@ -2034,7 +2715,10 @@ function aiSettings() {
   const settings = state.ai.settings;
   const accounts = accountOptions();
   return `<section class="card"><div class="card-head"><h3>Canales</h3></div><div class="card-body actions">
-      ${[["comments", "Comentarios en publicaciones"], ["mentions", "Menciones"], ["messenger", "Mensajes de Messenger"]].map(([key, label]) => `<label class="check-chip"><input type="checkbox" data-ai-channel="${key}" ${settings.channels[key] ? "checked" : ""} /> ${label}</label>`).join("")}
+      ${[["comments", "Comentarios en publicaciones"], ["mentions", "Menciones"], ["messenger", "Mensajes de Messenger"], ["marketplace", "Mensajes de compradores de Marketplace"]].map(([key, label]) => `<label class="check-chip"><input type="checkbox" data-ai-channel="${key}" ${settings.channels[key] ? "checked" : ""} /> ${label}</label>`).join("")}
+    </div></section>
+    <section class="card"><div class="card-head"><div><h3>Dónde responde en los comentarios</h3><span class="sub">Facebook también avisa de comentarios en publicaciones de otras personas que seguís.</span></div></div><div class="card-body prompt-grid">
+      <label class="field">Responder<select data-ai-setting="scope"><option value="own" ${settings.scope !== "all" ? "selected" : ""}>Solo en mis publicaciones y a quien responde mis comentarios</option><option value="all" ${settings.scope === "all" ? "selected" : ""}>En cualquier comentario que me avise Facebook</option></select></label>
     </div></section>
     <section class="card"><div class="card-head"><div><h3>Modo por cuenta</h3><span class="sub">“Heredar” usa el modo general (${AI_MODE_LABELS[settings.mode]}).</span></div></div><div class="card-body"><div class="rows">
       ${accounts.map((account) => `<div class="row">${avatar(account.name, { size: "sm", image: account.image })}<span class="grow"><span class="title">${esc(account.name)}</span><span class="sub">${account.type === "page" ? "Página" : "Perfil"}</span></span><select class="btn ghost sm" data-ai-account="${esc(account.key)}">${Object.entries(AI_MODE_LABELS).map(([key, label]) => `<option value="${key}" ${(settings.accounts[account.key] || "inherit") === key ? "selected" : ""}>${label}</option>`).join("")}</select></div>`).join("")}
@@ -2042,7 +2726,10 @@ function aiSettings() {
     <section class="card"><div class="card-head"><h3>Comportamiento y límites</h3></div><div class="card-body prompt-grid">
       <label class="field">Responder como<select data-ai-setting="voice"><option value="owner" ${settings.voice === "owner" ? "selected" : ""}>La página dueña de la publicación</option><option value="profile" ${settings.voice === "profile" ? "selected" : ""}>Mi perfil personal</option></select></label>
       <label class="field">Preguntas ajenas al tema<select data-ai-setting="offTopic"><option value="brief" ${settings.offTopic === "brief" ? "selected" : ""}>Respuesta breve</option><option value="ignore" ${settings.offTopic === "ignore" ? "selected" : ""}>No responder</option></select></label>
-      <label class="field">Máx. respuestas por hilo<input type="number" min="1" max="50" data-ai-limit="maxRepliesPerThread" value="${settings.limits.maxRepliesPerThread}" /></label>
+      <label class="field">Respuestas a la misma persona en una publicación, por día<input type="number" min="1" max="50" data-ai-limit="maxRepliesPerThread" value="${settings.limits.maxRepliesPerThread}" /></label>
+      <label class="field">Respuestas en un mismo chat, por día<input type="number" min="1" max="200" data-ai-limit="maxRepliesPerChat" value="${settings.limits.maxRepliesPerChat}" /></label>
+      <label class="field">Espera entre respuestas a la misma persona (minutos)<input type="number" min="0" max="1440" data-ai-limit="cooldownMinutes" value="${settings.limits.cooldownMinutes}" /></label>
+      <label class="field">No responder sola lo de hace más de (horas)<input type="number" min="1" max="720" data-ai-limit="maxAgeHours" value="${settings.limits.maxAgeHours}" /></label>
       <label class="field">Máx. respuestas automáticas por hora<input type="number" min="1" max="500" data-ai-limit="maxPerHour" value="${settings.limits.maxPerHour}" /></label>
       <label class="field">Largo máximo (caracteres)<input type="number" min="80" max="2000" data-ai-limit="maxLength" value="${settings.limits.maxLength}" /></label>
     </div></section>
@@ -2059,12 +2746,12 @@ function aiSettings() {
 
 function aiLeads() {
   const leads = state.ai.leads;
-  return `<section class="card"><div class="card-body">${leads.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Persona</th><th>Contacto</th><th>Interés</th><th>Pregunta</th><th>Origen</th><th>CRM Niro</th><th>Fecha</th></tr></thead><tbody>${leads.map((lead) => `<tr><td><b>${esc(lead.name || "—")}</b></td><td>${esc([lead.phone, lead.email].filter(Boolean).join(" · ") || "—")}</td><td class="text"><span class="clamp">${esc(lead.interest || "")}</span></td><td class="text"><span class="clamp">${esc(lead.question || "")}</span></td><td>${esc(lead.account || lead.channel)}</td><td>${lead.niroContactId ? '<span class="tag green">Enviado</span>' : lead.pushError ? `<span class="tag red" title="${esc(lead.pushError)}">Error</span>` : '<span class="tag">Sin teléfono</span>'}</td><td class="time">${when(lead.createdAt)}</td></tr>`).join("")}</tbody></table></div>` : emptyState("users", "Sin prospectos", "Cuando Niro detecte interés de compra, el contacto aparece acá.")}</div></section>`;
+  return `<section class="card"><div class="card-body">${leads.length ? `<div class="table-wrap"><table class="data"><thead><tr><th>Persona</th><th>Contacto</th><th>Interés</th><th>Pregunta</th><th>Origen</th><th>CRM Niro</th><th>Fecha</th></tr></thead><tbody>${leads.map((lead) => `<tr><td><b>${esc(lead.name || "—")}</b></td><td>${esc([lead.phone, lead.email].filter(Boolean).join(" · ") || "—")}</td><td class="text"><span class="clamp">${esc(lead.interest || "")}</span></td><td class="text"><span class="clamp">${esc(lead.question || "")}</span></td><td>${esc(lead.account || lead.channel)}</td><td>${lead.niroContactId ? '<span class="tag green">Enviado</span>' : lead.pushError ? `<span class="tag red" title="${esc(lead.pushError)}">Error</span>` : '<span class="tag">Sin teléfono</span>'}</td><td class="time">${when(lead.createdAt)}</td></tr>`).join("")}</tbody></table></div>${pagerHtml(pageInfo("ai-leads", state.ai.leadsTotal, 25), "prospectos")}` : emptyState("users", "Sin prospectos", "Cuando Niro detecte interés de compra, el contacto aparece acá.")}</div></section>`;
 }
 
 function aiAudit() {
   const audit = state.ai.audit;
-  return `<section class="card"><div class="card-body ai-audit">${audit.length ? audit.map((entry) => `<div><span class="time">${when(entry.at)}</span> <b>${esc(entry.action)}</b> · ${esc(entry.actor)} — ${esc(entry.details)}</div>`).join("") : emptyState("clock", "Sin movimientos", "Acá queda todo lo recibido, generado, aprobado y enviado.")}</div></section>`;
+  return `<section class="card"><div class="card-body ai-audit" data-pager-top="ai-audit">${audit.length ? audit.map((entry) => `<div><span class="time">${when(entry.at)}</span> <b>${esc(entry.action)}</b> · ${esc(entry.actor)} — ${esc(entry.details)}</div>`).join("") + pagerHtml(pageInfo("ai-audit", state.ai.auditTotal, 50), "movimientos") : emptyState("clock", "Sin movimientos", "Acá queda todo lo recibido, generado, aprobado y enviado.")}</div></section>`;
 }
 
 function aiTest() {
@@ -2072,8 +2759,9 @@ function aiTest() {
   return `<section class="card"><div class="card-head"><div><h3>Probar una respuesta</h3><span class="sub">Simula una interacción con las instrucciones actuales. No publica nada.</span></div></div>
     <div class="card-body"><form id="ai-test-form" class="prompt-grid">
       <label class="field">Cuenta<select name="accountKey">${accountOptions().map((account) => `<option value="${esc(account.key)}">${esc(account.name)}</option>`).join("")}</select></label>
+      <label class="field">Canal<select name="channel">${Object.entries(CHANNEL_LABELS).map(([key, label]) => `<option value="${key}">${label}</option>`).join("")}</select></label>
       <label class="field">Campaña (opcional)<input name="campaign" list="ai-campaigns" /><datalist id="ai-campaigns">${state.ai.prompts.filter((prompt) => prompt.scope === "campaign").map((prompt) => `<option value="${esc(prompt.scopeId)}"></option>`).join("")}</datalist></label>
-      <label class="field" style="grid-column:1/-1">Texto de la publicación<textarea name="postText" placeholder="Pegá el texto de la publicación"></textarea></label>
+      <label class="field" style="grid-column:1/-1">Texto de la publicación (para comentarios y menciones)<textarea name="postText" placeholder="Pegá el texto de la publicación"></textarea></label>
       <label class="field" style="grid-column:1/-1">Comentario o mensaje recibido<textarea name="comment" required placeholder="¿Cuánto cuesta?"></textarea></label>
       <div class="actions" style="grid-column:1/-1"><button class="btn primary" type="submit">${icon("sparkles", "sm")} Generar respuesta de prueba</button></div>
     </form>
@@ -2085,10 +2773,20 @@ function aiTest() {
 
 async function aiSettingsPatch(patch, message = null) {
   try {
-    state.ai.settings = (await request("/api/ai/settings", { method: "PATCH", body: JSON.stringify(patch) })).settings;
+    const result = await request("/api/ai/settings", { method: "PATCH", body: JSON.stringify(patch) });
+    state.ai.settings = result.settings;
+    state.ai.requirements = result.requirements || state.ai.requirements;
     if (message) toast(message);
-    await refresh();
+    if (result.monitorStarted) toast("Se prendió el monitoreo de avisos: sin él no llegan comentarios ni mensajes nuevos.", { title: "Monitoreo activado" });
+    await refresh({ parts: ["status"] });
   } catch (error) { toast(error.message, { error: true }); }
+}
+
+// Guarda solo el modo de un canal, conservando sus instrucciones.
+async function saveChannelMode(channel, mode) {
+  const prompt = channelPrompt(channel);
+  await request("/api/ai/prompts", { method: "POST", body: JSON.stringify({ scope: "channel", scopeId: channel, mode, fields: prompt?.fields || {} }) });
+  await loadAi({ render: false });
 }
 
 Object.assign(actions, {
@@ -2099,8 +2797,30 @@ Object.assign(actions, {
     if (!stop && !(await dialogs.confirm({ title: "¿Reanudar los envíos automáticos?", message: "Niro vuelve a enviar solo las respuestas que el modo automático permite. Lo pendiente de aprobar sigue esperando tu revisión.", confirmLabel: "Reanudar envíos", iconName: "play" }))) return;
     aiSettingsPatch({ emergencyStop: stop }, stop ? "Parada de emergencia: no se envía nada automáticamente." : "Envíos automáticos reanudados.");
   },
+  // Interruptor de un canal desde Notificaciones o Messenger. Si el módulo estaba apagado se prende SOLO ese canal
+  // (no arranca a responder en otros lados sin que la persona lo pida).
+  "ai-channel-toggle": async (el) => {
+    const key = el.dataset.channel;
+    const strip = AI_STRIPS[key];
+    const ai = state.status?.ai || {};
+    const on = Boolean(ai.enabled && ai.channels?.[key]);
+    if (on) return aiSettingsPatch({ channels: { [key]: false } }, `${strip.title}: apagado.`);
+    const patch = ai.enabled ? { channels: { [key]: true } } : { enabled: true, channels: { comments: false, mentions: false, messenger: false, marketplace: false, [key]: true } };
+    // "Solo notificar" no redacta nada: al prender desde acá el canal queda, como mínimo, redactando para aprobar.
+    const prompt = channelPrompt(strip.channel);
+    const effective = prompt?.mode && prompt.mode !== "inherit" ? prompt.mode : ai.mode;
+    let note = `${strip.title}: activado.`;
+    if (effective === "notify" || effective === "off") {
+      await saveChannelMode(strip.channel, "supervised").catch((error) => toast(error.message, { error: true }));
+      note = `${strip.title}: activado en modo Supervisado (la IA redacta y vos aprobás). Pasalo a Automático con el selector cuando quieras.`;
+    }
+    return aiSettingsPatch(patch, note);
+  },
+  "ai-strip-open": (el) => { state.aiStripOpen = state.aiStripOpen === el.dataset.strip ? null : el.dataset.strip; if (!state.ai.settings) loadAi().catch(() => {}); renderView(); },
+  "ai-go-prompts": () => { state.ai.tab = "instrucciones"; navigate("#/respuestas"); },
+  page: (el) => changePage(el.dataset.pager, { page: Number(el.dataset.page) || 1 }),
   "ai-tab": (el) => { state.ai.tab = el.dataset.tab; state.ai.test = state.ai.tab === "probar" ? state.ai.test : null; loadAi().catch((error) => toast(error.message, { error: true })); renderView(); },
-  "ai-filter": (el) => { state.ai.status = el.dataset.status; loadAi().catch((error) => toast(error.message, { error: true })); },
+  "ai-filter": (el) => { state.ai.status = el.dataset.status; resetPager("ai-inbox"); loadAi().catch((error) => toast(error.message, { error: true })); },
   "ai-act": async (el) => {
     const op = el.dataset.op;
     const body = {};
@@ -2120,7 +2840,10 @@ Object.assign(actions, {
     return run(el, null, async () => {
     await request(`/api/ai/interactions/${encodeURIComponent(el.dataset.id)}/${op}`, { method: "POST", body: JSON.stringify(body) });
     toast({ approve: "Aprobada: se envía en segundos.", edit: "Edición guardada.", regenerate: "Niro vuelve a redactar la respuesta.", derive: "Derivada a un agente.", ignore: "Interacción ignorada.", takeover: "Tomaste el hilo: la IA no va a responder ahí.", release: "El hilo vuelve a la IA." }[op]);
-    await loadAi();
+    if (state.selectedChatId) state.chatAi.delete(state.selectedChatId);
+    await loadAi({ render: false });
+    // En Notificaciones el estado de la IA viaja con cada aviso: se recarga la lista.
+    await refresh({ soft: false, parts: ["status", "events"] });
     });
   },
   "ai-audit-toggle": (el) => run(null, null, async () => {
@@ -2186,8 +2909,14 @@ document.addEventListener("change", (event) => {
   else if (target.dataset.aiSetting) aiSettingsPatch({ [target.dataset.aiSetting]: target.value });
   else if (target.dataset.aiLimit) aiSettingsPatch({ limits: { [target.dataset.aiLimit]: Number(target.value) } });
   else if (target.dataset.aiCrm !== undefined && target.matches("[data-ai-crm]")) aiSettingsPatch({ crm: { pushToNiro: target.checked } });
-  else if (target.id === "ai-category") { state.ai.category = target.value; loadAi(); }
-  else if (target.id === "ai-channel") { state.ai.channel = target.value; loadAi(); }
+  else if (target.id === "ai-category") { state.ai.category = target.value; resetPager("ai-inbox"); loadAi(); }
+  else if (target.id === "ai-channel") { state.ai.channel = target.value; resetPager("ai-inbox"); loadAi(); }
+  else if (target.dataset.aiChannelMode) {
+    saveChannelMode(target.dataset.aiChannelMode, target.value)
+      .then(() => { toast(`${CHANNEL_LABELS[target.dataset.aiChannelMode]}: ${target.value === "inherit" ? "usa el modo general" : `modo ${AI_MODE_LABELS[target.value]}`}.`); renderView(); })
+      .catch((error) => toast(error.message, { error: true }));
+  }
+  else if (target.dataset.pagerSize) changePage(target.dataset.pagerSize, { size: Number(target.value) || 25, page: 1 });
 });
 
 /* Configuración de IA de cada publicación (en Crear publicación) */
@@ -2222,13 +2951,12 @@ document.addEventListener("change", (event) => {
 });
 
 /* ------------------------------------------------------------------ Publicaciones: filtros, selección y limpieza */
-const DESTINATION_LABELS = { profile: "Perfil", story: "Historia de Facebook", group: "Grupo", page: "Página", instagram: "Instagram" };
+const DESTINATION_LABELS = { profile: "Perfil", story: "Historia de Facebook", group: "Grupo", page: "Página", instagram: "Instagram", wa_status: "Estado de WhatsApp", wa_group: "Grupo de WhatsApp" };
 const OWNER_LABELS = { profile: "Perfil", page: "Página", group: "Grupo" };
 state.pubFilter = { q: "", from: "", to: "", type: "", account: "", status: "", origin: "" };
 state.postFilter = { q: "", from: "", to: "", type: "", owner: "" };
 state.pubSelected = new Set();
 state.postSelected = new Set();
-state.postLimit = 60;
 
 function inDateRange(value, from, to) {
   if (!from && !to) return true;
@@ -2287,6 +3015,7 @@ function bulkBar(kind, visible, selected) {
 // más reciente, la página, el perfil o la cuenta de Instagram.
 function publicationLinks(publication) {
   const target = publication.target || {};
+  if (String(target.type || "").startsWith("wa_")) return {};
   const saved = String(publication.url || "");
   const permalink = /\/(posts|permalink)\/|story_fbid=|\/p\/|\/reel\//.test(saved) ? saved : null;
   if (permalink) return { url: permalink };
@@ -2327,6 +3056,7 @@ function renderPublications() {
   if (state.postsTab === "history") {
     const f = state.pubFilter;
     const list = filteredPublications();
+    const paged = pageSlice("pubs", list, 25);
     const accounts = [...new Map(state.publications.map((item) => [`${item.target?.type}:${item.target?.id}`, `${DESTINATION_LABELS[item.target?.type] || item.target?.type} · ${cleanGroupName(item.target?.name || "")}`])).entries()].sort((a, b) => a[1].localeCompare(b[1]));
     body = `<section class="card card-pad filter-bar">
         <input type="search" id="pub-q" placeholder="Buscar texto o destino…" value="${esc(f.q)}" />
@@ -2334,18 +3064,19 @@ function renderPublications() {
         <label class="field">Hasta<input type="date" data-pub-filter="to" value="${esc(f.to)}" /></label>
         <label class="field">Destino<select data-pub-filter="type">${selectOptions(Object.entries(DESTINATION_LABELS), f.type, "Todos")}</select></label>
         <label class="field">Cuenta<select data-pub-filter="account">${selectOptions(accounts, f.account, "Todas")}</select></label>
-        <label class="field">Estado<select data-pub-filter="status">${selectOptions([["published", "Publicada"], ["failed", "Falló"]], f.status, "Todos")}</select></label>
+        <label class="field">Estado<select data-pub-filter="status">${selectOptions([["published", "Publicada"], ["pending_review", "Pendiente de aprobación"], ["failed", "Falló"]], f.status, "Todos")}</select></label>
         <label class="field">Origen<select data-pub-filter="origin">${selectOptions([["manual", "Manual"], ["schedule", "Programada"], ["scheduler", "Automática"], ["bulk", "Envío masivo"]], f.origin, "Todos")}</select></label>
         <button class="btn ghost sm" data-action="clear-filters" data-kind="pub">Limpiar filtros</button>
       </section>
       <section class="card">
         <div class="card-head"><h3>Historial <span class="sub">${list.length} de ${state.publications.length}</span></h3><div class="actions"><a class="btn ghost sm" href="${BASE}/api/export?kind=publications&format=csv" download>${icon("download", "sm")} CSV</a><a class="btn ghost sm" href="${BASE}/api/export?kind=publications&format=json" download>JSON</a></div></div>
-        <div class="card-body">${bulkBar("pub", list, state.pubSelected)}
-        ${list.length ? `<div class="table-wrap"><table class="data"><thead><tr><th></th><th>Destino</th><th>Texto</th><th>Origen</th><th>Estado</th><th>Fecha</th><th></th></tr></thead><tbody>${list.slice(0, 500).map((publication) => `<tr class="${state.pubSelected.has(publication.id) ? "row-selected" : ""}"><td><input type="checkbox" data-select-item="pub" data-id="${esc(publication.id)}" ${state.pubSelected.has(publication.id) ? "checked" : ""} aria-label="Seleccionar" /></td><td><div style="display:flex;gap:8px;align-items:center">${targetAvatar(publication.target, "xs")}<span><b>${esc(cleanGroupName(publication.target?.name || ""))}</b><br /><small class="sub">${esc(DESTINATION_LABELS[publication.target?.type] || "")}</small></span></div></td><td class="text"><span class="clamp">${esc(publication.text)}</span>${publication.error ? `<span style="color:var(--red);font-size:12px">${esc(String(publication.error).split(/\n\s*Call log:/)[0].replace(/\u001b\[[0-9;]*m/g, "").slice(0, 300))}</span>` : ""}</td><td>${esc(originLabel(publication.origin))}</td><td>${publication.status === "published" ? '<span class="tag green">Publicada</span>' : `<span class="tag red">Falló</span> <button class="link-btn" data-action="mark-published" data-id="${esc(publication.id)}" title="Usalo si verificaste que sí se publicó">Marcar publicada</button>`}</td><td class="time">${when(publication.createdAt)}</td><td><div class="pub-actions">${publicationLinkButtons(publication)}<button class="round-btn danger-btn" data-action="delete-one" data-kind="pub" data-id="${esc(publication.id)}" title="Eliminar del historial" aria-label="Eliminar">${icon("trash", "sm")}</button></div></td></tr>`).join("")}</tbody></table></div>${list.length > 500 ? `<p class="sub" style="margin-top:8px">Se muestran 500 de ${list.length}; usá los filtros para acotar.</p>` : ""}` : emptyState("send", state.publications.length ? "Sin resultados con estos filtros" : "Todavía no hay publicaciones registradas", state.publications.length ? "Cambiá o limpiá los filtros." : "Cada publicación que hagas desde Niro queda registrada acá.")}</div>
+        <div class="card-body" data-pager-top="pubs">${bulkBar("pub", list, state.pubSelected)}
+        ${list.length ? `<div class="table-wrap"><table class="data"><thead><tr><th></th><th>Destino</th><th>Texto</th><th>Origen</th><th>Estado</th><th>Fecha</th><th></th></tr></thead><tbody>${paged.items.map((publication) => `<tr class="${state.pubSelected.has(publication.id) ? "row-selected" : ""}"><td><input type="checkbox" data-select-item="pub" data-id="${esc(publication.id)}" ${state.pubSelected.has(publication.id) ? "checked" : ""} aria-label="Seleccionar" /></td><td><div style="display:flex;gap:8px;align-items:center">${targetAvatar(publication.target, "xs")}<span><b>${esc(cleanGroupName(publication.target?.name || ""))}</b><br /><small class="sub">${esc(DESTINATION_LABELS[publication.target?.type] || "")}</small></span></div></td><td class="text"><span class="clamp">${esc(publication.text)}</span>${publication.error ? `<span style="color:var(--red);font-size:12px">${esc(String(publication.error).split(/\n\s*Call log:/)[0].replace(/\u001b\[[0-9;]*m/g, "").slice(0, 300))}</span>` : ""}</td><td>${esc(originLabel(publication.origin))}</td><td>${publication.status === "published" ? '<span class="tag green">Publicada</span>' : `${publication.status === "pending_review" ? '<span class="tag orange" title="El grupo revisa las publicaciones: se ve cuando un admin la aprueba">Pendiente de aprobación</span>' : '<span class="tag red">Falló</span>'} <button class="link-btn" data-action="mark-published" data-id="${esc(publication.id)}" title="Usalo si verificaste que sí se publicó">Marcar publicada</button>`}</td><td class="time">${when(publication.createdAt)}</td><td><div class="pub-actions">${publicationLinkButtons(publication)}<button class="round-btn danger-btn" data-action="delete-one" data-kind="pub" data-id="${esc(publication.id)}" title="Eliminar del historial" aria-label="Eliminar">${icon("trash", "sm")}</button></div></td></tr>`).join("")}</tbody></table></div>${pagerHtml(paged, "publicaciones")}` : emptyState("send", state.publications.length ? "Sin resultados con estos filtros" : "Todavía no hay publicaciones registradas", state.publications.length ? "Cambiá o limpiá los filtros." : "Cada publicación que hagas desde Niro queda registrada acá.")}</div>
       </section>`;
   } else {
     const f = state.postFilter;
     const list = filteredPosts();
+    const paged = pageSlice("posts", list, 20);
     const owners = [...new Map(state.posts.map((post) => [`${post.ownerType}:${post.ownerId}`, `${OWNER_LABELS[post.ownerType] || post.ownerType} · ${post.ownerName}`])).entries()].sort((a, b) => a[1].localeCompare(b[1]));
     body = `<section class="card card-pad filter-bar">
         <input type="search" id="post-q" placeholder="Buscar texto o autor…" value="${esc(f.q)}" />
@@ -2358,7 +3089,7 @@ function renderPublications() {
         <a class="btn ghost sm" href="${BASE}/api/export?kind=posts&format=csv" download>${icon("download", "sm")} CSV</a>
       </section>
       <section class="card card-pad">${bulkBar("post", list, state.postSelected)}</section>
-      <div>${list.length ? list.slice(0, state.postLimit).map(postCard).join("") + (list.length > state.postLimit ? `<div class="pager"><button class="btn gray" data-action="posts-more">Ver más (${list.length - state.postLimit} restantes)</button></div>` : "") : `<section class="card">${emptyState("layers", state.posts.length ? "Sin resultados con estos filtros" : "No hay publicaciones descargadas", state.posts.length ? "Cambiá o limpiá los filtros." : "Activalas en Datos → Sincronización.", state.posts.length ? "" : `<button class="btn primary" data-action="scan-posts">${icon("download", "sm")} Descargar ahora</button>`)}</section>`}</div>`;
+      <div data-pager-top="posts">${list.length ? paged.items.map(postCard).join("") + pagerHtml(paged, "publicaciones") : `<section class="card">${emptyState("layers", state.posts.length ? "Sin resultados con estos filtros" : "No hay publicaciones descargadas", state.posts.length ? "Cambiá o limpiá los filtros." : "Activalas en Datos → Sincronización.", state.posts.length ? "" : `<button class="btn primary" data-action="scan-posts">${icon("download", "sm")} Descargar ahora</button>`)}</section>`}</div>`;
   }
   $("#view").innerHTML = `
     <div class="page-title"><div><span class="eyebrow">Contenido</span><h1>Publicaciones</h1><p>Historial de lo publicado con Niro y publicaciones descargadas. Eliminar acá solo limpia el historial de Niro: no borra nada en Facebook ni en Instagram.</p></div>
@@ -2413,15 +3144,15 @@ Object.assign(actions, {
   "clear-filters": (el) => {
     if (el.dataset.kind === "pub") state.pubFilter = { q: "", from: "", to: "", type: "", account: "", status: "", origin: "" };
     else state.postFilter = { q: "", from: "", to: "", type: "", owner: "" };
+    resetPager(el.dataset.kind === "pub" ? "pubs" : "posts");
     renderView();
   },
-  "posts-more": () => { state.postLimit += 60; renderView(); },
 });
 
 document.addEventListener("change", (event) => {
   const target = event.target;
-  if (target.dataset.pubFilter) { state.pubFilter[target.dataset.pubFilter] = target.value; renderView(); }
-  else if (target.dataset.postFilter) { state.postFilter[target.dataset.postFilter] = target.value; state.postLimit = 60; renderView(); }
+  if (target.dataset.pubFilter) { state.pubFilter[target.dataset.pubFilter] = target.value; resetPager("pubs"); renderView(); }
+  else if (target.dataset.postFilter) { state.postFilter[target.dataset.postFilter] = target.value; resetPager("posts"); renderView(); }
   else if (target.dataset.selectItem) {
     const selected = target.dataset.selectItem === "pub" ? state.pubSelected : state.postSelected;
     selected[target.checked ? "add" : "delete"](target.dataset.id);
@@ -2436,8 +3167,8 @@ document.addEventListener("change", (event) => {
 
 document.addEventListener("input", (event) => {
   const target = event.target;
-  if (target.id === "pub-q") { state.pubFilter.q = target.value; rerenderKeepingFocus("pub-q"); }
-  else if (target.id === "post-q") { state.postFilter.q = target.value; state.postLimit = 60; rerenderKeepingFocus("post-q"); }
+  if (target.id === "pub-q") { state.pubFilter.q = target.value; resetPager("pubs"); rerenderKeepingFocus("pub-q"); }
+  else if (target.id === "post-q") { state.postFilter.q = target.value; resetPager("posts"); rerenderKeepingFocus("post-q"); }
 });
 
 /* ------------------------------------------------------------------ Tiempo real */
@@ -2474,7 +3205,16 @@ function connectStream() {
       const { event } = JSON.parse(message.data);
       if (event && !state.events.some((item) => item.id === event.id)) { state.events.unshift(event); renderChrome(); announceNewEvent(event); }
     } catch { /* mensaje inválido */ }
-    scheduleRefresh(1500);
+    scheduleRefresh(1500, ["status", "events", "drafts", "chats", "dashboard"]);
+  });
+  stream.addEventListener("event-detail", (message) => {
+    try {
+      const { id, detail } = JSON.parse(message.data);
+      const target = state.events.find((item) => item.id === id);
+      if (!target) return;
+      target.detail = detail;
+      if (state.route === "notificaciones") renderView();
+    } catch { /* mensaje inválido */ }
   });
   stream.addEventListener("schedule", (message) => {
     try {
@@ -2483,11 +3223,16 @@ function connectStream() {
       else if (data.status === "published") toast("Una publicación programada se envió.", { title: "Programación" });
       else if (data.status === "failed") toast("Una publicación programada falló. Revisala en Programación.", { error: true });
     } catch { /* mensaje inválido */ }
-    scheduleRefresh(600);
+    scheduleRefresh(600, ["status", "schedules", "publications", "dashboard"]);
   });
-  stream.addEventListener("publication", () => scheduleRefresh(800));
-  stream.addEventListener("posts", () => scheduleRefresh(1500));
-  stream.addEventListener("sync", () => scheduleRefresh(500));
+  stream.addEventListener("publication", () => scheduleRefresh(800, ["status", "publications", "schedules", "dashboard"]));
+  stream.addEventListener("posts", () => scheduleRefresh(1500, ["status", "posts"]));
+  // Una revisión de avisos (cada minuto) solo toca avisos y chats; una sincronización completa, todo.
+  stream.addEventListener("sync", (message) => {
+    let kind = null;
+    try { kind = JSON.parse(message.data).kind; } catch { /* mensaje inválido */ }
+    scheduleRefresh(500, kind === "scan" ? LIVE_PARTS : null);
+  });
   stream.addEventListener("instagram", (message) => { try { const data = JSON.parse(message.data); if (data.kind === "done") { toast("Revisión de cuentas de Instagram terminada.", { title: "Instagram" }); scheduleRefresh(300); } } catch { /* mensaje inválido */ } });
   let aiTimer = null;
   stream.addEventListener("ai", (message) => {
@@ -2498,7 +3243,11 @@ function connectStream() {
       if (data.status === "error") toast("Una respuesta con IA falló. Revisala en la bandeja.", { error: true });
     } catch { /* mensaje inválido */ }
     clearTimeout(aiTimer);
-    aiTimer = setTimeout(() => { if (state.route === "respuestas") loadAi().catch(() => {}); scheduleRefresh(400); }, 700);
+    aiTimer = setTimeout(() => {
+      if (state.selectedChatId) state.chatAi.delete(state.selectedChatId);
+      if (["respuestas", "notificaciones", "messenger"].includes(state.route)) loadAi({ render: state.route !== "notificaciones" }).catch(() => {});
+      scheduleRefresh(400, ["status", "events"]);
+    }, 700);
   });
   stream.addEventListener("sync-progress", (message) => {
     try {
@@ -2513,7 +3262,7 @@ function connectStream() {
 }
 
 /* ------------------------------------------------------------------ Módulos */
-const moduleContext = { $, $$, state, actions, ROUTES, request, run, toast, icon, esc, avatar, timeAgo, when, emptyState, renderView, renderChrome, refresh, navigate, isTyping, rerenderKeepingFocus, selectOptions, cleanGroupName, streamHooks, openModal, chatName, profileName, hooks, uploadMediaFiles, dialogs };
+const moduleContext = { $, $$, state, actions, ROUTES, request, run, toast, icon, esc, avatar, timeAgo, when, emptyState, renderView, renderChrome, refresh, navigate, isTyping, rerenderKeepingFocus, selectOptions, cleanGroupName, streamHooks, openModal, chatName, profileName, hooks, uploadMediaFiles, dialogs, pageSlice, pagerHtml, resetPager };
 installExplorer(moduleContext);
 installCrm(moduleContext);
 installAppearance({ ...moduleContext, closeDropdown, showDropdown });
@@ -2525,4 +3274,32 @@ $$("[data-route]").forEach((link) => link.classList.toggle("active", link.datase
 renderView();
 refresh({ soft: false }).then(() => onRoute()).catch((error) => toast(error.message, { error: true }));
 connectStream();
-setInterval(() => { if (!document.hidden && !state.pendingAction) refresh().catch(() => {}); }, 60_000);
+// Hora e idioma de este navegador: el Chrome del servidor de esta cuenta usa los mismos (ver /api/browser/region).
+try {
+  request("/api/browser/region", { method: "POST", body: JSON.stringify({ timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, language: navigator.language }) }).catch(() => {});
+} catch { /* navegador sin Intl */ }
+// Cada minuto se revisa lo que puede cambiar solo; grupos, páginas y publicaciones se recargan cuando cambian.
+setInterval(() => { if (!document.hidden && !state.pendingAction) refresh({ parts: LIVE_PARTS }).catch(() => {}); }, 60_000);
+
+// Reloj en vivo: cuenta regresiva a la próxima publicación de cada programación, sin recargar la vista.
+function fmtCountdown(ms) {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+  if (h > 0) return `${h}h ${String(m).padStart(2, "0")}m`;
+  if (m > 0) return `${m}m ${String(ss).padStart(2, "0")}s`;
+  return `${ss}s`;
+}
+function tickCountdowns() {
+  const now = Date.now();
+  document.querySelectorAll(".sched-countdown[data-next]").forEach((el) => {
+    const t = Date.parse(el.dataset.next);
+    const label = el.querySelector("b");
+    if (!label || Number.isNaN(t)) return;
+    const diff = t - now;
+    // "publicando ahora…" solo si la tarjeta está realmente publicando (clase .now puesta al dibujar, cuando hay
+    // un job en estado "running"). Si ya venció pero nadie la está publicando, es "por publicar…", no engaña.
+    if (diff <= 0) label.textContent = el.classList.contains("now") ? "publicando ahora…" : "por publicar…";
+    else label.textContent = `próxima en ${fmtCountdown(diff)}`;
+  });
+}
+setInterval(() => { if (!document.hidden) tickCountdowns(); }, 1000);

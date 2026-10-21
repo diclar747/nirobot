@@ -3,7 +3,7 @@
 // Se instala sobre el panel (app.js) y usa sus utilidades: mismo router, mismas
 // acciones delegadas por data-action y el mismo canal de tiempo real.
 export function installExplorer(ctx) {
-  const { $, state, actions, ROUTES, request, run, toast, icon, esc, avatar, timeAgo, when, emptyState, renderView, isTyping, rerenderKeepingFocus, selectOptions, cleanGroupName, streamHooks, dialogs } = ctx;
+  const { $, state, actions, ROUTES, request, run, toast, icon, esc, avatar, timeAgo, when, emptyState, renderView, isTyping, rerenderKeepingFocus, selectOptions, cleanGroupName, streamHooks, dialogs, pageSlice, pagerHtml, resetPager } = ctx;
 
   const localDate = (date = new Date()) => new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 10);
   const STATUS_TONE = { review: "", selected: "violet", scheduled: "blue", requested: "orange", member: "green", rejected: "red", discarded: "", attention: "red" };
@@ -26,7 +26,6 @@ export function installExplorer(ctx) {
     taskFilter: "",
     selected: new Set(),
     editing: null,
-    limit: 120,
     plan: { startDate: localDate(), perDay: 5, fromHour: 9, toHour: 18 },
   };
 
@@ -174,6 +173,7 @@ export function installExplorer(ctx) {
     const selectedVisible = list.filter((group) => ex.selected.has(group.id)).length;
     const allChecked = list.length > 0 && list.every((group) => ex.selected.has(group.id));
     const selection = ex.selected.size;
+    const paged = pageSlice("ex-groups", list, 25);
     return `<div class="pills">${pills.filter(([key, , count]) => !key || count || f.status === key).map(([key, label, count]) => `<button class="pill ${f.status === key ? "active" : ""}" data-action="ex-filter-status" data-status="${key}">${esc(label)}<span class="n">${count}</span></button>`).join("")}</div>
       <section class="card card-pad filter-bar">
         <input type="search" id="ex-q" placeholder="Buscar por nombre, palabra clave o descripción…" value="${esc(f.q)}" />
@@ -182,9 +182,9 @@ export function installExplorer(ctx) {
         <label class="field">Orden<select data-ex-filter="sort">${Object.entries(SORTS).map(([key, label]) => `<option value="${key}" ${f.sort === key ? "selected" : ""}>${label}</option>`).join("")}</select></label>
       </section>
       <section class="card">
-        <div class="card-body">
+        <div class="card-body" data-pager-top="ex-groups">
           <div class="bulk-bar">
-            <label class="check-chip"><input type="checkbox" data-ex-select-all ${allChecked ? "checked" : ""} ${list.length ? "" : "disabled"} /> Seleccionar visibles (${list.length})</label>
+            <label class="check-chip"><input type="checkbox" data-ex-select-all ${allChecked ? "checked" : ""} ${list.length ? "" : "disabled"} /> Seleccionar los ${list.length} de esta vista</label>
             <span class="tag ${selection ? "violet" : ""}">${selection} seleccionado(s)${selection !== selectedVisible ? ` · ${selectedVisible} en esta vista` : ""}</span>
             ${selection ? `<button class="link-btn" data-action="ex-clear-selection">Limpiar</button>` : ""}
             <span style="flex:1"></span>
@@ -199,8 +199,8 @@ export function installExplorer(ctx) {
             </div></details>
           </div>
           ${list.length ? `<div class="table-wrap"><table class="data"><thead><tr><th></th><th>Grupo</th><th>Privacidad</th><th>Miembros</th><th>Actividad</th><th>Estado</th><th>Descripción y reglas</th><th></th></tr></thead><tbody>
-            ${list.slice(0, ex.limit).map(groupRow).join("")}
-          </tbody></table></div>${list.length > ex.limit ? `<div class="pager"><button class="btn gray" data-action="ex-more">Ver más (${list.length - ex.limit} restantes)</button></div>` : ""}`
+            ${paged.items.map(groupRow).join("")}
+          </tbody></table></div>${pagerHtml(paged, "grupos")}`
             : emptyState("users", ex.groups.length ? "Sin resultados con estos filtros" : "El catálogo está vacío", ex.groups.length ? "Cambiá los filtros o la búsqueda." : "Creá un segmento con palabras clave y buscá grupos en Facebook.", ex.groups.length ? "" : `<button class="btn primary" data-action="ex-tab" data-tab="segmentos">${icon("search", "sm")} Crear segmento</button>`)}
         </div>
       </section>`;
@@ -240,6 +240,7 @@ export function installExplorer(ctx) {
       ...ex.tasks.filter((task) => task.status === "scheduled").sort((a, b) => String(a.runAt).localeCompare(String(b.runAt))),
       ...ex.tasks.filter((task) => task.status !== "scheduled").sort((a, b) => finishedAt(b).localeCompare(finishedAt(a))),
     ].filter((task) => !ex.taskFilter || task.status === ex.taskFilter);
+    const pagedTasks = pageSlice("ex-tasks", tasks, 25);
     return `<section class="card">
         <div class="card-head"><div><h3>Programar solicitudes de ingreso</h3><span class="sub">Niro pulsa “Unirte” a la hora programada con la cuenta conectada${state.status?.profile?.name ? ` (${esc(state.status.profile.name)})` : ""}. Si el grupo pide preguntas o aceptar reglas, no las responde: la tarea queda como “Requiere tu intervención”.</span></div></div>
         <div class="card-body">
@@ -263,7 +264,8 @@ export function installExplorer(ctx) {
         <div class="card-head"><h3>Solicitudes</h3><div class="actions"><button class="btn ghost sm" data-action="ex-clear-tasks" ${ex.tasks.some((task) => task.status !== "scheduled") ? "" : "disabled"}>${icon("trash", "sm")} Limpiar finalizadas</button></div></div>
         <div class="card-body">
           <div class="pills" style="margin-bottom:10px">${[["", "Todas", ex.tasks.length], ...Object.entries(TASK_META).map(([key, [label]]) => [key, label, taskCounts[key] || 0])].filter(([key, , count]) => !key || count || ex.taskFilter === key).map(([key, label, count]) => `<button class="pill ${ex.taskFilter === key ? "active" : ""}" data-action="ex-task-filter" data-status="${key}">${esc(label)}<span class="n">${count}</span></button>`).join("")}</div>
-          <div class="rows">${tasks.length ? tasks.map(taskRow).join("") : emptyState("calendar", "Sin solicitudes", "Las solicitudes que programes aparecen acá con su resultado.")}</div>
+          <div class="rows" data-pager-top="ex-tasks">${tasks.length ? pagedTasks.items.map(taskRow).join("") : emptyState("calendar", "Sin solicitudes", "Las solicitudes que programes aparecen acá con su resultado.")}</div>
+          ${pagerHtml(pagedTasks, "solicitudes")}
         </div>
       </section>`;
   }
@@ -289,12 +291,13 @@ export function installExplorer(ctx) {
     const inMyGroups = (group) => (state.groups || []).some((item) => item.id === group.id);
     const section = (status, title, text, rowActions) => {
       const items = by(status);
+      const paged = pageSlice(`ex-mem-${status}`, items, 20);
       return `<section class="card"><div class="card-head"><div><h3>${esc(title)} <span class="tag ${STATUS_TONE[status]}">${items.length}</span></h3><span class="sub">${esc(text)}</span></div></div>
-        <div class="card-body"><div class="rows">${items.length ? items.map((group) => `<div class="row">${avatar(cleanGroupName(group.name), { size: "sm", seed: group.id, square: true, image: group.image })}
+        <div class="card-body"><div class="rows" data-pager-top="ex-mem-${status}">${items.length ? paged.items.map((group) => `<div class="row">${avatar(cleanGroupName(group.name), { size: "sm", seed: group.id, square: true, image: group.image })}
           <span class="grow"><span class="title">${esc(cleanGroupName(group.name))}</span>
             <span class="sub">${esc([group.requestedAt && `Solicitud ${when(group.requestedAt)}`, group.memberSince && `Miembro desde ${when(group.memberSince)}`, group.membershipCheckedAt && `revisado ${timeAgo(group.membershipCheckedAt)}`].filter(Boolean).join(" · ") || "Sin movimientos")}</span>
             ${group.lastNote ? `<span class="sub ex-task-note">${esc(group.lastNote)}</span>` : ""}</span>
-          <span class="actions" style="flex-wrap:nowrap">${rowActions(group, inMyGroups(group))}</span></div>`).join("") : '<p class="sub">No hay grupos en este estado.</p>'}</div></div></section>`;
+          <span class="actions" style="flex-wrap:nowrap">${rowActions(group, inMyGroups(group))}</span></div>`).join("") : '<p class="sub">No hay grupos en este estado.</p>'}</div>${pagerHtml(paged, "grupos")}</div></section>`;
     };
     return `<section class="card card-pad ex-check">
         <span class="kpi-icon bg-orange">${icon("refresh")}</span>
@@ -337,9 +340,8 @@ export function installExplorer(ctx) {
       else { ex.tab = "catalogo"; ex.filter.status = el.dataset.status; }
       renderView();
     },
-    "ex-filter-status": (el) => { state.explorer.filter.status = el.dataset.status; state.explorer.limit = 120; renderView(); },
-    "ex-task-filter": (el) => { state.explorer.taskFilter = el.dataset.status; renderView(); },
-    "ex-more": () => { state.explorer.limit += 120; renderView(); },
+    "ex-filter-status": (el) => { state.explorer.filter.status = el.dataset.status; resetPager("ex-groups"); renderView(); },
+    "ex-task-filter": (el) => { state.explorer.taskFilter = el.dataset.status; resetPager("ex-tasks"); renderView(); },
     "ex-clear-selection": () => { state.explorer.selected.clear(); renderView(); },
     "ex-segment-edit": (el) => { state.explorer.editing = el.dataset.id; renderView(); $("#ex-segment-form [name='name']")?.focus(); },
     "ex-segment-cancel": () => { state.explorer.editing = null; renderView(); },
@@ -419,13 +421,13 @@ export function installExplorer(ctx) {
   });
 
   document.addEventListener("input", (event) => {
-    if (event.target.id === "ex-q") { state.explorer.filter.q = event.target.value; state.explorer.limit = 120; rerenderKeepingFocus("ex-q"); }
+    if (event.target.id === "ex-q") { state.explorer.filter.q = event.target.value; resetPager("ex-groups"); rerenderKeepingFocus("ex-q"); }
   });
 
   document.addEventListener("change", (event) => {
     const target = event.target;
     const ex = state.explorer;
-    if (target.dataset.exFilter) { ex.filter[target.dataset.exFilter] = target.value; ex.limit = 120; renderView(); }
+    if (target.dataset.exFilter) { ex.filter[target.dataset.exFilter] = target.value; resetPager("ex-groups"); renderView(); }
     else if (target.dataset.exPlan) { ex.plan[target.dataset.exPlan] = target.value; renderView(); }
     else if (target.dataset.exSelect) { ex.selected[target.checked ? "add" : "delete"](target.dataset.exSelect); renderView(); }
     else if (target.matches("[data-ex-select-all]")) { for (const group of filteredGroups()) ex.selected[target.checked ? "add" : "delete"](group.id); renderView(); }

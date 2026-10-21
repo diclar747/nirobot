@@ -45,6 +45,12 @@ services:
       NIRO_ALLOWED_HOSTS: niro.com.py,nirobot.cnid.com.py,facebook
       NIRO_AI_API_URL: https://niro.cnid.com.py/api/v1
       NIRO_AI_API_KEY: ${NIRO_AI_API_KEY:-}
+      # Opcional: proxies para que el Chrome de cada cuenta salga a internet desde su país (menos captchas al iniciar
+      # sesión). JSON con, en este orden de prioridad: "org:<id>" (IP dedicada de un cliente), el código del país
+      # ("PY", "MX"…) y "*" (el resto). El "*" acepta {country} y {session} para un proveedor que elige el país en el
+      # usuario: {"*":"http://USUARIO-country-{country}-session-{session}:CLAVE@gate.proveedor.com:7000"} (ver
+      # proxyFor en sistema/navigation.mjs). Vacío = conexión directa del servidor.
+      NIRO_PROXIES: ${NIRO_PROXIES:-}
     volumes:
       - facebook_data:/app/data
     depends_on:

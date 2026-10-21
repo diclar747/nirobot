@@ -41,6 +41,18 @@ const DEFAULT_STAGES = [
 // Comentarios que piden seguimiento: precio, información, consultas, contacto.
 const INTEREST = /precio|cu[aá]nto (sale|cuesta|es|vale|cobr)|costo|valor|info\b|informaci[oó]n|m[aá]s datos|detalles|interesad|me interesa|quiero|quisiera|consulta|cotiza|presupuesto|disponib|stock|whats?app|wsp|n[uú]mero|tel[eé]fono|contacto|inbox|privado|\bdm\b|env[ií]o|delivery|c[oó]mo (compro|hago|funciona|adquiero)|d[oó]nde (queda|est[aá]n|compro)|horario|precios?\?/i;
 const INTEREST_CATEGORIES = ["price", "purchase_intent", "product_question"];
+const CATEGORY_TAG = { price: "Consulta de precio", purchase_intent: "Interés de compra", product_question: "Consulta de producto", complaint: "Reclamo" };
+
+// Etiquetas que describen una interacción (comentario o mención atendida por la IA), sumadas a las existentes.
+export function interactionTags(interaction, existing = []) {
+  const tags = new Set(Array.isArray(existing) ? existing : []);
+  tags.add(interaction.channel === "mention" ? "Mención en Facebook" : interaction.channel === "messenger" ? "Messenger" : "Comentario en Facebook");
+  if (CATEGORY_TAG[interaction.category]) tags.add(CATEGORY_TAG[interaction.category]);
+  if (interaction.lead?.is_lead) tags.add("Prospecto IA");
+  if (interaction.status === "sent") tags.add("Respondido por IA");
+  if (interaction.status === "derived" || interaction.assignment) tags.add("Derivado a un agente");
+  return [...tags].slice(0, 20);
+}
 const MILESTONES = ["contacted", "quote", "followup", "won", "lost"];
 const DAY = 86_400_000;
 
@@ -815,6 +827,7 @@ export function createCrm(deps) {
       const item = db().crmOpportunities.find((entry) => entry.contactId === target.id && entry.status === "open");
       if (item && interaction.category && !item.source?.category) item.source = { ...item.source, category: interaction.category };
       if (item && interaction.lead?.interest && !item.product) item.product = cleanText(interaction.lead.interest, 160);
+      if (item && interaction.lead?.score) item.leadScore = Math.max(item.leadScore || 0, interaction.lead.score);
       await persist();
       return item || null;
     }
@@ -835,6 +848,10 @@ export function createCrm(deps) {
     const target = contact(item.contactId);
     if (target && interaction.lead?.is_lead) setContactData(target, interaction.lead);
     if (interaction.lead?.interest && !item.product) item.product = cleanText(interaction.lead.interest, 160);
+    if (interaction.lead?.score) item.leadScore = Math.max(item.leadScore || 0, interaction.lead.score);
+    // Etiquetas automáticas para el seguimiento: de dónde vino, qué pidió y en qué quedó. Se suman a las que ya
+    // tenga la tarjeta (las puestas a mano no se tocan) y sirven para filtrar el tablero.
+    item.tags = interactionTags(interaction, item.tags);
     if (interaction.status === "sent" && (interaction.sentText || interaction.finalReply)) {
       if (addActivity({ opportunityId: item.id, contactId: item.contactId, type: "reply", channel: interaction.channel, text: interaction.sentText || interaction.finalReply, url: interaction.url, externalId: `reply:${interaction.id}`, actor: interaction.approvedBy || "Niro" })) {
         item.milestones = { ...(item.milestones || {}), contacted: item.milestones?.contacted || now() };

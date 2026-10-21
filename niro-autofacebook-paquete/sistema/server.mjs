@@ -11,7 +11,17 @@ import { PgStore } from "./db.mjs";
 import { contentKey, createAiReplies } from "./ai-replies.mjs";
 import { createGroupsExplorer, GROUP_STATUSES } from "./groups-explorer.mjs";
 import { createInstagram } from "./instagram.mjs";
+import { shouldRetry, retryDelayMs, MAX_JOB_ATTEMPTS } from "./schedule-retry.mjs";
+import { alreadyOnTarget as isAlreadyOnTarget, remotePageInfo, regionFrom, proxyFor, zonedToUtc, parseSessionCookies } from "./navigation.mjs";
 import { createCrm } from "./crm.mjs";
+
+// Facebook frena al perfil por un tiempo (protección contra spam): no acepta la publicación y lo dice en el mismo cuadro.
+const RATE_LIMIT_TEXT = /limitamos la frecuencia con la que puedes|proteger a la comunidad (frente al|del|contra el) spam|we limit how often you can|to protect the community from spam|te bloqueamos temporalmente|bloqueo temporal|temporarily blocked|temporarily restricted/i;
+// Aviso de Facebook cuando un grupo revisa las publicaciones antes de mostrarlas.
+const PENDING_REVIEW_TEXT = /pendiente de aprobaci[oó]n|pendientes de aprobaci[oó]n|un administrador (debe )?(la )?(revis|aprob)|los administradores (la )?(revis|aprob)|se envi[oó] a (los )?administradores|enviada para (su )?aprobaci[oó]n|your post is pending|pending (admin )?approval|submitted (it )?for (admin )?(review|approval)|admins? (will )?review/i;
+
+// Estados de un trabajo de la cola que ya terminaron (no se vuelven a publicar solos).
+const JOB_DONE = ["published", "pending_review", "cancelled"];
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(ROOT, "public");
@@ -371,6 +381,131 @@ function dedupeMessengerEvents() {
   return { merged, draftsRemoved: before - store.drafts.length };
 }
 
+/* ---------------------------------------------------------------- Detalle de avisos */
+// Qué dijo o con qué reaccionó la persona. El aviso de Facebook solo trae el título ("te mencionó en un comentario"):
+// para comentarios y menciones se abre el enlace y se lee el comentario; la reacción sale del texto del aviso.
+// Avisos que en realidad son chats (Messenger, y los mensajes de compradores de Marketplace): se responden directo.
+const CHAT_URL = /facebook\.com\/messages\/|messenger\.com\//;
+function isChatEvent(event) {
+  return event?.source === "messenger" || CHAT_URL.test(String(event?.url || ""));
+}
+function chatUrlOf(url) {
+  const m = String(url || "").match(/(?:messenger\.com|facebook\.com\/messages)\/((?:e2ee\/)?t\/[^/?#]+)/);
+  return m ? `https://www.facebook.com/messages/${m[1]}/` : url;
+}
+const DETAIL_KINDS = new Set(["comment", "mention", "reaction", "share"]);
+const REACTIONS = [
+  [/\ble encanta|\bles encanta|\bloves?\b/i, "❤️", "Me encanta"],
+  [/\ble importa|\bles importa|\bcares?\b/i, "🥰", "Me importa"],
+  [/\ble divierte|\bles divierte|\bhaha\b/i, "😆", "Me divierte"],
+  [/\ble asombra|\bles asombra|\bwow\b/i, "😮", "Me asombra"],
+  [/\ble entristece|\bles entristece|\bsad\b/i, "😢", "Me entristece"],
+  [/\ble enoja|\bles enoja|\bangry\b/i, "😡", "Me enoja"],
+  [/\ble gusta|\bles gusta|\blikes?\b/i, "👍", "Me gusta"],
+];
+function reactionFromText(text) {
+  const value = String(text || "");
+  const hit = REACTIONS.find(([pattern]) => pattern.test(value));
+  return hit ? { emoji: hit[1], label: hit[2] } : /reaccion|reacted/i.test(value) ? { emoji: "✨", label: "Reaccionó (Facebook no indica cuál en el aviso)" } : null;
+}
+// Nombre de quien hizo la acción: "A Dani Galeano le gusta…", "Enrique Romero te mencionó…", "X y 3 personas más…".
+function actorFromText(text) {
+  const value = String(text || "").replace(/^(no leída|unread)\s*/i, "").trim();
+  const m = value.match(/^(?:A\s+)?(.+?)(?:\s+y\s+(\d+)\s+personas?\s+más|\s+and\s+(\d+)\s+others?)?\s+(?:te\s|le\s|les\s|comentó|respondió|reaccionó|compartió|publicó|mentioned|commented|replied|reacted|shared|likes?|loves?|envi)/i);
+  return m ? { name: m[1].trim().slice(0, 120), others: Number(m[2] || m[3] || 0) } : null;
+}
+// Fragmento citado en el aviso: …tu publicación: "Mas Info: 5959…".
+function quotedFromText(text) {
+  const m = String(text || "").match(/[:：]\s*[“"«](.+?)[”"»]\.?\s*$/);
+  return m ? m[1].slice(0, 300) : null;
+}
+function commentIdOf(url) {
+  try { const params = new URL(url).searchParams; return params.get("reply_comment_id") || params.get("comment_id") || null; } catch { return null; }
+}
+function quickDetail(event) {
+  const actor = actorFromText(event.text);
+  return {
+    status: event.kind === "reaction" ? "partial" : "pending",
+    author: actor?.name || null,
+    others: actor?.others || 0,
+    reaction: event.kind === "reaction" ? reactionFromText(event.text) : null,
+    postSnippet: quotedFromText(event.text),
+    text: null, media: [], post: null, thread: [], fetchedAt: null, error: null,
+  };
+}
+
+const detailQueue = [];
+let detailRunning = false;
+function queueEventDetail(event) {
+  const wanted = DETAIL_KINDS.has(event?.kind) || (event?.source !== "messenger" && isChatEvent(event));
+  if (!event?.url || !wanted || detailQueue.includes(event.id)) return;
+  detailQueue.push(event.id);
+  pumpEventDetails().catch(() => {});
+}
+async function pumpEventDetails() {
+  if (detailRunning) return;
+  detailRunning = true;
+  try {
+    while (detailQueue.length && !shuttingDown) {
+      const event = store.events.find((item) => item.id === detailQueue.shift());
+      if (!event || event.detail?.status === "ok") continue;
+      await fetchEventDetail(event).catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 4_000)); // de a uno y con pausa: no parecer un robot
+    }
+  } finally {
+    detailRunning = false;
+  }
+}
+async function fetchEventDetail(event) {
+  if (isChatEvent(event)) {
+    try {
+      const author = actorFromText(event.text)?.name || String(event.text || "").split(" · ")[0].trim() || null;
+      const chat = (await runWithTimeout(() => facebook.readChatThread(event.url), 60_000, "Messenger tardó demasiado en mostrar el chat."))
+        .map((m) => (m.sender || m.fromMe ? m : { ...m, sender: author || "" }));
+      event.detail = { status: "ok", chat, author, fetchedAt: now(), error: null };
+    } catch (error) {
+      event.detail = { ...(event.detail || {}), status: "error", error: error.message, fetchedAt: now() };
+    }
+    await persist();
+    broadcast("event-detail", { id: event.id, detail: event.detail });
+    return event;
+  }
+  const base = { ...quickDetail(event), ...(event.detail || {}) };
+  try {
+    const data = await runWithTimeout(() => facebook.readEventDetail(event.url, commentIdOf(event.url), base.author), 70_000, "Facebook tardó demasiado en mostrar el comentario.");
+    // Un anuncio que Facebook mete en la página no es la publicación del aviso.
+    if (data.sponsored) data.post = null;
+    if (event.kind === "reaction" && base.postSnippet) data.post = null;
+    const target = data.target;
+    const media = [];
+    for (const [index, item] of (target?.media || []).entries()) {
+      const cached = item.url ? await facebook.cacheImage(item.url, `detail-${event.id}-${index}`) : null;
+      media.push({ type: item.type, url: cached || null, alt: item.alt || "" });
+    }
+    const avatar = target?.avatar ? await facebook.cacheImage(target.avatar, `detail-avatar-${event.id}`) : null;
+    event.detail = {
+      ...base,
+      status: target || event.kind === "reaction" || event.kind === "share" ? "ok" : "not_found",
+      author: target?.author || base.author,
+      avatar: avatar || null,
+      text: target?.text || null,
+      media,
+      post: data.post?.text ? { text: data.post.text, owner: String(data.post.owner || "").replace(/[\u200b]/g, "").trim() || null } : null,
+      // "reaccionó a tu comentario: …" → la cita es tu comentario, no la publicación.
+      quoteIsComment: /a tu comentario|to your comment/i.test(event.text || ""),
+      thread: (data.thread || []).filter((item) => item.text).slice(0, 8),
+      fetchedAt: now(),
+      error: null,
+    };
+  } catch (error) {
+    event.detail = { ...base, status: "error", error: error.message, fetchedAt: now() };
+  }
+  await persist();
+  // Tipo propio: el puente de Niro reenvía los "event" como avisos nuevos y no hay que duplicarlos.
+  broadcast("event-detail", { id: event.id, detail: event.detail });
+  return event;
+}
+
 async function upsertEvent(input) {
   const key = input.source === "messenger" && input.chatId
     ? messengerEventKey(input.chatId, String(input.externalId || "").slice(String(input.chatId).length + 1), String(input.text || "").split(" · ")[0])
@@ -395,6 +530,7 @@ async function upsertEvent(input) {
     existing.kind = classifyEvent(existing);
     if (input.avatarUrl) existing.avatarUrl = input.avatarUrl;
     if (input.timeLabel) existing.timeLabel = input.timeLabel;
+    if (input.icons?.length) existing.icons = input.icons;
     return { event: existing, isNew: false };
   }
 
@@ -409,6 +545,7 @@ async function upsertEvent(input) {
     url: input.url,
     avatarUrl: input.avatarUrl || null,
     timeLabel: input.timeLabel || null,
+    ...(input.icons?.length ? { icons: input.icons } : {}),
     read: statusOnly || ownMessage,
     firstSeenAt: now(),
     lastSeenAt: now(),
@@ -436,6 +573,8 @@ async function upsertEvent(input) {
   // Solo estado ("Activo ahora") o mensaje propio ("Tú: ..."): se guarda para tener el chat al día,
   // pero no avisa ni pasa a la IA/CRM.
   if (statusOnly || ownMessage) return { event, isNew: false };
+  if (DETAIL_KINDS.has(event.kind)) { event.detail = quickDetail(event); queueEventDetail(event); }
+  else if (event.source !== "messenger" && isChatEvent(event)) queueEventDetail(event);
   broadcast("event", { event });
   ai.captureEvent(event).catch((error) => console.error("[ai] captura falló", error.message));
   crm.captureEvent(event).catch((error) => console.error("[crm] captura falló", error.message));
@@ -493,7 +632,8 @@ function parseMessengerDate(label) {
   let hours = Number(time[1]);
   if (time[3] === "p" && hours < 12) hours += 12;
   if (time[3] === "a" && hours === 12) hours = 0;
-  return new Date(year, month, day, hours, Number(time[2])).toISOString();
+  // Facebook muestra la hora en la zona del navegador del servidor (UTC, salvo que tenga la región de la persona).
+  return zonedToUtc(year, month, day, hours, Number(time[2]), facebook?.launchedRegion?.timezone || store.meta.browser?.region?.timezone || "UTC");
 }
 
 function escapeRegExp(value) {
@@ -585,10 +725,15 @@ class FacebookAgent {
   async _open() {
     await mkdir(PROFILE_PATH, { recursive: true });
     const headless = this.headless;
+    // Hora e idioma de quien usa esta cuenta (y su proxy de país, si hay): ver "Región del navegador" en navigation.mjs.
+    const region = store.meta.browser?.region || null;
+    const proxy = proxyFor(region?.country);
     const launchOptions = {
       headless,
       viewport: { width: 1440, height: 1000 },
-      locale: "es-419",
+      locale: region?.locale || "es-419",
+      ...(region?.timezone ? { timezoneId: region.timezone } : {}),
+      ...(proxy ? { proxy } : {}),
       args: [
         "--disable-notifications",
         "--disable-quic",
@@ -608,7 +753,9 @@ class FacebookAgent {
     // agente de usuario que el Chrome normal para no llamar la atención.
     if (headless && store.meta.browser?.userAgent) launchOptions.userAgent = store.meta.browser.userAgent;
     if (BROWSER_EXECUTABLE) launchOptions.executablePath = BROWSER_EXECUTABLE;
-    console.log(`[browser] iniciando ${BROWSER_EXECUTABLE || "Chromium de Playwright"} ${headless ? "en segundo plano (sin ventana)" : "con ventana"}`);
+    console.log(`[browser] iniciando ${BROWSER_EXECUTABLE || "Chromium de Playwright"} ${headless ? "en segundo plano (sin ventana)" : "con ventana"} · hora ${region?.timezone || "del servidor (UTC)"} · ${launchOptions.locale}${proxy ? ` · por proxy de ${region?.country || "uso general"}` : ""}`);
+    // Con qué región quedó abierto: las horas que muestra Facebook están en esta zona (ver parseMessengerDate).
+    this.launchedRegion = { timezone: region?.timezone || "UTC", locale: launchOptions.locale, country: region?.country || null, proxy: proxy ? proxy.server.replace(/\/\/.*@/, "//") : null };
     try {
       this.context = await chromium.launchPersistentContext(PROFILE_PATH, launchOptions);
       // Bloquear streaming de video/audio en segundo plano para no saturar CPU ni memoria
@@ -680,9 +827,34 @@ class FacebookAgent {
     if (!this.remotePage || this.remotePage.isClosed()) {
       this.remotePage = await this.context.newPage();
       this.remotePage.on("dialog", (dialog) => dialog.dismiss().catch(() => {}));
+      // Del tamaño de la pantalla de quien la está mirando (ver "viewport" en /api/browser/input).
+      if (this.remoteViewport) await this.remotePage.setViewportSize(this.remoteViewport).catch(() => {});
       await this.remotePage.goto("https://www.facebook.com/", { waitUntil: "domcontentloaded", timeout: 45_000 }).catch(() => {});
     }
     return this.remotePage;
+  }
+
+  // "Conectar con mi sesión": carga en el perfil del servidor las cookies que la persona exportó desde SU navegador
+  // (ya validadas y traducidas al formato de Playwright por parseSessionCookies). Primero limpia las cookies viejas de
+  // Facebook para que no se mezcle una sesión cerrada con la nueva, luego abre Facebook y confirma que quedó activa.
+  // NUNCA registra ni devuelve los valores de las cookies: solo cuántas entraron y si la sesión quedó iniciada.
+  async importSessionCookies(cookies) {
+    await this.open();
+    // clearCookies admite filtro por dominio desde Playwright 1.43; si la versión no lo soporta, se ignora el filtro.
+    for (const domain of ["facebook.com", "messenger.com"]) {
+      await this.context.clearCookies({ domain }).catch(() => {});
+    }
+    await this.context.addCookies(cookies);
+    return this.confirmSessionActive();
+  }
+
+  // Recarga Facebook y revisa si la sesión quedó iniciada (actualiza sessionCheck, igual que isLoggedOut). Devuelve el
+  // nombre del perfil cuando pudo leerlo, para mostrar "Conectado como <nombre>". Sin valores de cookies.
+  async confirmSessionActive() {
+    await this.openUrl("https://www.facebook.com/", { fresh: true });
+    await this.waitForFacebookReady(this.homePage, 20_000).catch(() => {});
+    const loggedOut = await this.isLoggedOut(this.homePage);
+    return { loggedIn: !loggedOut };
   }
 
   // Antes de cada publicación: Chrome abierto y respondiendo. Si no responde en 8 s, se reabre.
@@ -745,7 +917,8 @@ class FacebookAgent {
     if (wasOpen || !headless) await this.open();
   }
 
-  async openUrl(targetUrl) {
+  // fresh: navega siempre, aunque la pestaña ya esté en esa dirección (un editor tiene que arrancar limpio).
+  async openUrl(targetUrl, { fresh = false } = {}) {
     const target = new URL(targetUrl);
     const allowedHosts = ["facebook.com", "www.facebook.com", "business.facebook.com", "messenger.com", "www.messenger.com"];
     if (!allowedHosts.includes(target.hostname)) throw new Error("Solo se pueden abrir enlaces de Facebook o Messenger.");
@@ -754,8 +927,8 @@ class FacebookAgent {
     const currentThread = extractThreadKey(current);
     const targetThread = extractThreadKey(target);
     const sameThread = Boolean(targetThread && currentThread && targetThread === currentThread);
-    const samePath = current.pathname.replace(/\/+$/, "") === target.pathname.replace(/\/+$/, "");
-    const alreadyOnTarget = sameThread || samePath || current.href === target.href || (target.pathname === "/" && current.hostname.endsWith("facebook.com"));
+    // Ver navigation.mjs: compara sitio, ruta y parámetros (todas las páginas comparten la ruta del editor).
+    const alreadyOnTarget = isAlreadyOnTarget(current.href, target.href, { fresh, sameThread });
     if (!alreadyOnTarget) {
       try {
         await this.page.goto(target.href, { waitUntil: "domcontentloaded", timeout: 30_000 });
@@ -768,10 +941,11 @@ class FacebookAgent {
     this.lastUrl = this.page.url();
   }
 
-  async clickVisibleButton(pattern) {
+  async clickVisibleButton(pattern, { markFinal = false } = {}) {
     const buttons = await this.homePage.getByRole("button", { name: pattern }).all();
     for (const button of buttons.reverse()) {
       if (await button.isVisible()) {
+        if (markFinal) this.finalClickAttempted = true;
         await button.click();
         return true;
       }
@@ -804,12 +978,54 @@ class FacebookAgent {
     return null;
   }
 
-  async attachMedia(media) {
+  async attachMedia(media, kind = "profile") {
     if (!media.length) return;
-    const inputs = await this.homePage.locator("input[type='file']").all();
+    // Business Suite (páginas): hay varios selectores de archivo en la página (el último abre el editor de reels).
+    // Se usa el botón "Agregar foto/video" del editor de la publicación.
+    if (kind === "page") {
+      const button = this.homePage.getByRole("button", { name: /Agregar foto\/video|Agregar foto o video|Add photo\/video|Add photo or video/i });
+      if (await button.count()) {
+        let chooser = this.homePage.waitForEvent("filechooser", { timeout: 6_000 }).catch(() => null);
+        await button.first().click();
+        let picked = await chooser;
+        if (!picked) {
+          // Algunas versiones abren un menú: "Subir desde la computadora".
+          const item = this.homePage.getByRole("menuitem", { name: /Subir desde|Upload from|computadora|ordenador|dispositivo|computer|device/i }).first();
+          if (await item.isVisible().catch(() => false)) {
+            chooser = this.homePage.waitForEvent("filechooser", { timeout: 6_000 }).catch(() => null);
+            await item.click();
+            picked = await chooser;
+          }
+        }
+        if (picked) {
+          await picked.setFiles(media.map((item) => item.path));
+          await this.homePage.waitForTimeout(3_000);
+          return;
+        }
+      }
+    }
+    // Se usa el selector de archivos del PROPIO cuadro de publicación. El último de la página puede ser de otra
+    // cosa: en el perfil es el del creador de reels (la publicación salía sin la foto o el video) y en grupos abría
+    // un segundo cuadro con el campo de texto vacío.
+    const own = kind === "page" ? [] : await this.homePage.locator("[role='dialog'] input[type='file']").all();
+    const inputs = own.length ? own : await this.homePage.locator("input[type='file']").all();
     if (inputs.length) {
       await inputs[inputs.length - 1].setInputFiles(media.map((item) => item.path));
       await this.homePage.waitForTimeout(1_500);
+      if (kind !== "page") {
+        // Comprobación: el cuadro tiene que mostrar el archivo. Si no aparece queda la captura para revisar (no se
+        // frena el envío: Facebook cambia seguido estas pantallas y un falso negativo trabaría todo).
+        let shown = false;
+        for (let wait = 0; wait < 8 && !shown; wait += 1) {
+          shown = await this.homePage.evaluate(() => Array.from(document.querySelectorAll("[role='dialog']")).some((dialog) => dialog.querySelector("[contenteditable='true']")
+            && dialog.querySelector("video, img[src^='blob:'], [aria-label*='Eliminar'], [aria-label*='Remove'], [aria-label='Editar'], [aria-label='Edit']"))).catch(() => false);
+          if (!shown) await this.homePage.waitForTimeout(1_000);
+        }
+        if (!shown) {
+          console.warn(`[publish] ${kind}: no se ve el archivo adjunto en el cuadro (${this.homePage.url()})`);
+          await this.debugShot(`adjunto-no-detectado-${kind}`);
+        }
+      }
       return;
     }
     const mediaButton = this.homePage.getByRole("button", { name: /Foto|video|Photo|Video|archivo|document|file|Agregar a tu publicación|Add to your post/i });
@@ -834,7 +1050,11 @@ class FacebookAgent {
     if (attachments.length !== mediaIds.length) throw new Error("Uno de los archivos adjuntos ya no está disponible. Volvé a seleccionarlo.");
     await this.open();
     const currentUrl = this.homePage.url();
-    const sameDestination = currentUrl === destinationUrl || (destinationUrl === "https://www.facebook.com/" && new URL(currentUrl).hostname.endsWith("facebook.com"));
+    // El cuadro del perfil se abre desde el INICIO de Facebook. Antes alcanzaba con estar en cualquier dirección de
+    // Facebook: si la pestaña había quedado en un grupo o en Business Suite, el texto "del perfil" se escribía ahí.
+    const here = (() => { try { return new URL(currentUrl); } catch { return null; } })();
+    const atHome = Boolean(here && /^(www\.)?facebook\.com$/.test(here.hostname) && here.pathname === "/");
+    const sameDestination = currentUrl === destinationUrl || (destinationUrl === "https://www.facebook.com/" && atHome);
     if (!opener && !sameDestination && destinationUrl) await this.homePage.goto(destinationUrl, { waitUntil: "domcontentloaded", timeout: 45_000 });
     await this.homePage.bringToFront();
     if (await this.isLoggedOut(this.homePage)) throw new Error("El perfil conectado no tiene una sesión activa.");
@@ -880,8 +1100,27 @@ class FacebookAgent {
       const blocker = kind === "group" ? await this.groupBlocker() : null;
       throw new Error(blocker || "Facebook no mostró el campo para escribir la publicación.");
     }
-    await editor.fill(text);
-    await this.attachMedia(attachments);
+    if (kind === "page" || !attachments.length) {
+      await editor.fill(text);
+      await this.attachMedia(attachments, kind);
+    } else {
+      // Perfil y grupos: al adjuntar, Facebook arma el cuadro con la foto o el video y un campo de texto NUEVO. Lo
+      // escrito antes queda en el campo anterior, oculto, y la publicación salía sin texto. Por eso primero va el
+      // archivo y después el texto, en el campo que quedó a la vista.
+      await this.attachMedia(attachments, kind);
+      await this.homePage.waitForTimeout(2_500);
+      editor = await this.visibleEditor({ dialogOnly: true, attempts: 8 }) || editor;
+      await editor.fill(text);
+      // Se comprueba que el texto quedó en el campo visible; si no, se reintenta una vez antes de dar por preparada.
+      const snippet = (text.replace(/\s+/g, " ").match(/[\p{L}\p{N}][\p{L}\p{N} ]{5,23}/u) || [""])[0].trim();
+      const typed = async () => String(await editor.evaluate((element) => element.innerText || element.value || "").catch(() => "")).replace(/[\s\u00a0\u200b]+/g, " ");
+      if (snippet && !(await typed()).includes(snippet)) {
+        await this.homePage.waitForTimeout(1_500);
+        editor = await this.visibleEditor({ dialogOnly: true, attempts: 4 }) || editor;
+        await editor.fill(text);
+        if (!(await typed()).includes(snippet)) throw new Error("Facebook no mostró el campo para escribir el texto junto al archivo adjunto.");
+      }
+    }
     await this.clickVisibleButton(/Siguiente|Next/i);
     await this.homePage.waitForTimeout(1_000);
     this.preparedPost = { text, mediaIds, kind, destinationId, destinationUrl };
@@ -912,17 +1151,200 @@ class FacebookAgent {
     return this.prepareComposer(text, media, group.url, "group", group.id);
   }
 
+  // Nombres de los botones visibles (para diagnosticar cuando Facebook cambia un rótulo).
+  async visibleButtonLabels(limit = 40) {
+    const labels = [];
+    for (const button of await this.homePage.getByRole("button").all()) {
+      if (labels.length >= limit) break;
+      if (!(await button.isVisible().catch(() => false))) continue;
+      const name = ((await button.getAttribute("aria-label").catch(() => "")) || (await button.innerText().catch(() => "")) || "").replace(/\s+/g, " ").trim();
+      if (name && name.length < 40 && !labels.includes(name)) labels.push(name);
+    }
+    return labels;
+  }
+
+  // Botón final de cada editor. Business Suite (páginas) usa "Publicar", "Publish" o "Publicar ahora" según el
+  // idioma y la versión, y Facebook mete caracteres invisibles (U+200B y parecidos) en los nombres: se toleran.
+  finalButtonPattern(kind) {
+    const Z = "[\\s\\u200b\\u200c\\u200d\\u2060\\ufeff]*";
+    if (kind === "story") return /Compartir en historia|Share to story/i;
+    // Con un video, Business Suite pasa al editor de reels y el botón final es "Compartir".
+    if (kind === "página") return new RegExp(`^${Z}(Publicar|Publish|Post|Publicar ahora|Publish now|Compartir|Share|Compartir ahora|Share now)${Z}$`, "i");
+    return new RegExp(`^${Z}(Publicar|Post)${Z}$`, "i");
+  }
+
+  async clickLowestButton(pattern, { markFinal = false } = {}) {
+    let best = null;
+    let bestY = -1;
+    for (const button of await this.homePage.getByRole("button", { name: pattern }).all()) {
+      if (!(await button.isVisible().catch(() => false))) continue;
+      const box = await button.boundingBox().catch(() => null);
+      if (box && box.y > bestY) { best = button; bestY = box.y; }
+    }
+    if (!best) return false;
+    if (markFinal) this.finalClickAttempted = true;
+    await best.click();
+    return true;
+  }
+
+  async countVisibleButtons(pattern) {
+    let count = 0;
+    for (const button of await this.homePage.getByRole("button", { name: pattern }).all()) if (await button.isVisible().catch(() => false)) count += 1;
+    return count;
+  }
+
+  // Captura de lo que ve el Chrome del servidor (para diagnosticar publicaciones que fallan). Guarda la última de cada tipo.
+  async debugShot(name) {
+    try {
+      await mkdir(join(DATA_DIR, "debug"), { recursive: true });
+      await this.homePage.screenshot({ path: join(DATA_DIR, "debug", `${name}.jpg`), type: "jpeg", quality: 60, timeout: 10_000 });
+    } catch { /* sin captura no pasa nada */ }
+  }
+
+  // ¿Sigue abierto el cuadro "Crear publicación" con nuestro texto adentro? Facebook lo cierra cuando acepta la
+  // publicación; si sigue ahí con el texto, NO salió (video todavía subiendo, o Facebook mostró un error).
+  async composerStillOpen(snippet) {
+    return this.homePage.evaluate((needle) => Array.from(document.querySelectorAll("[role='dialog']")).some((dialog) => {
+      const box = dialog.getBoundingClientRect();
+      if (box.width < 80 || box.height < 80) return false;
+      // Es el cuadro para publicar: tiene el botón Publicar y un campo de texto (con nuestro texto, si se conoce).
+      const hasButton = Array.from(dialog.querySelectorAll("[role='button'], button")).some((button) => /^[\s\u200b]*(Publicar|Post)[\s\u200b]*$/i.test(button.innerText || button.getAttribute("aria-label") || ""));
+      if (!hasButton) return false;
+      const clean = (value) => String(value || "").replace(/[\s\u00a0\u200b]+/g, " ");
+      return Array.from(dialog.querySelectorAll("[contenteditable='true']")).some((editor) => !needle || clean(editor.innerText).includes(needle));
+    }), snippet).catch(() => false);
+  }
+
+  // Avisos visibles (alertas, cuadros, estado) y el comienzo de la página: ahí Facebook dice si quedó pendiente o falló.
+  async publishNotices() {
+    return this.homePage.evaluate(() => {
+      const parts = [...document.querySelectorAll("[role='alert'], [role='dialog'], [role='status']")].map((el) => el.innerText || "");
+      parts.push(((document.querySelector("[role='main']") || document.body)?.innerText || "").slice(0, 4000));
+      return parts.join("\n");
+    }).catch(() => "");
+  }
+
   async publishPrepared(kind = "profile") {
-    const finalButton = kind === "story" ? /Compartir en historia|Share to story/i : /^(Publicar|Post)$/i;
-    let published = await this.clickVisibleButton(finalButton);
+    const finalButton = this.finalButtonPattern(kind);
+    const prepared = this.preparedPost;
+    const hasVideo = (prepared?.mediaIds || []).some((id) => mediaStore.get(id)?.mimeType?.startsWith("video/"));
+    // Un tramo de solo letras y números del texto (los emojis y enlaces Facebook los dibuja distinto), para
+    // reconocer nuestro cuadro de publicación entre otros cuadros.
+    const snippet = (String(prepared?.text || "").replace(/\s+/g, " ").match(/[\p{L}\p{N}][\p{L}\p{N} ]{5,23}/u) || [""])[0].trim();
+    // Facebook y Business Suite deshabilitan el botón final mientras suben la foto o el video. Se espera a que esté
+    // visible y habilitado antes de apretarlo (hasta 2 min): apretarlo antes no publica nada.
+    if (kind !== "story") {
+      const started = Date.now();
+      const deadline = started + 120_000;
+      while (Date.now() < deadline) {
+        let ready = false;
+        let seen = false;
+        for (const button of await this.homePage.getByRole("button", { name: finalButton }).all()) {
+          if (!(await button.isVisible().catch(() => false))) continue;
+          seen = true;
+          const disabled = (await button.getAttribute("aria-disabled").catch(() => null)) === "true" || !(await button.isEnabled().catch(() => true));
+          if (!disabled) { ready = true; break; }
+        }
+        if (ready) break;
+        // Sin botón final a la vista no hay nada que esperar: lo resuelve el paso "Siguiente" de más abajo.
+        if (!seen && Date.now() - started > 12_000) break;
+        await this.homePage.waitForTimeout(1_500);
+      }
+    }
+    // Páginas: "Compartir" aparece también como pestaña del asistente (arriba). Se aprieta el botón que está más abajo
+    // en la pantalla, que es el botón final de la barra inferior.
+    // markFinal: desde el clic la publicación pudo haber salido; un error posterior NO se reintenta solo (se duplicaría).
+    let published = kind === "página" ? await this.clickLowestButton(finalButton, { markFinal: true }) : await this.clickVisibleButton(finalButton, { markFinal: true });
     if (!published) {
       await this.clickVisibleButton(/Siguiente|Next/i);
       await this.homePage.waitForTimeout(1_000);
-      published = await this.clickVisibleButton(finalButton);
+      published = await this.clickVisibleButton(finalButton, { markFinal: true });
     }
-    if (!published) throw new Error(`Facebook no mostró el botón final para ${kind === "story" ? "la historia" : "la publicación"}.`);
+    if (!published) {
+      const labels = await this.visibleButtonLabels().catch(() => []);
+      console.warn(`[publish] sin botón final (${kind}) en ${this.homePage.url()} · botones: ${labels.join(" | ")}`);
+      await this.debugShot(`sin-boton-${kind}`);
+      throw new Error(`Facebook no mostró el botón final para ${kind === "story" ? "la historia" : "la publicación"}.${labels.length ? ` Botones visibles: ${labels.slice(0, 12).join(", ")}.` : ""}`);
+    }
     await this.homePage.waitForTimeout(2_000);
     this.preparedPost = null;
+    if (kind === "story") return { published: true, url: this.homePage.url(), kind };
+
+    // Páginas (Business Suite): se espera una señal de que la aceptó —salió del editor, avisó que se publicó o ya no
+    // está el botón final— antes de soltar la pestaña. Si no aparece, se guarda una captura para revisar (no se
+    // marca como fallida: Business Suite no siempre avisa).
+    if (kind === "página") {
+      let confirmed = false;
+      const deadline = Date.now() + 45_000;
+      while (Date.now() < deadline && !confirmed) {
+        const left = !/\/latest\/(composer|reels_composer)/.test(this.homePage.url());
+        const notice = left ? "" : await this.publishNotices();
+        // Lo que muestra Business Suite al aceptar: "Promociona tu publicación · Ahora que se realizó la publicación…"
+        // (encima del editor, que sigue ahí con el botón Compartir) y, con video, "Procesando…".
+        const said = /se realiz[oó] la publicaci[oó]n|promociona tu publicaci[oó]n|se (public[oó]|comparti[oó]|program[oó])|est[aá] (public[aá]ndose|proces[aá]ndose)|se est[aá] (publicando|procesando|compartiendo)|se publicar[aá] (una vez|cuando)|publicaci[oó]n (creada|compartida|publicada)|reel (publicado|compartido)|now that your post (is|has been) (published|shared)|boost your post|(was|been) (published|shared|scheduled)|is being (published|processed)/i.test(notice);
+        const gone = left || said ? true : (await this.countVisibleButtons(finalButton).catch(() => 1)) === 0;
+        confirmed = left || said || gone;
+        if (!confirmed) await this.homePage.waitForTimeout(1_500);
+      }
+      await this.debugShot(confirmed ? "pagina-despues-de-publicar" : "pagina-sin-confirmar");
+      if (!confirmed) console.warn(`[publish] página: Business Suite no confirmó la publicación en 45 s (${this.homePage.url()})`);
+      return { published: true, unconfirmed: !confirmed, url: this.homePage.url(), kind };
+    }
+
+    // Perfil y grupos: Facebook cierra el cuadro "Crear publicación" cuando la acepta. Con video puede tardar (sube y
+    // procesa). Mientras el cuadro siga abierto con nuestro texto, la publicación NO salió: antes se marcaba como
+    // publicada a los 2 segundos del clic, saliera o no.
+    const deadline = Date.now() + (hasVideo ? 150_000 : 60_000);
+    let open = await this.composerStillOpen(snippet);
+    let notice = "";
+    while (open && Date.now() < deadline) {
+      await this.homePage.waitForTimeout(1_500);
+      open = await this.composerStillOpen(snippet);
+      // Si Facebook ya avisó que frenó al perfil, no hay nada más que esperar.
+      if (open && RATE_LIMIT_TEXT.test(await this.publishNotices())) break;
+    }
+    notice = await this.publishNotices();
+    // Grupos con aprobación de publicaciones: Facebook la acepta (cierra el cuadro) pero no se ve hasta que un admin
+    // la apruebe. No se marca como "publicada" para no mentir en el calendario: queda "pendiente de aprobación".
+    // Solo vale con el cuadro ya cerrado: el aviso puede estar en la página por publicaciones pendientes anteriores.
+    if (!open && kind === "grupo" && PENDING_REVIEW_TEXT.test(notice)) {
+      await this.debugShot("grupo-pendiente-de-aprobacion");
+      return { published: false, pendingReview: true, url: this.homePage.url(), kind };
+    }
+    if (open && RATE_LIMIT_TEXT.test(notice)) {
+      await this.debugShot(`limitado-por-facebook-${kind}`);
+      console.warn(`[publish] ${kind}: Facebook limitó temporalmente al perfil (protección contra spam) en ${this.homePage.url()}`);
+      throw Object.assign(new Error("Facebook limitó temporalmente lo que tu perfil puede publicar (protección contra spam) y no aceptó esta publicación. No es una falla de Niro: hay que esperar a que Facebook levante el límite y bajar el ritmo en grupos ajenos."), { rateLimited: true });
+    }
+    if (open) {
+      await this.debugShot(`sin-confirmar-${kind}`);
+      // El motivo que da Facebook, si lo dice (línea corta con aspecto de error).
+      const reason = notice.split("\n").map((line) => line.trim()).find((line) => line.length > 12 && line.length < 220
+        && /no se pudo|no pudimos|no se puede|no puedes|no pod[eé]s|int[eé]ntalo|vuelve a intentar|volv[eé] a intentar|algo sali[oó] mal|se produjo un (error|problema)|infring|normas|bloque|temporalmente|l[ií]mite|spam|no est[aá] permitid|couldn.t|try again|something went wrong|not allowed/i.test(line)) || "";
+      console.warn(`[publish] ${kind}: el cuadro para publicar quedó abierto${reason ? ` · Facebook: ${reason}` : ""} (${this.homePage.url()})`);
+      throw new Error(`Facebook no confirmó la publicación${reason ? `: ${reason}` : " (el cuadro para publicar quedó abierto)"}. Revisá en Facebook si salió antes de reintentar.`);
+    }
+    // El cuadro se cerró. Con video, Facebook sigue subiéndolo en la misma pestaña ("Publicando…"): si la pestaña
+    // navega en ese momento (el siguiente envío), la publicación se pierde. Se espera a que termine.
+    if (hasVideo) {
+      const settle = Date.now() + 90_000;
+      await this.homePage.waitForTimeout(4_000);
+      while (Date.now() < settle) {
+        const posting = await this.homePage.evaluate(() => {
+          const visible = (el) => { const box = el.getBoundingClientRect(); return box.width > 0 && box.height > 0; };
+          if ([...document.querySelectorAll("[role='progressbar']")].some((el) => visible(el) && el.getAttribute("aria-valuetext") !== "Loading..." && !el.closest("[role='feed'] [role='article']"))) return true;
+          return [...document.querySelectorAll("[role='status'], [role='alert'], [aria-live]")].some((el) => visible(el) && /^(publicando|posting|subiendo|uploading)\b/i.test((el.innerText || "").trim()));
+        }).catch(() => false);
+        if (!posting) break;
+        await this.homePage.waitForTimeout(2_000);
+      }
+      notice = await this.publishNotices();
+      if (kind === "grupo" && PENDING_REVIEW_TEXT.test(notice)) {
+        await this.debugShot("grupo-pendiente-de-aprobacion");
+        return { published: false, pendingReview: true, url: this.homePage.url(), kind };
+      }
+    }
+    await this.debugShot(`despues-de-publicar-${kind}`);
     return { published: true, url: this.homePage.url(), kind };
   }
 
@@ -931,9 +1353,56 @@ class FacebookAgent {
     return this.publishPrepared("perfil");
   }
 
+  // Cuántas publicaciones propias muestra el grupo en "Tu contenido": publicadas y pendientes de aprobación.
+  // Se lee en una pestaña aparte para no sacar a la pestaña principal del grupo (puede estar subiendo un video).
+  // null si Facebook no lo muestra: en ese caso no se verifica (nunca frena una publicación).
+  async groupContentCounts(group) {
+    const base = String(group?.url || "").replace(/[?#].*$/, "").replace(/\/+$/, "");
+    if (!/^https:\/\/(www\.)?facebook\.com\/groups\/[^/]+$/.test(base)) return null;
+    const tab = await this.context.newPage();
+    try {
+      await tab.goto(`${base}/my_posted_content`, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      await tab.waitForSelector("a[href*='/my_posted_content']", { state: "attached", timeout: 15_000 });
+      await tab.waitForTimeout(1_500);
+      const counts = await tab.evaluate(() => {
+        const read = (key) => {
+          const link = Array.from(document.querySelectorAll(`a[href*='/${key}']`)).find((anchor) => /\d/.test(anchor.innerText || ""));
+          const match = link && (link.innerText || "").replace(/\s+/g, " ").match(/(\d[\d.,]*)\s*(publicaci|post)/i);
+          return match ? Number(match[1].replace(/[.,]/g, "")) : null;
+        };
+        return { posted: read("my_posted_content"), pending: read("my_pending_content") };
+      });
+      return counts.posted === null && counts.pending === null ? null : { posted: counts.posted || 0, pending: counts.pending || 0 };
+    } catch {
+      return null;
+    } finally {
+      await tab.close().catch(() => {});
+    }
+  }
+
+  // Publica en un grupo y COMPRUEBA que Facebook la registró: tiene que subir el contador de publicadas o el de
+  // pendientes de aprobación. Antes se daba por publicada con solo apretar el botón, y había grupos donde no
+  // quedaba ni publicada ni pendiente.
   async publishGroupPost(group, text, media = []) {
+    const hardStop = Date.now() + 290_000;
+    const before = await this.groupContentCounts(group).catch(() => null);
     await this.prepareGroupPost(group, text, media);
-    return this.publishPrepared("grupo");
+    const result = await this.publishPrepared("grupo");
+    if (!before) return result;
+    const hasVideo = media.some((item) => mediaStore.get(typeof item === "string" ? item : item?.id)?.mimeType?.startsWith("video/"));
+    const until = Math.min(hardStop, Date.now() + (hasVideo ? 110_000 : 50_000));
+    let after = null;
+    for (let attempt = 0; attempt < 8; attempt += 1) {
+      after = await this.groupContentCounts(group).catch(() => null);
+      if (!after) return result; // Facebook dejó de mostrar el contador: no se puede comprobar.
+      if (after.posted > before.posted) return { ...result, published: true, pendingReview: false, verified: true };
+      if (after.pending > before.pending) return { published: false, pendingReview: true, verified: true, url: result.url, kind: "grupo" };
+      if (Date.now() + 12_000 > until) break;
+      await this.homePage.waitForTimeout(12_000);
+    }
+    await this.debugShot("grupo-no-registrada");
+    console.warn(`[publish] grupo ${group.name}: no quedó registrada (publicadas ${before.posted}→${after.posted}, pendientes ${before.pending}→${after.pending})`);
+    throw new Error("Facebook no registró la publicación en el grupo: no aparece ni en tus publicadas ni en las pendientes de aprobación. Revisá el grupo antes de reintentar.");
   }
 
   // Páginas: editor de Meta Business Suite con asset_id = id numérico de la
@@ -942,7 +1411,7 @@ class FacebookAgent {
     if (!page?.id) throw new Error("La página seleccionada no tiene un identificador válido.");
     if (!/^\d+$/.test(String(page.id))) throw new Error("Actualizá la lista de páginas para obtener su identificador numérico.");
     const opener = async () => {
-      await this.openUrl(`https://business.facebook.com/latest/composer/?asset_id=${page.id}`);
+      await this.openUrl(`https://business.facebook.com/latest/composer/?asset_id=${page.id}`, { fresh: true });
       if (await this.isLoggedOut(this.homePage)) throw new Error("El perfil conectado no tiene una sesión activa.");
       const editor = this.homePage.locator("[contenteditable='true'][role='textbox'], [contenteditable='true']")
         .filter({ hasNot: this.homePage.locator("[aria-label*='coment' i]") });
@@ -969,7 +1438,56 @@ class FacebookAgent {
       }
       throw new Error(`Business Suite no mostró el editor de ${page.name}. Verificá que la cuenta administre la página.`);
     };
-    return this.prepareComposer(text, media, null, "page", page.id, opener);
+    const result = await this.prepareComposer(text, media, null, "page", page.id, opener);
+    await this.finishReelWizard(text);
+    return result;
+  }
+
+  // Con un video, Business Suite convierte la publicación en un reel: asistente Crear → (Editar) → Compartir
+  // con el botón "Siguiente". La descripción ("Agregar descripción del reel") está en el paso Crear y
+  // desaparece al avanzar: se escribe antes de cada "Siguiente" (y al final, por si el asistente la pide ahí).
+  // Devuelve { reel, captionWritten }.
+  async finishReelWizard(text) {
+    const page = this.homePage;
+    const inReel = async () => page.getByText(/^(Crear reel|Create reel)$/).first().isVisible().catch(() => false);
+    for (let i = 0; i < 30 && !(await inReel()); i += 1) {
+      // El cambio al editor de reels ocurre unos segundos después de subir el video.
+      if (i > 3 && !(await page.getByText(/Subiendo|Uploading|Procesando|Processing/i).first().isVisible().catch(() => false))) break;
+      await page.waitForTimeout(1_000);
+    }
+    if (!(await inReel())) return { reel: false, captionWritten: false };
+    const caption = String(text || "").trim();
+    const snippet = caption.split(/\r?\n/)[0].slice(0, 20);
+    let captionWritten = !snippet;
+    const writeCaption = async () => {
+      if (captionWritten) return true;
+      const editors = await page.locator("[contenteditable='true'][role='textbox'], [contenteditable='true'], textarea").all();
+      for (const editor of editors.reverse()) {
+        if (!(await editor.isVisible().catch(() => false))) continue;
+        const label = (await editor.getAttribute("aria-label").catch(() => "")) || "";
+        if (/coment|comment|buscar|search/i.test(label)) continue;
+        const read = () => editor.evaluate((el) => el.innerText || el.value || "").catch(() => "");
+        if (!(await read()).includes(snippet)) {
+          await editor.click().catch(() => {});
+          await editor.fill(caption).catch(() => {});
+        }
+        captionWritten = (await read()).includes(snippet);
+        return captionWritten;
+      }
+      return false;
+    };
+    for (let step = 0; step < 4; step += 1) {
+      // En el primer paso el campo puede tardar unos segundos en aparecer después de subir el video.
+      for (let wait = 0; wait < (step === 0 ? 20 : 1) && !(await writeCaption()); wait += 1) await page.waitForTimeout(750);
+      const next = page.getByRole("button", { name: /^[\s​]*(Siguiente|Next)[\s​]*$/i }).last();
+      if (!(await next.isVisible().catch(() => false))) break;
+      // Espera a que el video termine de procesarse (el botón está deshabilitado mientras tanto).
+      for (let wait = 0; wait < 60 && !(await next.isEnabled().catch(() => false)); wait += 1) await page.waitForTimeout(1_000);
+      await next.click();
+      await page.waitForTimeout(2_500);
+    }
+    await writeCaption();
+    return { reel: true, captionWritten };
   }
 
   async publishPagePost(page, text, media = []) {
@@ -1039,15 +1557,12 @@ class FacebookAgent {
 
   async prepareReply(event, text) {
     if (!event?.url) throw new Error("Este aviso no tiene un enlace de origen.");
-    if (!text || text.trim().length < 1) throw new Error("Escribí una respuesta antes de continuar.");
+    if ((!text || text.trim().length < 1) && !event._replyHasMedia) throw new Error("Escribí una respuesta antes de continuar.");
     if (text.length > 2_000) throw new Error("La respuesta no puede superar 2.000 caracteres.");
     // Chats: se abren dentro de facebook.com/messages (messenger.com redirige, carga más lento y en el
     // servidor a veces falla con ERR_QUIC). Comentarios: el enlace original del aviso.
-    let targetUrl = event.url;
-    if (event.source === "messenger") {
-      const m = String(event.url || "").match(/(?:messenger\.com|facebook\.com\/messages)\/((?:e2ee\/)?t\/[^/?#]+)/);
-      if (m) targetUrl = `https://www.facebook.com/messages/${m[1]}/`;
-    }
+    const chat = isChatEvent(event);
+    const targetUrl = chat ? chatUrlOf(event.url) : event.url;
     await this.openUrl(targetUrl);
     if (await this.isLoggedOut(this.homePage)) throw new Error("El perfil conectado no tiene una sesión activa.");
     const editor = this.homePage.locator(
@@ -1057,17 +1572,60 @@ class FacebookAgent {
     await editor.waitFor({ state: "visible", timeout: 15_000 }).catch(() => {});
     // Messenger pide el PIN de los chats cifrados la primera vez en cada navegador: tapa el campo y la
     // respuesta no se puede escribir. Se avisa claro (el PIN es de la persona: no se guarda ni se omite).
-    if (event.source === "messenger" && await this.homePage.getByText(/Ingresa tu PIN|Introduce tu PIN|Enter your PIN|restaurar los chats|restore your chats/i).first().isVisible().catch(() => false)) {
+    if (chat && await this.homePage.getByText(/Ingresa tu PIN|Introduce tu PIN|Enter your PIN|restaurar los chats|restore your chats/i).first().isVisible().catch(() => false)) {
       await this.homePage.keyboard.press("Escape").catch(() => {});
       throw new Error("Messenger pide el PIN de tus chats en el servidor. Ingresalo una sola vez: Datos y conexión → Abrir Facebook → botón «Chats (PIN)».");
     }
+    // Comentarios y menciones: se responde AL comentario de la persona (botón "Responder" de ese comentario),
+    // no en el cuadro general de la publicación. Si no se encuentra el comentario, se usa el cuadro general.
+    const commentId = chat ? null : commentIdOf(event.url);
+    if (commentId) {
+      const clicked = await this.homePage.evaluate((id) => {
+        const selector = "[aria-label^='Comentario de'], [aria-label^='Respuesta de'], [aria-label^='Comment by'], [aria-label^='Reply by']";
+        const target = Array.from(document.querySelectorAll(selector)).find((el) => Array.from(el.querySelectorAll("a[href*='comment_id']")).some((a) => a.href.includes(id)));
+        if (!target) return false;
+        const button = Array.from(target.querySelectorAll("[role='button'], button")).find((el) => /^(responder|reply)$/i.test((el.innerText || el.getAttribute("aria-label") || "").trim()));
+        if (!button) return false;
+        target.scrollIntoView({ block: "center" });
+        button.click();
+        return true;
+      }, commentId).catch(() => false);
+      if (clicked) {
+        await this.homePage.waitForTimeout(1_200);
+        const focused = this.homePage.locator("[contenteditable='true']:focus, textarea:focus").first();
+        if (await focused.count()) {
+          if (text.trim()) await focused.fill(text.trim());
+          return { prepared: true, source: event.source, url: this.homePage.url(), replyTo: "comment" };
+        }
+      }
+    }
     if (!(await editor.count())) throw new Error("No encontré el campo de respuesta en este hilo.");
-    await editor.fill(text.trim());
-    return { prepared: true, source: event.source, url: this.homePage.url() };
+    if (text.trim()) await editor.fill(text.trim());
+    else await editor.click().catch(() => {});
+    return { prepared: true, source: event.source, url: this.homePage.url(), replyTo: chat ? "chat" : commentId ? "post" : "thread" };
   }
 
-  async replyToEvent(event, text) {
-    await this.prepareReply(event, text);
+  async replyToEvent(event, text, attachments = []) {
+    event._replyHasMedia = attachments.length > 0;
+    let prepared;
+    try { prepared = await this.prepareReply(event, text || ""); } finally { delete event._replyHasMedia; }
+    if (attachments.length) await this.attachReplyMedia(attachments, prepared.replyTo === "comment" ? "comment" : "chat");
+    if (prepared.replyTo === "chat") {
+      // Messenger: Enter en el cuadro de mensaje envía el texto y las fotos juntos.
+      const box = this.homePage.locator("[contenteditable='true'][role='textbox']").last();
+      await box.click().catch(() => {});
+      await box.press("Enter");
+      await this.homePage.waitForTimeout(attachments.length ? 2_500 : 800);
+      return { sent: true, source: event.source, url: this.homePage.url(), replyTo: "chat" };
+    }
+    if (prepared.replyTo === "comment") {
+      const focused = this.homePage.locator("[contenteditable='true']:focus, textarea:focus").first();
+      if (await focused.count()) {
+        await focused.press("Enter");
+        await this.homePage.waitForTimeout(800);
+        return { sent: true, source: event.source, url: this.homePage.url(), replyTo: "comment" };
+      }
+    }
     const sendButton = this.homePage.getByRole("button", { name: /Enviar|Send|Comentar|Comment|Publicar|Post/i });
     if (await sendButton.count()) {
       await sendButton.last().click();
@@ -1082,7 +1640,15 @@ class FacebookAgent {
     return { sent: true, source: event.source, url: this.homePage.url() };
   }
 
+  // Además deja registrado el último resultado: es lo que muestra la tarjeta "Conexiones" (sesión iniciada o no).
   async isLoggedOut(page) {
+    const loggedOut = await this.detectLoggedOut(page);
+    // Solo cuenta facebook.com: messenger.com tiene su propio inicio de sesión y daría falsos "desconectado".
+    if (/facebook\.com/i.test(page.url())) this.sessionCheck = { loggedOut, at: new Date().toISOString() };
+    return loggedOut;
+  }
+
+  async detectLoggedOut(page) {
     const url = page.url().toLowerCase();
     if (url.includes("login") || url.includes("checkpoint")) return true;
     return page.evaluate(() => {
@@ -1179,6 +1745,8 @@ class FacebookAgent {
   }
 
   async collectMessengerThreads(page) {
+    // La lista de chats aparece varios segundos después de abrir Messenger: se espera (hasta 15 s) en vez de leer vacío.
+    await page.waitForSelector("a[href*='/messages/'], a[href*='/t/']", { state: "attached", timeout: 15_000 }).catch(() => {});
     const rows = await this.scrollAndCollectLinks(page, "a[href*='/messages/'], a[href*='/t/']", 50);
     console.log(`[scan/messenger] url=${page.url()} title=${await page.title()} candidates=${rows.length}`);
     const chats = [];
@@ -1213,13 +1781,171 @@ class FacebookAgent {
     return chats;
   }
 
+  // Detalle de un aviso de Facebook: abre el enlace en una pestaña aparte y lee el comentario de la persona
+  // (texto con sus emojis, sticker, foto o GIF), el hilo y el texto de la publicación.
+  async readEventDetail(url, commentId = null, actorName = null) {
+    await this.open();
+    const page = await this.context.newPage();
+    try {
+      await page.goto(url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+      if (await this.isLoggedOut(page)) throw new Error("La sesión de Facebook no está activa.");
+      await page.waitForSelector("[aria-label^='Comentario de'], [aria-label^='Respuesta de'], [aria-label^='Comment by'], [aria-label^='Reply by'], [role='article']", { timeout: 15_000 }).catch(() => {});
+      await page.waitForTimeout(1_500);
+      // Respuestas plegadas ("Ver 2 respuestas") y textos cortados ("Ver más"): se despliegan antes de leer.
+      for (let round = 0; round < 2; round += 1) {
+        const clicked = await page.evaluate(() => {
+          let count = 0;
+          for (const el of document.querySelectorAll("[role='button'], div[role='button'] span")) {
+            const label = (el.innerText || "").trim();
+            if (/^(ver (\d+ |todas las )?respuestas?|ver \d+ respuestas? más|view (\d+ |all )?repl(y|ies)|ver más|see more)$/i.test(label) && count < 8) {
+              (el.closest("[role='button']") || el).click();
+              count += 1;
+            }
+          }
+          return count;
+        }).catch(() => 0);
+        if (!clicked) break;
+        await page.waitForTimeout(1_800);
+      }
+      return await page.evaluate(({ commentId, actorName }) => {
+        const compact = (value) => String(value || "").replace(/\s+/g, " ").trim();
+        // innerText no incluye los emojis que Facebook dibuja como <img alt="😀">: se recorre el texto a mano.
+        const richText = (node) => {
+          let out = "";
+          const walk = (el) => {
+            for (const child of el.childNodes) {
+              if (child.nodeType === 3) out += child.textContent;
+              else if (child.nodeType === 1) {
+                if (child.tagName === "IMG" && child.alt && child.alt.length <= 8) out += child.alt;
+                else if (child.tagName === "BR") out += "\n";
+                else walk(child);
+              }
+            }
+          };
+          walk(node);
+          return out.replace(/[ \t]+/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+        };
+        const selector = "[aria-label^='Comentario de'], [aria-label^='Respuesta de'], [aria-label^='Comment by'], [aria-label^='Reply by']";
+        const parse = (element) => {
+          const label = element.getAttribute("aria-label") || "";
+          const author = compact(label.replace(/^(Comentario de|Respuesta de|Comment by|Reply by)\s+/i, "").replace(/\s+(al comentario de|a la respuesta de|to\s.+?'s (comment|reply)).*$/i, "").replace(/\s+(hace|\d+\s|a las|el |yesterday|ayer).*$/i, ""));
+          const bodies = Array.from(element.querySelectorAll("div[dir='auto']"))
+            .filter((node) => !node.closest("a[role='link'] h3, h3"))
+            .map((node) => richText(node)).filter(Boolean);
+          const text = bodies.filter((body) => body !== author && !/^(me gusta|responder|compartir|like|reply|share|editado|edited)$/i.test(body))
+            .filter((body, index, all) => all.indexOf(body) === index).join("\n").slice(0, 2_000);
+          const media = [];
+          for (const img of element.querySelectorAll("img")) {
+            const src = img.currentSrc || img.src || "";
+            const rect = img.getBoundingClientRect();
+            if (!/^https:/.test(src) || rect.width < 48) continue; // avatares chicos y emojis quedan afuera
+            const alt = img.getAttribute("alt") || "";
+            media.push({ type: /sticker/i.test(alt + " " + (img.closest("[aria-label]")?.getAttribute("aria-label") || "")) ? "sticker" : /gif/i.test(src + alt) ? "gif" : "image", url: src, alt: alt.slice(0, 120) });
+          }
+          if (element.querySelector("video")) media.push({ type: "gif", url: element.querySelector("video").poster || "", alt: "GIF o video" });
+          const avatar = element.querySelector("svg image, img");
+          const links = Array.from(element.querySelectorAll("a[href*='comment_id']")).map((anchor) => anchor.href);
+          // Id propio del comentario: el de sus enlaces, sin contar los de una respuesta dibujada adentro.
+          const ids = Array.from(element.querySelectorAll("a[href*='comment_id']")).filter((anchor) => anchor.closest(selector) === element)
+            .map((anchor) => { try { const params = new URL(anchor.href, location.href).searchParams; return params.get("reply_comment_id") || params.get("comment_id"); } catch { return null; } }).filter(Boolean);
+          return { author, text, media: media.slice(0, 4), avatar: avatar ? avatar.getAttribute("xlink:href") || avatar.src : null, links, ids };
+        };
+        const parsed = Array.from(document.querySelectorAll(selector)).map(parse);
+        // Por el id del comentario; si Facebook lo cambió en los enlaces, por el nombre de quien comentó (el más reciente).
+        const norm = (v) => compact(v).toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+        const byId = commentId ? parsed.find((item) => item.ids.includes(commentId)) || parsed.find((item) => item.links.some((href) => href.includes(commentId))) : null;
+        const byName = actorName ? parsed.filter((item) => item.author && norm(item.author).startsWith(norm(actorName))).pop() : null;
+        const target = byId || byName || null;
+        const message = document.querySelector("[data-ad-rendering-role='story_message'], [data-ad-preview='message'], [data-ad-comet-preview='message']");
+        const scope = document.querySelector("[role='complementary']") || document.querySelector("[role='dialog']") || document;
+        const owner = compact(scope.querySelector("h2 a, h3 a, strong a, h2, h3")?.innerText || "");
+        let postText = message ? richText(message) : "";
+        if (!postText) {
+          const firstComment = scope.querySelector(selector);
+          const noise = /(estás comentando como|commenting as|view post)|^(ver publicación|promocionar publicación|más relevantes|me gusta|comentar|compartir|responder|seguir|follow)$/i;
+          const nodes = Array.from(scope.querySelectorAll("div[dir='auto']"))
+            .filter((node) => (!firstComment || !firstComment.contains(node)) && !node.closest("a, [role='button']" ) && !node.closest(selector))
+            .filter((node) => { const value = compact(node.innerText); return value.length > 2 && !noise.test(value) && value !== owner; });
+          postText = [...new Set(nodes.filter((node) => !nodes.some((other) => other !== node && other.contains(node))).map((node) => richText(node)))].join("\n").slice(0, 2_000);
+        }
+        return {
+          target,
+          thread: parsed.slice(0, 10).map(({ author, text }) => ({ author, text: (text || "").slice(0, 400) })),
+          post: { text: (postText || "").slice(0, 2_000), owner },
+          url: location.href,
+          sponsored: /^(publicidad|patrocinado|sponsored)/i.test(owner),
+        };
+      }, { commentId, actorName });
+    } finally {
+      await page.close().catch(() => {});
+    }
+  }
+
+  // Últimos mensajes de un chat (Messenger o Marketplace) para verlo como conversación en la bandeja.
+  async readChatThread(url) {
+    await this.open();
+    const page = await this.context.newPage();
+    try {
+      await page.goto(chatUrlOf(url), { waitUntil: "domcontentloaded", timeout: 45_000 });
+      if (await this.isLoggedOut(page)) throw new Error("La sesión de Facebook no está activa.");
+      await page.waitForSelector("[aria-roledescription][aria-label]", { timeout: 15_000 }).catch(() => {});
+      await page.waitForTimeout(1_200);
+      if (await page.getByText(/Ingresa tu PIN|Introduce tu PIN|Enter your PIN|restaurar los chats|restore your chats/i).first().isVisible().catch(() => false)) {
+        throw new Error("Messenger pide el PIN de tus chats en el servidor. Ingresalo una vez: Datos y conexión → Abrir Facebook → «Chats (PIN)».");
+      }
+      // Cada mensaje tiene un rótulo "A las 12:46 am, Nombre: texto". En Marketplace el nombre viene vacío
+      // ("A las 12:46 am, : ¿Sigue disponible?"): se usa el nombre del chat. Los avisos del sistema se descartan.
+      const rows = await page.evaluate(() => {
+        const title = (document.querySelector("[role='main'] h2, [role='main'] h1")?.innerText || "").split("·")[0].trim();
+        const system = /^(.+ inició este chat|.+ started this chat|.+ está esperando tu respuesta|.+ is waiting for your response)\.?$/i;
+        const out = [];
+        const seen = new Set();
+        for (const el of document.querySelectorAll("[aria-roledescription][aria-label]")) {
+          const label = el.getAttribute("aria-label") || "";
+          // La hora puede venir sola ("9:15 am"), con el día ("sábado 17:43") o con la fecha completa. Antes hacía
+          // falta algún texto delante de la hora, y los mensajes de la 1:00 a las 9:59 de hoy no se leían.
+          const m = label.match(/^(?:A las|At)\s+((?:.*?\s)?\d{1,2}:\d{2}(?:\s*[ap]\.?\s?m\.?)?),\s*(.*?):\s([\s\S]*)$/i);
+          if (!m || seen.has(label)) continue;
+          seen.add(label);
+          const text = m[3].trim();
+          if (!text || system.test(text)) continue;
+          const sender = m[2].trim();
+          const fromMe = /^(tú|tu|you)$/i.test(sender);
+          out.push({ sender: fromMe ? "Tú" : sender || title || "", text, timestamp: m[1].trim(), fromMe });
+        }
+        return out;
+      }).catch(() => []);
+      return rows.slice(-30);
+    } finally {
+      await page.close().catch(() => {});
+    }
+  }
+
+  // Adjunta fotos/videos a la respuesta: en el chat usa el selector del cuadro de mensaje; en un comentario, el de
+  // la caja de respuesta que quedó abierta.
+  async attachReplyMedia(attachments, scope = "chat") {
+    if (!attachments.length) return;
+    const paths = attachments.map((item) => item.path);
+    const page = this.homePage;
+    const scoped = scope === "comment"
+      ? page.locator("form:has([contenteditable='true']:focus) input[type='file']")
+      : null;
+    if (scoped && await scoped.count()) { await scoped.first().setInputFiles(paths); }
+    else {
+      const inputs = await page.locator("input[type='file']").all();
+      if (!inputs.length) throw new Error("Facebook no mostró el selector para adjuntar la imagen.");
+      await inputs[inputs.length - 1].setInputFiles(paths);
+    }
+    await page.waitForTimeout(2_500);
+  }
+
   async extractMessageRows(page) {
     return page.evaluate(() => {
       const rows = [];
       const seen = new Set();
       for (const element of document.querySelectorAll("[aria-roledescription][aria-label]")) {
         const label = element.getAttribute("aria-label") || "";
-        const match = label.match(/^(?:A las|At)\s+(.+?\d{1,2}:\d{2}(?:\s*[ap]\.?\s?m\.?)?),\s+(.+?):\s([\s\S]*)$/i);
+        const match = label.match(/^(?:A las|At)\s+((?:.*?\s)?\d{1,2}:\d{2}(?:\s*[ap]\.?\s?m\.?)?),\s+(.+?):\s([\s\S]*)$/i);
         if (!match || seen.has(label)) continue;
         seen.add(label);
         rows.push({ marker: label.slice(0, 300), timestamp: match[1].trim(), sender: match[2].trim(), text: match[3].trim() });
@@ -1320,16 +2046,26 @@ class FacebookAgent {
   }
 
   async collectNotifications(page) {
+    // Igual que en Messenger: los avisos cargan después que la página. Sin esta espera casi siempre se leían 0
+    // y los comentarios nuevos no llegaban ni a la bandeja ni a las respuestas con IA.
+    await page.waitForSelector("a[href*='notif_id']", { state: "attached", timeout: 15_000 }).catch(() => {});
     for (let round = 0; round < 4; round += 1) {
       await page.evaluate(() => window.scrollBy(0, window.innerHeight)).catch(() => {});
       await page.waitForTimeout(900);
     }
     const rows = await page.evaluate(() => Array.from(document.querySelectorAll("a[href*='notif_id']")).map((anchor) => {
       const image = anchor.querySelector("img, svg image");
+      // Íconos chicos del aviso (la insignia de la reacción, por ejemplo), para identificar el tipo de reacción.
+      const icons = Array.from(anchor.querySelectorAll("img, svg image, i[style*='background-image']")).slice(1, 5).map((el) => ({
+        src: String(el.getAttribute("xlink:href") || el.getAttribute("href") || el.src || (el.style && el.style.backgroundImage) || "").slice(0, 300),
+        alt: String(el.getAttribute("alt") || el.getAttribute("aria-label") || "").slice(0, 60),
+        w: Math.round(el.getBoundingClientRect().width),
+      }));
       return {
         url: anchor.href,
         text: anchor.innerText || anchor.getAttribute("aria-label") || "",
         image: image ? image.getAttribute("xlink:href") || image.getAttribute("href") || image.src || "" : "",
+        icons,
       };
     })).catch(() => []);
     console.log(`[scan/notifications] url=${page.url()} candidates=${rows.length}`);
@@ -1347,7 +2083,7 @@ class FacebookAgent {
       if (seen.has(externalId)) continue;
       seen.add(externalId);
       const avatarUrl = await this.cacheImage(row.image, `notif-${createHash("sha1").update(externalId).digest("hex").slice(0, 20)}`);
-      result.push({ source: "facebook_notification", externalId, text, url: row.url, timeLabel, avatarUrl, unreadOnFacebook: /no leída|unread/i.test(row.text) });
+      result.push({ source: "facebook_notification", externalId, text, url: row.url, timeLabel, avatarUrl, unreadOnFacebook: /no leída|unread/i.test(row.text), icons: row.icons || [] });
     }
     return result;
   }
@@ -1698,12 +2434,39 @@ async function withBrowser(task) {
   }
 }
 
-const ai = createAiReplies({ getStore: () => store, persist, broadcast, facebook, now, cleanText, withBrowser, onInteraction: (interaction) => crm.onInteraction(interaction) });
+const ai = createAiReplies({ getStore: () => store, persist, broadcast, facebook, now, cleanText, withBrowser, actorFromText, parseMessengerDate, chatUrlOf, onInteraction: (interaction) => crm.onInteraction(interaction) });
 const crm = createCrm({ getStore: () => store, persist, broadcast, now, cleanText });
 const explorerJob = { running: false, kind: null, detail: null, error: null, result: null };
 const explorer = createGroupsExplorer({ getStore: () => store, persist, broadcast, facebook, now, cleanText, withBrowser });
 const instagram = createInstagram({ getStore: () => store, persist, broadcast, facebook, now, cleanText, withBrowser, mediaById: (id) => mediaStore.get(id) });
 const instagramState = { running: false, detail: null, finishedAt: null, error: null };
+
+// Corrección única: hasta esta versión, "Revisar cuentas" no navegaba entre páginas y le copiaba a todas lo que leía
+// en la primera, así que había cuentas de Instagram vinculadas que el panel no conocía. Se vuelve a revisar todo una
+// vez, sola, cuando el navegador está libre y no hay nada programado en los próximos minutos.
+const INSTAGRAM_RECHECK = 2;
+async function recheckInstagramOnce() {
+  if (shuttingDown || store.meta.instagramRecheck === INSTAGRAM_RECHECK || instagramState.running) return;
+  if ((store.meta.instagramRecheckTries || 0) >= 3 || !store.pages.length) return;
+  if (!facebook.isOpen || busyMessage() || facebook.preparedPost || facebook.sessionCheck?.loggedOut) return;
+  const soon = Date.now() + 12 * 60_000;
+  if (store.schedules.some((schedule) => schedule.status !== "paused" && ensureScheduleJobs(schedule).some((job) => ["queued", "running"].includes(job.status) && Date.parse(job.runAt) <= soon))) return;
+  store.meta.instagramRecheckTries = (store.meta.instagramRecheckTries || 0) + 1;
+  Object.assign(instagramState, { running: true, detail: "Revisión automática de cuentas…", error: null });
+  console.log("[instagram] revisión automática de cuentas (corrige la detección anterior)");
+  try {
+    await instagram.discover({ onProgress: (detail) => { instagramState.detail = detail; broadcast("instagram", { kind: "progress", detail }); } });
+    store.meta.instagramRecheck = INSTAGRAM_RECHECK;
+  } catch (error) {
+    instagramState.error = error.message;
+    console.warn("[instagram] revisión automática incompleta:", error.message);
+  } finally {
+    Object.assign(instagramState, { running: false, detail: null, finishedAt: now() });
+    await persist().catch(() => {});
+    broadcast("instagram", { kind: "done" });
+  }
+}
+setInterval(() => { recheckInstagramOnce().catch((error) => console.error("[instagram] revisión automática falló", error.message)); }, 60_000).unref();
 
 function applyMessengerData(messenger = {}) {
   const chats = (messenger.chats || []).map((chat) => ({
@@ -1791,8 +2554,73 @@ function instagramTargetsFrom(list) {
   }).filter(Boolean);
 }
 
+/* ------------------------------------------------- WhatsApp (por Niro): Estado y grupos */
+// Se usa la MISMA conexión de WhatsApp que la organización ya tiene en Niro: este panel no se conecta a
+// WhatsApp, le pide a Niro que publique el Estado o mande el mensaje al grupo (server-a-servidor).
+const NIRO_API_URL = String(process.env.NIRO_API_URL || "http://api:4000").replace(/\/+$/, "");
+const NIRO_ORG_ID = String(process.env.NIRO_ORG_ID || "");
+const isWhatsappTarget = (target) => target?.type === "wa_status" || target?.type === "wa_group";
+
+async function niroWhatsapp(path, { method = "GET", form = null } = {}) {
+  if (!NIRO_ORG_ID || !PANEL_PASSWORD) throw new Error("WhatsApp no está disponible en este panel.");
+  let response;
+  try {
+    response = await fetch(`${NIRO_API_URL}/api/facebook/internal/whatsapp${path}`, {
+      method,
+      headers: { "x-niro-internal": PANEL_PASSWORD, "x-niro-org": NIRO_ORG_ID },
+      body: form || undefined,
+      signal: AbortSignal.timeout(form ? 180_000 : 20_000),
+    });
+  } catch (error) {
+    if (error?.name === "TimeoutError" || error?.name === "AbortError") throw new Error("WhatsApp tardó demasiado en responder: revisá en Niro si salió antes de reintentar.");
+    throw new Error("Niro no responde (WhatsApp): se reintenta en unos minutos.");
+  }
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(payload?.error?.message || (typeof payload?.error === "string" ? payload.error : `WhatsApp respondió ${response.status}`));
+  return payload;
+}
+
+let whatsappStateCache = { at: 0, data: null };
+async function whatsappState(force = false) {
+  if (!force && whatsappStateCache.data && Date.now() - whatsappStateCache.at < 20_000) return whatsappStateCache.data;
+  try {
+    const data = await niroWhatsapp("/state");
+    whatsappStateCache = { at: Date.now(), data };
+    return data;
+  } catch (error) {
+    return { enabled: false, connected: false, groups: [], error: error.message };
+  }
+}
+
+function whatsappTargetsFrom(list) {
+  const out = [];
+  for (const item of Array.isArray(list) ? list : []) {
+    if (item?.type === "wa_status") out.push({ type: "wa_status", id: "wa_status", name: "Estado de WhatsApp" });
+    else if (item?.type === "wa_group" && /@g\.us$/.test(String(item.id || ""))) out.push({ type: "wa_group", id: String(item.id), name: cleanText(item.name, 120) || "Grupo de WhatsApp" });
+  }
+  return out;
+}
+
+// Un pedido a Niro por adjunto: el texto va en el primero (como pie de foto); sin adjuntos, solo texto.
+async function publishWhatsapp(target, text, mediaIds) {
+  const files = (mediaIds || []).map((item) => mediaStore.get(typeof item === "string" ? item : item?.id)).filter(Boolean);
+  const send = async (file, caption) => {
+    const form = new FormData();
+    if (target.type === "wa_group") form.set("groupId", target.id);
+    form.set("text", caption || "");
+    if (file) form.set("file", new Blob([await readFile(file.path)], { type: file.mimeType || "application/octet-stream" }), file.name || "archivo");
+    return niroWhatsapp(target.type === "wa_status" ? "/status" : "/group", { method: "POST", form });
+  };
+  if (!files.length) return send(null, text);
+  let result = null;
+  for (const [index, file] of files.entries()) result = await send(file, index === 0 ? text : "");
+  return result;
+}
+
 function storedTarget(target) {
   if (!target) return null;
+  if (target.type === "wa_status") return { id: "wa_status", name: "Estado de WhatsApp" };
+  if (target.type === "wa_group") return { id: target.id, name: target.name || "Grupo de WhatsApp" };
   if (target.type === "instagram") return instagram.accounts().find((item) => item.id === target.id) || null;
   if (target.type === "profile") return store.profile || { id: "profile", name: "Tu perfil", url: "https://www.facebook.com/" };
   if (target.type === "story") return { id: "story", name: "Historia / estado", url: "https://www.facebook.com/" };
@@ -1823,21 +2651,74 @@ function scheduleJob(target, runAt, text, index = 0, media = []) {
   };
 }
 
+// --- Modo moderado para publicar en GRUPOS: ritmo conservador (goteo diario) ---
+// Grupos por día según el modo elegido en el panel. El cap diario es el límite principal;
+// dentro del día se reparten dentro de la franja horaria, con variación aleatoria (jitter).
+const GROUP_PACE_PRESETS = { conservador: 8, equilibrado: 15, rendimiento: 25, alto: 40 };
+const DEFAULT_PACE_MODE = "equilibrado";
+
+function paceConfigFrom(body) {
+  const mode = GROUP_PACE_PRESETS[body?.mode] ? body.mode : DEFAULT_PACE_MODE;
+  const perDay = Math.max(1, Math.min(200, Number(body?.perDay) || GROUP_PACE_PRESETS[mode]));
+  let fromHour = Math.max(0, Math.min(23, Number.isFinite(Number(body?.fromHour)) ? Number(body.fromHour) : 8));
+  let toHour = Math.max(fromHour + 1, Math.min(24, Number.isFinite(Number(body?.toHour)) ? Number(body.toHour) : 21));
+  return { mode, perDay, fromHour, toHour };
+}
+
+// Devuelve `count` horas de publicación (ISO) repartidas en días: `perDay` por día, dentro de la franja
+// [fromHour, toHour), con jitter para no parecer un robot. Lo vencido se escalona en los próximos minutos.
+function spreadGroupRunAts(count, { perDay, fromHour, toHour, startMs = Date.now() }) {
+  const per = Math.max(1, perDay);
+  const spanH = Math.max(1, toHour - fromHour);
+  const gapMin = (spanH * 60) / per; // minutos entre grupos dentro del día
+  const base = new Date(startMs);
+  const out = [];
+  for (let i = 0; i < count; i += 1) {
+    const day = Math.floor(i / per);
+    const slot = i % per;
+    const d = new Date(base);
+    d.setDate(base.getDate() + day);
+    d.setHours(fromHour, 0, 0, 0);
+    const jitter = (Math.random() - 0.5) * 0.8 * gapMin; // ±40% del hueco
+    d.setMinutes(Math.round(slot * gapMin + jitter));
+    if (d.getTime() < Date.now()) d.setTime(Date.now() + (i + 1) * 90_000);
+    out.push(d.toISOString());
+  }
+  return out;
+}
+
+// Facebook limitó el perfil: corre los pendientes de la campaña a MAÑANA, repartidos en su franja horaria.
+function backoffScheduleAfterRateLimit(schedule) {
+  const pending = (schedule.jobs || []).filter((job) => job.status === "queued");
+  if (!pending.length) return;
+  const pace = paceConfigFrom({ mode: schedule.paceMode, perDay: schedule.perDay, fromHour: schedule.fromHour, toHour: schedule.toHour });
+  const tomorrow = new Date();
+  tomorrow.setDate(tomorrow.getDate() + 1);
+  tomorrow.setHours(pace.fromHour, 0, 0, 0);
+  const runAts = spreadGroupRunAts(pending.length, { ...pace, startMs: tomorrow.getTime() });
+  pending.forEach((job, index) => { job.runAt = runAts[index]; });
+  schedule.rateLimitedAt = now();
+  console.warn(`[drip] ${schedule.id}: Facebook limitó el perfil — pendientes movidos a mañana desde las ${pace.fromHour}:00.`);
+}
+
 function refreshScheduleState(schedule) {
   if (!Array.isArray(schedule.jobs)) return schedule;
   const jobs = schedule.jobs;
   const pending = jobs.filter((job) => ["queued", "running"].includes(job.status));
   const failed = jobs.filter((job) => job.status === "failed");
   schedule.completedCount = jobs.filter((job) => job.status === "published").length;
+  schedule.reviewCount = jobs.filter((job) => job.status === "pending_review").length;
+  schedule.cancelledCount = jobs.filter((job) => job.status === "cancelled").length;
   schedule.failedCount = failed.length;
   schedule.nextRunAt = pending
     .map((job) => job.runAt)
     .filter(Boolean)
     .sort()[0] || null;
-  const nextIndex = jobs.findIndex((job) => job.status !== "published");
+  const nextIndex = jobs.findIndex((job) => !JOB_DONE.includes(job.status));
   schedule.nextIndex = nextIndex === -1 ? jobs.length : nextIndex;
-  if (schedule.status !== "paused") {
-    schedule.status = pending.length ? "queued" : failed.length ? "failed" : "completed";
+  if (schedule.status !== "paused" || !pending.length) {
+    const allCancelled = jobs.length > 0 && schedule.cancelledCount === jobs.length;
+    schedule.status = pending.length ? "queued" : failed.length ? "failed" : allCancelled ? "cancelled" : schedule.reviewCount ? "pending_review" : "completed";
   }
   return schedule;
 }
@@ -1881,6 +2762,7 @@ async function publishScheduleJob(schedule, job) {
   if (!target) throw new Error("El destino de la programación ya no está disponible.");
   const text = job.text || schedule.text;
   const media = job.media || schedule.media || [];
+  if (isWhatsappTarget(job.target)) return publishWhatsapp(job.target, text, media);
   if (job.target.type === "story") {
     return facebook.publishStory(text, media);
   }
@@ -1895,52 +2777,78 @@ async function publishScheduleJob(schedule, job) {
 // Registra el resultado en el historial y avisa a los paneles abiertos.
 // Errores de carga/navegador que pasan ANTES de apretar "Publicar": reintentar no duplica la publicación.
 // (Un "tardó demasiado en publicar" NO se reintenta: pudo haber salido y se duplicaría.)
-const RETRYABLE_ERROR = /page\.goto: Timeout|Target page, context or browser has been closed|browser has disconnected|net::ERR_|Navigation failed|Chrome no responde/i;
-const MAX_JOB_ATTEMPTS = 3;
 let shuttingDown = false;
 
 async function executeScheduleJob(schedule, job, origin) {
   if (shuttingDown) throw new Error("El servicio se está reiniciando; la publicación queda en cola.");
-  await facebook.ensureAlive();
+  const viaWhatsapp = isWhatsappTarget(job.target);
+  if (!viaWhatsapp) await facebook.ensureAlive();
   job.status = "running";
   job.attempts = (job.attempts || 0) + 1;
   job.startedAt = now();
+  facebook.finalClickAttempted = false;
   await persist();
   broadcast("schedule", { scheduleId: schedule.id, jobId: job.id, status: "running" });
   const text = job.text || schedule.text;
   const media = job.media || schedule.media || [];
   try {
-    const limit = job.target?.type === "instagram" ? 6 * 60_000 : job.target?.type === "group" ? 120_000 : 75_000;
+    // Incluye esperar a que Facebook acepte la publicación (y, con video, a que termine de subirlo).
+    const limit = viaWhatsapp ? 200_000 : job.target?.type === "instagram" ? 6 * 60_000 : ["group", "page", "profile"].includes(job.target?.type) ? 330_000 : 75_000;
     const result = await runWithTimeout(() => publishScheduleJob(schedule, job), limit, job.target?.type === "instagram" ? "Instagram sigue procesando: revisá antes de reintentar para no duplicar." : "Facebook tardó demasiado en publicar la programación.");
+    job.lastError = null;
+    if (result?.pendingReview) {
+      // Enviada, pero el grupo la muestra recién cuando un admin la aprueba: no se cuenta como publicada.
+      job.status = "pending_review";
+      job.sentAt = now();
+      recordPublication({ target: job.target, text, media, origin, url: result?.url, status: "pending_review", scheduleId: schedule.id, jobId: job.id, aiConfig: schedule.ai || null });
+      return result;
+    }
     job.status = "published";
     job.publishedAt = now();
-    job.lastError = null;
     recordPublication({ target: job.target, text, media, origin, url: result?.url, scheduleId: schedule.id, jobId: job.id, aiConfig: schedule.ai || null });
     return result;
   } catch (error) {
     job.lastError = error.message;
-    // Reinicio del servicio: vuelve a la cola sin gastar intento (se retoma al levantar).
+    // Reinicio del servicio: vuelve a la cola sin gastar intento (se retoma al levantar), salvo que ya se haya
+    // apretado "Publicar": pudo haber salido y repetirla la duplicaría.
+    if (shuttingDown && facebook.finalClickAttempted && !viaWhatsapp) {
+      job.status = "failed";
+      job.failedAt = now();
+      job.lastError = "Se interrumpió justo al publicar (reinicio del servicio): revisá si salió antes de reintentar.";
+      throw error;
+    }
     if (shuttingDown) {
       job.status = "queued";
       job.attempts = Math.max(0, (job.attempts || 1) - 1);
       throw error;
     }
-    // Falla de carga o navegador caído: se reintenta en unos minutos (hasta MAX_JOB_ATTEMPTS).
-    if (RETRYABLE_ERROR.test(error.message) && (job.attempts || 0) < MAX_JOB_ATTEMPTS) {
-      job.status = "queued";
-      job.runAt = new Date(Date.now() + 2 * 60_000 * job.attempts).toISOString();
-      console.warn(`[schedule] ${job.target?.name}: ${error.message.split("\n")[0]} — reintento ${job.attempts + 1}/${MAX_JOB_ATTEMPTS} a las ${job.runAt}`);
+    // FRENO AUTOMÁTICO: Facebook limitó el perfil (protección anti-spam). En vez de seguir martillando
+    // (lo que empeora/alarga el bloqueo), se frena toda la campaña de goteo y los pendientes se corren a
+    // mañana, repartidos en la franja horaria. Así el perfil "descansa" y Facebook levanta el límite.
+    if ((error.rateLimited || /limitó temporalmente lo que tu perfil/i.test(error.message)) && !viaWhatsapp && schedule?.drip === true) {
+      job.status = "failed";
+      job.failedAt = now();
+      backoffScheduleAfterRateLimit(schedule);
+      recordPublication({ target: job.target, text, media, origin, status: "failed", error: error.message, scheduleId: schedule.id, jobId: job.id });
       await facebook.resetComposer().catch(() => {});
+      throw error;
+    }
+    // Falla de carga/navegador, o de Facebook/Business Suite ANTES del botón final: se reintenta en unos minutos.
+    if (shouldRetry({ message: error.message, attempts: job.attempts || 0, viaWhatsapp, finalClickAttempted: facebook.finalClickAttempted })) {
+      job.status = "queued";
+      job.runAt = new Date(Date.now() + retryDelayMs(job.attempts)).toISOString();
+      console.warn(`[schedule] ${job.target?.name}: ${error.message.split("\n")[0]} — reintento ${job.attempts + 1}/${MAX_JOB_ATTEMPTS} a las ${job.runAt}`);
+      if (!viaWhatsapp) await facebook.resetComposer().catch(() => {});
       throw error;
     }
     job.status = "failed";
     job.failedAt = now();
     recordPublication({ target: job.target, text, media, origin, status: "failed", error: error.message, scheduleId: schedule.id, jobId: job.id });
-    await facebook.resetComposer().catch(() => {});
+    if (!viaWhatsapp) await facebook.resetComposer().catch(() => {});
     throw error;
   } finally {
+    // refreshScheduleState marca "failed" recién cuando no queda nada pendiente: un error suelto no frena la programación.
     refreshScheduleState(schedule);
-    if (job.status === "failed" && schedule.status !== "paused") schedule.status = "failed";
     await persist();
     broadcast("schedule", { scheduleId: schedule.id, jobId: job.id, status: job.status });
   }
@@ -1956,9 +2864,15 @@ async function runScheduleNow(schedule) {
   try {
     for (;;) {
       if (shuttingDown || schedule.status === "paused" || !store.schedules.includes(schedule)) break;
-      const job = schedule.jobs.find((item) => item.status === "queued");
+      // El más próximo, no el primero de la lista: un reintento a +2 min no demora a los que ya tocan.
+      const job = schedule.jobs
+        .filter((item) => item.status === "queued")
+        .sort((a, b) => String(a.runAt).localeCompare(String(b.runAt)))[0];
       if (!job) break;
       const wait = Date.parse(job.runAt) - Date.now();
+      // "Publicar ahora" no adelanta la cola futura: si la próxima recién sale bastante más tarde, se corta
+      // (las futuras salen solas en su horario por el programador). Evita volcar semanas de cola de golpe.
+      if (wait > 2 * 60_000) break;
       if (wait > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(wait, 5_000)));
       if (Date.parse(job.runAt) > Date.now()) continue;
       if (actionInProgress || scheduleRunInProgress || facebook.preparedPost) {
@@ -1967,13 +2881,19 @@ async function runScheduleNow(schedule) {
       }
       actionInProgress = true;
       actionStartedAt = Date.now();
+      let failedBeforeStart = false;
+      const attemptsBefore = job.attempts || 0;
       try {
         await executeScheduleJob(schedule, job, "bulk");
       } catch (error) {
         console.error(`[bulk] ${job.target?.name}: ${error.message}`);
+        // Chrome no levantó (el trabajo ni arrancó): se espera un poco en vez de reintentar en bucle.
+        failedBeforeStart = (job.attempts || 0) === attemptsBefore;
       } finally {
         actionInProgress = false;
+        actionStartedAt = 0;
       }
+      if (failedBeforeStart) await new Promise((resolve) => setTimeout(resolve, 30_000));
     }
   } finally {
     bulkRuns.delete(schedule.id);
@@ -2012,7 +2932,11 @@ async function withSyncPage(task) {
 // Ninguna tarea puede retener el navegador más de 6 minutos: si se cuelga,
 // se libera el candado para que la cola (envíos masivos, IA) siga.
 const ACTION_MAX_MS = 6 * 60_000;
+// Una publicación "preparada" (esperando que la persona confirme) frena el programador y los envíos masivos.
+// Si nadie la confirma ni la cancela en este tiempo, se descarta para que la cola siga.
+const PREPARED_MAX_MS = 20 * 60_000;
 let actionStartedAt = 0;
+let preparedSeen = { post: null, at: 0 };
 setInterval(() => {
   if (actionInProgress && actionStartedAt && Date.now() - actionStartedAt > ACTION_MAX_MS) {
     console.error("[lock] una tarea retuvo el navegador demasiado tiempo; se libera el candado");
@@ -2020,7 +2944,51 @@ setInterval(() => {
     actionStartedAt = 0;
     facebook.preparedPost = null;
   }
+  if (!facebook.preparedPost) {
+    preparedSeen = { post: null, at: 0 };
+  } else if (preparedSeen.post !== facebook.preparedPost) {
+    preparedSeen = { post: facebook.preparedPost, at: Date.now() };
+  } else if (!actionInProgress && Date.now() - preparedSeen.at > PREPARED_MAX_MS) {
+    console.warn("[lock] publicación preparada sin confirmar hace más de 20 min; se descarta para que la cola siga");
+    facebook.preparedPost = null;
+    preparedSeen = { post: null, at: 0 };
+    facebook.resetComposer().catch(() => {});
+  }
 }, 30_000).unref();
+
+// Si el Chrome del servidor quedó abierto con otra región, se reabre (mismo perfil: la sesión de Facebook se
+// conserva) cuando no está haciendo nada. Si está ocupado, se reintenta cada minuto.
+let regionApplying = false;
+function regionKey(region) { return region ? `${region.timezone || "UTC"}|${region.locale}|${proxyFor(region.country)?.server || ""}` : null; }
+async function applyRegionWhenFree() {
+  const wanted = regionKey(store.meta.browser?.region);
+  if (!wanted || !facebook.isOpen) return "next-open";
+  const launched = facebook.launchedRegion;
+  if (launched && regionKey({ timezone: launched.timezone, locale: launched.locale, country: launched.country }) === wanted) return "already";
+  if (regionApplying || busyMessage() || scanInProgress || facebook.preparedPost || syncState.running || explorerJob.running || instagramState.running || bulkRuns.size || scheduleRunInProgress) return "pending";
+  regionApplying = true;
+  actionInProgress = true;
+  actionStartedAt = Date.now();
+  try {
+    console.log("[browser] se reabre Chrome con la región de la cuenta");
+    await facebook.close();
+    await facebook.open();
+    return "reopened";
+  } catch (error) {
+    console.warn("[browser] no se pudo reabrir con la región:", error.message);
+    return "pending";
+  } finally {
+    actionInProgress = false;
+    actionStartedAt = 0;
+    regionApplying = false;
+  }
+}
+setInterval(() => { applyRegionWhenFree().catch(() => {}); }, 60_000).unref();
+
+function regionStatus() {
+  const region = store.meta.browser?.region || null;
+  return { launched: facebook.launchedRegion || null, proxyConfigured: Boolean(proxyFor(region?.country)) };
+}
 
 async function exclusive(response, task) {
   const busy = busyMessage();
@@ -2348,12 +3316,57 @@ async function handleLogin(request, response) {
   return sendJson(response, 200, { ok: true });
 }
 
+// Las lecturas (GET) llevan una huella del contenido: si el navegador ya tiene esa misma respuesta, se contesta
+// "sin cambios" (304) y no se vuelve a descargar. El panel pide todas sus listas cada vez que algo cambia, y la
+// mayoría no cambió.
 function sendJson(response, status, payload) {
+  const body = JSON.stringify(payload);
+  const known = response.niroIfNoneMatch;
+  if (status === 200 && known !== undefined) {
+    const etag = `"${createHash("sha1").update(body).digest("base64url")}"`;
+    if (known && known.split(",").some((item) => item.trim().replace(/^W\//, "") === etag)) {
+      response.writeHead(304, { etag, "cache-control": "private, no-cache" });
+      return response.end();
+    }
+    response.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "private, no-cache", etag });
+    return response.end(body);
+  }
   response.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "cache-control": "no-store",
   });
-  response.end(JSON.stringify(payload));
+  response.end(body);
+}
+
+// Página de una lista: { items, total, page, pages, pageSize }.
+function pageOf(list, url, { defaultSize = 25, maxSize = 200 } = {}) {
+  const pageSize = Math.max(1, Math.min(maxSize, Number(url.searchParams.get("pageSize")) || defaultSize));
+  const pages = Math.max(1, Math.ceil(list.length / pageSize));
+  const page = Math.max(1, Math.min(pages, Number(url.searchParams.get("page")) || 1));
+  return { items: list.slice((page - 1) * pageSize, page * pageSize), total: list.length, page, pages, pageSize };
+}
+
+// Resumen de la respuesta con IA de un aviso, para mostrarlo en la bandeja de Notificaciones y en Messenger.
+function aiSummary(interaction) {
+  if (!interaction) return null;
+  return { id: interaction.id, status: interaction.status, mode: interaction.mode || null, reply: interaction.sentText || interaction.finalReply || interaction.suggestion || null, reason: interaction.reason || null, error: interaction.error || null, sentAt: interaction.sentAt || null, voice: interaction.voice || null, category: interaction.category || null, threadKey: interaction.threadKey };
+}
+
+// Qué necesita el módulo de IA para funcionar: se muestra como lista de control en el panel.
+function aiRequirements() {
+  const sync = syncSettings();
+  const channels = ai.settings().channels;
+  return {
+    monitor: monitorState.enabled,
+    monitorError: monitorState.lastError || null,
+    notifications: sync.monitorNotifications !== false,
+    chats: sync.monitorChats !== false,
+    needsNotifications: channels.comments || channels.mentions || channels.marketplace,
+    needsChats: channels.messenger,
+    session: facebook.sessionCheck?.loggedOut !== true,
+    browserOpen: facebook.isOpen,
+    lastScanAt: store.meta.lastScanAt || null,
+  };
 }
 
 // Une los fragmentos como bytes: un carácter UTF-8 puede quedar partido entre dos.
@@ -2541,15 +3554,19 @@ async function crmApi(request, response, url) {
 
 async function api(request, response, url) {
   console.log(`[api] ${request.method} ${url.pathname}`);
+  if (request.method === "GET") response.niroIfNoneMatch = String(request.headers["if-none-match"] || "");
   if (url.pathname.startsWith("/api/crm/")) return crmApi(request, response, url);
   if (request.method === "GET" && url.pathname === "/api/status") {
     return sendJson(response, 200, {
       ok: true,
       browserOpen: facebook.isOpen,
+      sessionCheck: facebook.sessionCheck || null,
       browserMode: facebook.mode || null,
       headless: facebook.headless,
       remoteView: REMOTE_VIEW,
       browserUrl: facebook.lastUrl,
+      browserRegion: store.meta.browser?.region || null,
+      browserLaunchedRegion: facebook.launchedRegion || null,
       profilePath: PROFILE_PATH,
       lastScanAt: store.meta.lastScanAt,
       eventCount: visibleEvents().length,
@@ -2575,7 +3592,7 @@ async function api(request, response, url) {
         ? { engine: "postgresql", lastSavedAt: pgStore.lastSavedAt, lastError: pgStore.lastError }
         : { engine: "json", path: STORE_PATH },
       authEnabled: Boolean(PANEL_PASSWORD),
-      ai: { enabled: ai.settings().enabled, emergencyStop: ai.settings().emergencyStop, mode: ai.settings().mode, pending: store.aiInteractions.filter((item) => item.status === "pending").length },
+      ai: { enabled: ai.settings().enabled, emergencyStop: ai.settings().emergencyStop, mode: ai.settings().mode, channels: ai.settings().channels, pending: store.aiInteractions.filter((item) => item.status === "pending").length },
       sync: { running: syncState.running, current: syncState.current, detail: syncState.detail, done: syncState.done, total: syncState.total },
       explorer: {
         attention: store.discoveredGroups.filter((group) => group.status === "attention").length,
@@ -2787,12 +3804,43 @@ async function api(request, response, url) {
     return sendJson(response, 200, { ok: true, settings: store.meta.groupsExplorer });
   }
 
+  if (request.method === "GET" && url.pathname === "/api/whatsapp/state") {
+    return sendJson(response, 200, { ok: true, ...(await whatsappState(url.searchParams.get("force") === "1")) });
+  }
+  // Biblioteca de imágenes de Niro (solo las aprobadas): el composer las lista y adjunta la elegida.
+  if (request.method === "GET" && url.pathname === "/api/niro-media") {
+    if (!NIRO_ORG_ID || !PANEL_PASSWORD) return sendJson(response, 200, { ok: true, available: false, assets: [] });
+    try {
+      const upstream = await fetch(`${NIRO_API_URL}/api/facebook/internal/media`, { headers: { "x-niro-internal": PANEL_PASSWORD, "x-niro-org": NIRO_ORG_ID }, signal: AbortSignal.timeout(20_000) });
+      const payload = await upstream.json().catch(() => ({}));
+      if (!upstream.ok) return sendJson(response, 200, { ok: true, available: false, assets: [], error: payload?.error?.message || payload?.error || `Niro respondió ${upstream.status}` });
+      return sendJson(response, 200, { ok: true, available: true, assets: Array.isArray(payload.assets) ? payload.assets : [] });
+    } catch {
+      return sendJson(response, 200, { ok: true, available: false, assets: [], error: "Niro no responde en este momento." });
+    }
+  }
+  const niroMediaFile = url.pathname.match(/^\/api\/niro-media\/([A-Za-z0-9_-]{8,64})\/file$/);
+  if (request.method === "GET" && niroMediaFile) {
+    if (!NIRO_ORG_ID || !PANEL_PASSWORD) return sendJson(response, 404, { ok: false, error: "Biblioteca no disponible." });
+    const headers = { "x-niro-internal": PANEL_PASSWORD, "x-niro-org": NIRO_ORG_ID };
+    const upstream = await fetch(`${NIRO_API_URL}/api/facebook/internal/media/${niroMediaFile[1]}/file`, { headers, signal: AbortSignal.timeout(60_000) }).catch(() => null);
+    if (!upstream || !upstream.ok) return sendJson(response, upstream?.status === 409 ? 409 : 404, { ok: false, error: upstream?.status === 409 ? "La imagen no está aprobada en Niro." : "No se pudo traer la imagen de Niro." });
+    const buffer = Buffer.from(await upstream.arrayBuffer());
+    if (url.searchParams.get("use") === "1") fetch(`${NIRO_API_URL}/api/facebook/internal/media/${niroMediaFile[1]}/used`, { method: "POST", headers, signal: AbortSignal.timeout(10_000) }).catch(() => {});
+    response.writeHead(200, { "Content-Type": upstream.headers.get("content-type") || "image/png", "Content-Length": buffer.length, "Cache-Control": "private, max-age=600" });
+    return response.end(buffer);
+  }
   if (request.method === "GET" && url.pathname === "/api/instagram/accounts") {
     return sendJson(response, 200, { ok: true, accounts: instagram.accounts(), state: instagramState });
   }
   if (request.method === "POST" && url.pathname === "/api/instagram/discover") {
-    if (instagramState.running) return sendJson(response, 409, { ok: false, error: "Ya se están revisando las cuentas." });
-    if (!facebook.isOpen) return sendJson(response, 409, { ok: false, error: "Conectá Facebook antes de revisar Instagram." });
+    // Si ya hay una revisión en curso no es un error: el panel recibe el aviso "done" cuando termina.
+    if (instagramState.running) return sendJson(response, 202, { ok: true, state: instagramState, alreadyRunning: true });
+    // Chrome se cierra solo cuando no hay trabajo: se abre para revisar (como al publicar), salvo con la sesión cerrada.
+    if (!facebook.isOpen) {
+      if (facebook.sessionCheck?.loggedOut) return sendJson(response, 409, { ok: false, error: "La sesión de Facebook está cerrada: iniciá sesión (Conexiones → Facebook) y después revisá Instagram." });
+      try { await facebook.open(); } catch (error) { return sendJson(response, 409, { ok: false, error: `No se pudo abrir Facebook para revisar Instagram: ${error.message}` }); }
+    }
     const body = await readJson(request);
     Object.assign(instagramState, { running: true, detail: "Iniciando…", error: null });
     instagram.discover({ pageIds: Array.isArray(body.pageIds) ? body.pageIds : null, onProgress: (detail) => { instagramState.detail = detail; broadcast("instagram", { kind: "progress", detail }); } })
@@ -2854,17 +3902,44 @@ async function api(request, response, url) {
 
   /* ------------------------------------------------ Respuestas inteligentes */
   if (request.method === "GET" && url.pathname === "/api/ai/state") {
-    return sendJson(response, 200, { ok: true, settings: ai.settings(), stats: ai.stats(), prompts: ai.prompts(), departments: await ai.departments() });
+    return sendJson(response, 200, { ok: true, settings: ai.settings(), stats: ai.stats(), prompts: ai.prompts(), departments: await ai.departments(), requirements: aiRequirements() });
   }
   if (request.method === "PATCH" && url.pathname === "/api/ai/settings") {
-    return sendJson(response, 200, { ok: true, settings: await ai.updateSettings(await readJson(request)) });
+    const before = ai.settings().enabled;
+    const settings = await ai.updateSettings(await readJson(request));
+    // Sin el monitoreo de avisos no llega ninguna interacción: al activar la IA se prende solo.
+    let monitorStarted = false;
+    if (!before && settings.enabled && !monitorState.enabled) {
+      startMonitor();
+      await saveAutomation({ monitor: true });
+      monitorStarted = true;
+    }
+    return sendJson(response, 200, { ok: true, settings, monitorStarted, requirements: aiRequirements() });
   }
   if (request.method === "GET" && url.pathname === "/api/ai/interactions") {
     const status = url.searchParams.get("status");
     const category = url.searchParams.get("category");
     const channel = url.searchParams.get("channel");
-    const items = store.aiInteractions.filter((item) => (!status || item.status === status) && (!category || item.category === category) && (!channel || item.channel === channel));
-    return sendJson(response, 200, { ok: true, interactions: items.slice(0, 300), total: items.length });
+    const thread = url.searchParams.get("thread");
+    const items = store.aiInteractions.filter((item) => (!status || item.status === status) && (!category || item.category === category) && (!channel || item.channel === channel) && (!thread || item.threadKey === thread));
+    const { items: interactions, ...paging } = pageOf(items, url, { defaultSize: 10, maxSize: 100 });
+    return sendJson(response, 200, { ok: true, interactions, ...paging });
+  }
+  // Pausar o reanudar la IA en un chat o una publicación (desde Messenger o Notificaciones).
+  if (request.method === "POST" && url.pathname === "/api/ai/threads/takeover") {
+    try {
+      const body = await readJson(request);
+      const takeovers = await ai.setTakeover(String(body.threadKey || ""), body.release ? null : String(body.agent || store.profile?.name || "el equipo"));
+      return sendJson(response, 200, { ok: true, takeovers });
+    } catch (error) {
+      return sendJson(response, 400, { ok: false, error: error.message });
+    }
+  }
+  const aiOneMatch = url.pathname.match(/^\/api\/ai\/interactions\/([^/]+)$/);
+  if (request.method === "GET" && aiOneMatch) {
+    const interaction = store.aiInteractions.find((item) => item.id === aiOneMatch[1]);
+    if (!interaction) return sendJson(response, 404, { ok: false, error: "Interacción no encontrada." });
+    return sendJson(response, 200, { ok: true, interaction });
   }
   const aiActionMatch = url.pathname.match(/^\/api\/ai\/interactions\/([^/]+)\/(approve|edit|ignore|derive|regenerate|retry|takeover|release)$/);
   if (request.method === "POST" && aiActionMatch) {
@@ -2903,11 +3978,13 @@ async function api(request, response, url) {
     return sendJson(response, 200, { ok: true, added: await ai.backfill(body.hours) });
   }
   if (request.method === "GET" && url.pathname === "/api/ai/leads") {
-    return sendJson(response, 200, { ok: true, leads: store.leads.slice(0, 500) });
+    const { items: leads, ...paging } = pageOf(store.leads, url, { defaultSize: 25 });
+    return sendJson(response, 200, { ok: true, leads, ...paging });
   }
   if (request.method === "GET" && url.pathname === "/api/ai/audit") {
     const id = url.searchParams.get("interaction");
-    return sendJson(response, 200, { ok: true, audit: store.aiAudit.filter((item) => !id || item.interactionId === id).slice(0, 300) });
+    const { items: audit, ...paging } = pageOf(store.aiAudit.filter((item) => !id || item.interactionId === id), url, { defaultSize: id ? 200 : 50 });
+    return sendJson(response, 200, { ok: true, audit, ...paging });
   }
 
   if (request.method === "GET" && url.pathname === "/api/sync/state") {
@@ -3010,6 +4087,14 @@ async function api(request, response, url) {
     publication.status = body.status;
     publication.correctedAt = now();
     publication.note = body.status === "published" ? "Marcada como publicada desde el panel (verificada en la red)." : "Marcada como fallida desde el panel.";
+    // Si venía de la programación (ej. "pendiente de aprobación" en un grupo), el calendario también se corrige.
+    const schedule = publication.scheduleId ? store.schedules.find((item) => item.id === publication.scheduleId) : null;
+    const job = schedule?.jobs?.find((item) => item.id === publication.jobId);
+    if (job && job.status !== "running") {
+      job.status = body.status;
+      if (body.status === "published") job.publishedAt = job.publishedAt || now();
+      refreshScheduleState(schedule);
+    }
     await persist();
     return sendJson(response, 200, { ok: true, publication });
   }
@@ -3079,17 +4164,28 @@ async function api(request, response, url) {
         } else if (target?.type === "page") {
           const page = store.pages.find((item) => item.id === target.id);
           if (page) targets.push({ type: "page", id: page.id, name: page.name });
+        } else if (isWhatsappTarget(target)) {
+          targets.push(...whatsappTargetsFrom([target]));
         }
       }
       targets.push(...instagramTargetsFrom(body.instagramTargets));
       const unique = targets.filter((target, index) => targets.findIndex((item) => item.type === target.type && item.id === target.id && item.format === target.format) === index);
       if (!unique.length) throw new Error("Elegí al menos un destino.");
       if (unique.some((target) => target.type === "instagram") && !mediaIdsFrom(body.media).length) throw new Error("Instagram necesita una imagen o video.");
-      if (!facebook.isOpen) throw new Error("Conectá Facebook antes de publicar en varios destinos.");
-      const spacingSeconds = Math.max(20, Math.min(3_600, Number(body.spacingSeconds) || 45));
+      if (unique.some((target) => !isWhatsappTarget(target)) && !facebook.isOpen) throw new Error("Conectá Facebook antes de publicar en varios destinos.");
       const media = mediaIdsFrom(body.media);
+      const pace = paceConfigFrom(body);
       const start = Date.now();
-      const jobs = unique.map((target, index) => scheduleJob(target, new Date(start + index * spacingSeconds * 1_000).toISOString(), text, index, media));
+      // Goteo: los GRUPOS se van de a poco (cap por día + franja horaria + jitter). Tus destinos propios
+      // (perfil, páginas, historia, Instagram, WhatsApp) salen primero, espaciados unos minutos.
+      const groupTargets = unique.filter((target) => target.type === "group");
+      const otherTargets = unique.filter((target) => target.type !== "group");
+      const otherRunAts = otherTargets.map((_, index) => new Date(start + index * 3 * 60_000).toISOString());
+      const groupStartMs = start + otherTargets.length * 60_000;
+      const groupRunAts = spreadGroupRunAts(groupTargets.length, { ...pace, startMs: groupStartMs });
+      const ordered = [...otherTargets, ...groupTargets];
+      const runAts = [...otherRunAts, ...groupRunAts];
+      const jobs = ordered.map((target, index) => scheduleJob(target, runAts[index], text, index, media));
       for (const job of jobs) if (job.target.type === "instagram") job.caption = String(body.instagramCaption || "").trim().slice(0, 2_200) || text;
       const schedule = {
         id: randomUUID(),
@@ -3097,16 +4193,20 @@ async function api(request, response, url) {
         groupIds: unique.filter((target) => target.type === "group").map((target) => target.id),
         pageIds: unique.filter((target) => target.type === "page").map((target) => target.id),
         includeProfile: unique.some((target) => target.type === "profile"),
-        targets: unique,
+        targets: ordered,
         text,
         media,
         startAt: new Date(start).toISOString(),
-        intervalMinutes: Math.max(1, Math.round(spacingSeconds / 60)),
-        spacingSeconds,
+        paceMode: pace.mode,
+        perDay: pace.perDay,
+        fromHour: pace.fromHour,
+        toHour: pace.toHour,
+        intervalMinutes: Math.max(1, Math.round(((pace.toHour - pace.fromHour) * 60) / pace.perDay)),
         nextIndex: 0,
         status: "queued",
         autoPublish: false,
-        mode: "bulk",
+        drip: true,
+        mode: "drip",
         ai: await publicationAi(body.ai, text),
         jobs,
         completedCount: 0,
@@ -3116,7 +4216,8 @@ async function api(request, response, url) {
       refreshScheduleState(schedule);
       store.schedules.unshift(schedule);
       await persist();
-      runScheduleNow(schedule).catch((error) => console.error("[bulk] falló", error.stack || error.message));
+      // No se publica todo ya: el runner de goteo va sacando cada job a medida que vence (día a día).
+      kickDripRunner();
       return sendJson(response, 202, { ok: true, schedule });
     } catch (error) {
       return sendJson(response, 400, { ok: false, error: error.message });
@@ -3131,7 +4232,29 @@ async function api(request, response, url) {
     ensureScheduleJobs(schedule);
     const pending = schedule.jobs.filter((job) => job.status === "queued");
     if (!pending.length) return sendJson(response, 409, { ok: false, error: "Esta programación no tiene publicaciones pendientes." });
-    pending.forEach((job, index) => { job.runAt = new Date(Date.now() + index * 45_000).toISOString(); });
+    if (schedule.drip === true) {
+      // Respeta el ritmo configurado: re-reparte los grupos pendientes (cap por día + franja + jitter) desde ahora.
+      const pace = paceConfigFrom({ mode: schedule.paceMode, perDay: schedule.perDay, fromHour: schedule.fromHour, toHour: schedule.toHour });
+      const groups = pending.filter((job) => job.target?.type === "group");
+      const others = pending.filter((job) => job.target?.type !== "group");
+      others.forEach((job, index) => { job.runAt = new Date(Date.now() + index * 3 * 60_000).toISOString(); });
+      const groupRunAts = spreadGroupRunAts(groups.length, { ...pace, startMs: Date.now() + others.length * 60_000 });
+      groups.forEach((job, index) => { job.runAt = groupRunAts[index]; });
+      if (schedule.status === "paused") schedule.status = "queued";
+      refreshScheduleState(schedule);
+      await persist();
+      kickDripRunner();
+      return sendJson(response, 202, { ok: true, schedule });
+    }
+    // "Publicar pendientes ahora" = publicar SOLO lo que ya venció (catch-up), nunca adelantar la cola futura.
+    // Antes re-fechaba TODAS las pendientes a "ahora + 45s" y las publicaba todas de golpe: en una campaña con
+    // semanas/meses de cola eso dispara cientos de publicaciones seguidas (spam, riesgo de bloqueo de Facebook).
+    const dueNow = pending.filter((job) => Date.parse(job.runAt) <= Date.now());
+    if (!dueNow.length) {
+      const soonest = pending.map((job) => job.runAt).filter(Boolean).sort()[0];
+      return sendJson(response, 409, { ok: false, error: `No hay publicaciones vencidas para publicar ahora. La próxima sale ${soonest ? new Date(soonest).toLocaleString("es") : "en su horario"}.` });
+    }
+    dueNow.forEach((job, index) => { job.runAt = new Date(Date.now() + index * 45_000).toISOString(); });
     if (schedule.status === "paused") schedule.status = "queued";
     refreshScheduleState(schedule);
     await persist();
@@ -3164,7 +4287,9 @@ async function api(request, response, url) {
 
   if (request.method === "GET" && url.pathname === "/api/events") {
     const limit = Math.max(1, Math.min(2_000, Number(url.searchParams.get("limit") || 100)));
-    return sendJson(response, 200, { events: visibleEvents().slice(0, limit) });
+    // Cada aviso lleva el resumen de su respuesta con IA (si tiene): la bandeja muestra qué hizo la IA con él.
+    const byEvent = new Map(store.aiInteractions.filter((item) => item.eventId).map((item) => [item.eventId, item]));
+    return sendJson(response, 200, { events: visibleEvents().slice(0, limit).map((event) => (byEvent.has(event.id) ? { ...event, ai: aiSummary(byEvent.get(event.id)) } : event)) });
   }
 
   if (request.method === "GET" && url.pathname === "/api/drafts") {
@@ -3248,6 +4373,21 @@ async function api(request, response, url) {
     if (!chat) return sendJson(response, 404, { ok: false, error: "Chat no encontrado." });
     const messages = store.messages.filter((item) => item.chatId === chatId).sort((x, y) => String(x.sentAt || "").localeCompare(String(y.sentAt || "")));
     return sendJson(response, 200, { chat, messages });
+  }
+
+  // Sugerencia de Niro IA para un chat (no envía nada): lee la conversación como está ahora y propone la respuesta.
+  const chatSuggestMatch = url.pathname.match(/^\/api\/chats\/([^/]+)\/suggest$/);
+  if (request.method === "POST" && chatSuggestMatch) {
+    const chat = store.chats.find((item) => item.id === decodeURIComponent(chatSuggestMatch[1]));
+    if (!chat) return sendJson(response, 404, { ok: false, error: "Chat no encontrado." });
+    try {
+      const stored = store.messages.filter((item) => item.chatId === chat.id).sort((x, y) => String(x.sentAt || "").localeCompare(String(y.sentAt || ""))).at(-1);
+      const fallbackText = stored && !stored.fromMe ? stored.text : isOwnMessengerPreview(chat.lastMessage || chat.preview, chat.name) ? "" : stableMessengerPreview(chat.lastMessage || chat.preview, chat.name);
+      const result = await ai.suggestChat({ url: chat.url, name: chat.name, fallbackText });
+      return sendJson(response, 200, { ok: true, suggestion: { reply: result.decision.reply, shouldReply: result.decision.shouldReply, category: result.decision.category, reason: result.decision.reason, escalate: result.decision.escalate, problems: result.problems, live: result.live, at: now() } });
+    } catch (error) {
+      return sendJson(response, 409, { ok: false, error: error.message });
+    }
   }
 
   const chatSyncMatch = url.pathname.match(/^\/api\/chats\/([^/]+)\/sync$/);
@@ -3357,15 +4497,17 @@ async function api(request, response, url) {
       const body = await readJson(request);
       const groupIds = Array.isArray(body.groupIds) ? body.groupIds.filter((id) => store.groups.some((group) => group.id === id)) : [];
       const pageIds = Array.isArray(body.pageIds) ? body.pageIds.filter((id) => store.pages.some((page) => page.id === id)) : [];
-      const destination = ["profile", "story", "groups", "pages", "all", "instagram"].includes(body.destination) ? body.destination : "groups";
+      const destination = ["profile", "story", "groups", "pages", "all", "instagram", "whatsapp"].includes(body.destination) ? body.destination : "groups";
       const instagramTargets = instagramTargetsFrom(body.instagramTargets);
+      const whatsappTargets = whatsappTargetsFrom(body.whatsappTargets);
+      if (destination === "whatsapp" && !whatsappTargets.length) throw new Error("Elegí el Estado de WhatsApp o al menos un grupo de WhatsApp.");
       if (destination === "instagram" && !instagramTargets.length) throw new Error("Elegí al menos una cuenta de Instagram conectada.");
       const includeProfile = destination === "profile" || Boolean(body.includeProfile && destination === "all");
       const includeStory = destination === "story" || Boolean(body.includeStory && destination === "all");
-      if (destination === "groups" && !groupIds.length) throw new Error("Seleccioná al menos un grupo.");
+      if (destination === "groups" && !groupIds.length && !whatsappTargets.length) throw new Error("Seleccioná al menos un grupo.");
       if (destination === "pages" && !pageIds.length) throw new Error("Seleccioná al menos una página.");
       if (destination === "story" && body.text?.trim().length < 3) throw new Error("Escribí el texto de la historia.");
-      if (destination === "all" && !groupIds.length && !pageIds.length && !includeProfile && !includeStory && !instagramTargets.length) throw new Error("Seleccioná al menos un grupo, página, historia o tu perfil.");
+      if (destination === "all" && !groupIds.length && !pageIds.length && !includeProfile && !includeStory && !instagramTargets.length && !whatsappTargets.length) throw new Error("Seleccioná al menos un grupo, página, historia o tu perfil.");
       if (!body.text || body.text.trim().length < 3) throw new Error("Escribí el texto de la publicación.");
       const intervalMinutes = Math.max(1, Math.min(10_080, Number(body.intervalMinutes) || 60));
       const startAt = body.startAt && !Number.isNaN(Date.parse(body.startAt)) ? new Date(body.startAt).toISOString() : now();
@@ -3375,6 +4517,7 @@ async function api(request, response, url) {
         ...groupIds.map((id) => ({ type: "group", id, name: store.groups.find((group) => group.id === id)?.name || id })),
         ...pageIds.map((id) => ({ type: "page", id, name: store.pages.find((page) => page.id === id)?.name || id })),
         ...instagramTargets,
+        ...whatsappTargets,
       ];
       const baseText = body.text.trim().slice(0, 5_000);
       const defaultMedia = mediaIdsFrom(body.media);
@@ -3460,11 +4603,20 @@ async function api(request, response, url) {
   if (request.method === "GET" && url.pathname === "/api/browser/screen") {
     try {
       const page = await facebook.getRemotePage();
-      const image = await page.screenshot({ type: "jpeg", quality: 60, timeout: 10_000 });
+      // Calidad más alta que antes (60): con 60 las imágenes chicas de un captcha quedaban ilegibles.
+      const quality = Math.max(40, Math.min(92, Number(url.searchParams.get("q")) || 80));
+      const image = await page.screenshot({ type: "jpeg", quality, timeout: 10_000 });
+      // Lo que la ventana del panel necesita saber de la página: si el cursor está en un campo de contraseña (para
+      // ocultar lo que se escribe) y dónde hay un captcha (para ampliarlo). Coordenadas relativas a la pantalla.
+      const info = await Promise.race([
+        page.evaluate(remotePageInfo),
+        new Promise((resolve) => setTimeout(() => resolve(null), 1_500)),
+      ]).catch(() => null);
       response.writeHead(200, {
         "content-type": "image/jpeg",
         "cache-control": "no-store",
         "x-page-url": encodeURI(page.url()).slice(0, 500),
+        "x-remote-info": encodeURIComponent(JSON.stringify(info || {})),
       });
       return response.end(image);
     } catch (error) {
@@ -3478,12 +4630,34 @@ async function api(request, response, url) {
     try {
       const page = await facebook.getRemotePage();
       const viewport = page.viewportSize() || { width: 1440, height: 1000 };
+      const at = (relative, size) => Math.min(Math.max(Number(relative) || 0, 0), 1) * size;
       if (body.action === "click") {
-        const x = Math.min(Math.max(Number(body.x) || 0, 0), 1) * viewport.width;
-        const y = Math.min(Math.max(Number(body.y) || 0, 0), 1) * viewport.height;
-        await page.mouse.click(x, y);
+        await page.mouse.click(at(body.x, viewport.width), at(body.y, viewport.height));
+      } else if (body.action === "drag") {
+        // Algunos captchas piden arrastrar (una pieza, un deslizador): se mueve el mouse de a poco, como una mano.
+        await page.mouse.move(at(body.x, viewport.width), at(body.y, viewport.height));
+        await page.mouse.down();
+        await page.mouse.move(at(body.toX, viewport.width), at(body.toY, viewport.height), { steps: 18 });
+        await page.mouse.up();
+      } else if (body.action === "viewport") {
+        // La pestaña remota toma el tamaño de la pantalla de quien la mira: la captura se ve 1 a 1, nítida, en vez de
+        // achicarse para entrar (en pantallas chicas las imágenes del captcha quedaban diminutas). Solo esta pestaña:
+        // las publicaciones y sincronizaciones usan otras.
+        const size = { width: Math.round(Math.max(480, Math.min(1600, Number(body.width) || 1440))), height: Math.round(Math.max(420, Math.min(1200, Number(body.height) || 1000))) };
+        facebook.remoteViewport = size;
+        await page.setViewportSize(size);
       } else if (body.action === "type") {
-        await page.keyboard.insertText(String(body.text || "").slice(0, 500));
+        // Como lo tecleó la persona: letra por letra y con su ritmo (Facebook mira cómo se escribe al iniciar sesión;
+        // antes el usuario y la contraseña entraban pegados de golpe). Un texto largo pegado entra de una vez.
+        const text = String(body.text || "").slice(0, 500);
+        if (text.length <= 80) {
+          for (const char of text) {
+            await page.keyboard.type(char);
+            await page.waitForTimeout(45 + Math.round(Math.random() * 80));
+          }
+        } else {
+          await page.keyboard.insertText(text);
+        }
       } else if (body.action === "key") {
         if (!REMOTE_KEYS.has(body.key)) return sendJson(response, 400, { ok: false, error: "Tecla no permitida." });
         await page.keyboard.press(body.key);
@@ -3508,6 +4682,76 @@ async function api(request, response, url) {
     } catch (error) {
       return sendJson(response, 500, { ok: false, error: error.message });
     }
+  }
+
+  // Región de quien usa el panel (la detecta su navegador): hora e idioma del Chrome del servidor, y su proxy de país.
+  // La primera vez se toma de cualquiera; después solo la cambia quien abre la ventana para iniciar sesión (force),
+  // así dos personas de países distintos usando la misma cuenta no la hacen ir y venir.
+  if (request.method === "POST" && url.pathname === "/api/browser/region") {
+    const body = await readJson(request);
+    const next = regionFrom(body);
+    const current = store.meta.browser?.region || null;
+    if (!next.timezone || (current && !body.force)) return sendJson(response, 200, { ok: true, region: current, changed: false, applied: null, ...regionStatus() });
+    const changed = !current || current.timezone !== next.timezone || current.locale !== next.locale || current.country !== next.country;
+    if (changed) {
+      store.meta.browser = { ...(store.meta.browser || {}), region: { ...next, detectedAt: now() } };
+      await persist();
+      console.log(`[browser] región de la cuenta: ${next.timezone} · ${next.locale} · ${next.country || "sin país"}`);
+    }
+    return sendJson(response, 200, { ok: true, region: store.meta.browser.region, changed, applied: await applyRegionWhenFree(), ...regionStatus() });
+  }
+
+  // "Conectar con mi sesión": la persona inicia sesión en Facebook desde SU navegador (su país, sin captcha), exporta
+  // las cookies con Cookie-Editor y las pega acá. Se validan (solo facebook.com/messenger.com, con c_user y xs) y se
+  // cargan en el perfil del Chrome del servidor. La región (hora, idioma, proxy de país) se toma de quien importa,
+  // igual que la ventana de inicio de sesión. Nunca se registran ni se devuelven los valores de las cookies.
+  if (request.method === "POST" && url.pathname === "/api/browser/session-import") {
+    let body;
+    try {
+      const raw = await readRaw(request, 700 * 1024);
+      body = raw ? JSON.parse(raw) : {};
+    } catch (error) {
+      return sendJson(response, 400, { ok: false, error: /demasiado grande/i.test(error.message) ? "El texto es demasiado largo. Pegá solo lo que exportó Cookie-Editor." : "No pudimos leer el envío." });
+    }
+    let parsed;
+    try {
+      parsed = parseSessionCookies(body.cookies);
+    } catch (error) {
+      return sendJson(response, 400, { ok: false, error: error.message });
+    }
+    // Región de quien importa, como la ventana de login (force): hora, idioma y proxy de su país.
+    const region = regionFrom(body);
+    if (region.timezone) {
+      const current = store.meta.browser?.region || null;
+      if (!current || current.timezone !== region.timezone || current.locale !== region.locale || current.country !== region.country) {
+        store.meta.browser = { ...(store.meta.browser || {}), region: { ...region, detectedAt: now() } };
+        await persist();
+        console.log(`[browser] región de la cuenta (importar sesión): ${region.timezone} · ${region.locale} · ${region.country || "sin país"}`);
+      }
+    }
+    return exclusive(response, async () => {
+      try {
+        // Reabrir con la región de quien importa y partir de un perfil sin cookies viejas de Facebook.
+        await facebook.close();
+        const { loggedIn } = await facebook.importSessionCookies(parsed.cookies);
+        if (!loggedIn) {
+          return sendJson(response, 200, { ok: false, imported: parsed.count, connected: false, error: "Cargamos las cookies pero Facebook no reconoció la sesión. Suele pasar si las cookies están vencidas o se exportaron sin iniciar sesión: abrí Facebook, iniciá sesión y volvé a exportarlas." });
+        }
+        let name = store.profile?.name || null;
+        try {
+          const profile = await runWithTimeout(() => facebook.collectProfile(), 30_000, "El perfil tardó demasiado en cargar.");
+          store.profile = profile;
+          store.meta.lastInventoryAt = now();
+          await persist();
+          name = profile.name;
+        } catch { /* la sesión quedó activa aunque no se pudo leer el nombre */ }
+        return sendJson(response, 200, { ok: true, imported: parsed.count, connected: true, name });
+      } catch {
+        // Sin error.message: podría contener datos de una cookie. Se avisa de forma genérica.
+        console.error("[api/browser/session-import] no se pudo cargar la sesión en el navegador");
+        return sendJson(response, 409, { ok: false, error: "No pudimos cargar la sesión en el navegador del servidor. Probá de nuevo en un momento." });
+      }
+    });
   }
 
   if (request.method === "POST" && url.pathname === "/api/browser/restore-profile") {
@@ -3697,7 +4941,7 @@ async function api(request, response, url) {
       const body = await readJson(request);
       const group = store.groups.find((item) => item.id === body.groupId);
       if (!group) return sendJson(response, 404, { ok: false, error: "Grupo no encontrado." });
-      const result = await runWithTimeout(() => facebook.publishGroupPost(group, body.text, Array.isArray(body.media) ? body.media : []), 70_000, "Facebook tardó demasiado en publicar en el grupo.");
+      const result = await runWithTimeout(() => facebook.publishGroupPost(group, body.text, Array.isArray(body.media) ? body.media : []), 330_000, "Facebook tardó demasiado en publicar en el grupo.");
       recordPublication({ target: { type: "group", id: group.id, name: group.name }, text: body.text, media: body.media, url: result.url, aiConfig: await publicationAi(body.ai, body.text) });
       await persist();
       return sendJson(response, 200, { ok: true, group, ...result });
@@ -3715,9 +4959,14 @@ async function api(request, response, url) {
       const body = await readJson(request);
       const page = store.pages.find((item) => item.id === body.pageId);
       if (!page) return sendJson(response, 404, { ok: false, error: "Página no encontrada. Actualizá la lista de páginas." });
-      const result = await runWithTimeout(() => facebook.preparePagePost(page, body.text, Array.isArray(body.media) ? body.media : []), 35_000, "Facebook tardó demasiado en preparar la página.");
-      return sendJson(response, 200, { ok: true, page, ...result });
+      const result = await runWithTimeout(() => facebook.preparePagePost(page, body.text, Array.isArray(body.media) ? body.media : []), 120_000, "Facebook tardó demasiado en preparar la página.");
+      // Botones que se ven en el editor de Business Suite: sirve para diagnosticar sin publicar.
+      await facebook.debugShot("page-prepare");
+      const buttons = await facebook.visibleButtonLabels().catch(() => []);
+      const finalButton = { found: await facebook.countVisibleButtons(facebook.finalButtonPattern("página")).catch(() => 0), strictOld: await facebook.countVisibleButtons(/^(Publicar|Post)$/i).catch(() => 0) };
+      return sendJson(response, 200, { ok: true, page, ...result, buttons, finalButton });
     } catch (error) {
+      await facebook.debugShot("page-prepare-fallo");
       await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/page-post/prepare] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
@@ -3731,7 +4980,7 @@ async function api(request, response, url) {
       const body = await readJson(request);
       const page = store.pages.find((item) => item.id === body.pageId);
       if (!page) return sendJson(response, 404, { ok: false, error: "Página no encontrada." });
-      const result = await runWithTimeout(() => facebook.publishPagePost(page, body.text, Array.isArray(body.media) ? body.media : []), 35_000, "Facebook tardó demasiado en publicar en la página.");
+      const result = await runWithTimeout(() => facebook.publishPagePost(page, body.text, Array.isArray(body.media) ? body.media : []), 330_000, "Facebook tardó demasiado en publicar en la página.");
       recordPublication({ target: { type: "page", id: page.id, name: page.name }, text: body.text, media: body.media, url: result.url, aiConfig: await publicationAi(body.ai, body.text) });
       await persist();
       return sendJson(response, 200, { ok: true, page, ...result });
@@ -3760,7 +5009,7 @@ async function api(request, response, url) {
       const media = job.media || schedule.media || [];
       const result = target.type === "story"
         ? await runWithTimeout(() => facebook.prepareStory(text, media), 35_000, "Facebook tardó demasiado en preparar la historia.")
-        : await runWithTimeout(() => facebook.prepareTarget({ ...target, ...stored }, text, media), 35_000, "Facebook tardó demasiado en preparar la próxima publicación.");
+        : await runWithTimeout(() => facebook.prepareTarget({ ...target, ...stored }, text, media), target.type === "page" ? 120_000 : 35_000, "Facebook tardó demasiado en preparar la próxima publicación.");
       return sendJson(response, 200, { ok: true, schedule, job, target: { ...target, ...stored }, ...result });
     } catch (error) {
       await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
@@ -3805,6 +5054,15 @@ async function api(request, response, url) {
         schedule.mode = body.autoPublish ? "automatic" : "manual";
       }
       if (["queued", "paused"].includes(body.status)) schedule.status = body.status;
+      // Cancelar: lo que todavía no salió queda "cancelado" (se conserva en el historial, no se borra).
+      // Lo que se está publicando en este momento no se puede frenar.
+      if (body.status === "cancelled" || body.cancelJobId) {
+        const cancellable = (job) => ["queued", "failed"].includes(job.status) && (!body.cancelJobId || job.id === body.cancelJobId);
+        const jobs = schedule.jobs.filter(cancellable);
+        if (!jobs.length) return sendJson(response, 409, { ok: false, error: "No hay publicaciones pendientes para cancelar." });
+        for (const job of jobs) Object.assign(job, { status: "cancelled", cancelledAt: now() });
+        if (schedule.status === "paused" && !schedule.jobs.some((job) => ["queued", "running"].includes(job.status))) schedule.status = "queued";
+      }
       if (body.retryFailed === true) {
         for (const job of schedule.jobs) {
           if (job.status === "failed") {
@@ -3848,7 +5106,7 @@ async function api(request, response, url) {
     return exclusive(response, async () => {
     try {
       const body = await readJson(request);
-      const result = await runWithTimeout(() => facebook.publishPost(body.text, Array.isArray(body.media) ? body.media : []), 35_000, "Facebook tardó demasiado en mostrar el botón de publicación.");
+      const result = await runWithTimeout(() => facebook.publishPost(body.text, Array.isArray(body.media) ? body.media : []), 330_000, "Facebook tardó demasiado en publicar.");
       recordPublication({ target: { type: "profile", id: "profile", name: store.profile?.name || "Tu perfil" }, text: body.text, media: body.media, url: result.url, aiConfig: await publicationAi(body.ai, body.text) });
       await persist();
       return sendJson(response, 200, { ok: true, ...result });
@@ -3884,15 +5142,31 @@ async function api(request, response, url) {
     return exclusive(response, async () => {
     try {
       const body = await readJson(request);
-      const event = store.events.find((item) => item.id === body.eventId);
-      if (!event) return sendJson(response, 404, { ok: false, error: "Aviso no encontrado." });
+      // Se responde un aviso o, desde Messenger, un chat directamente (aunque todavía no tenga un aviso asociado).
+      const chatTarget = body.chatId ? store.chats.find((item) => item.id === String(body.chatId)) : null;
+      const stored = body.eventId ? store.events.find((item) => item.id === body.eventId)
+        : chatTarget ? store.events.find((item) => item.source === "messenger" && !item.duplicateOf && messengerChatId(item) === chatTarget.id) : null;
+      const event = stored || (chatTarget ? { id: null, source: "messenger", url: chatTarget.url, chatId: chatTarget.id, text: chatTarget.name } : null);
+      if (!event) return sendJson(response, 404, { ok: false, error: body.chatId ? "Chat no encontrado." : "Aviso no encontrado." });
+      const mediaIds = (Array.isArray(body.media) ? body.media : []).map((item) => typeof item === "string" ? item : item?.id).filter(Boolean).slice(0, 10);
+      const attachments = mediaIds.map((id) => mediaStore.get(id)).filter(Boolean);
+      if (attachments.length !== mediaIds.length) return sendJson(response, 409, { ok: false, error: "Uno de los archivos ya no está disponible. Volvé a adjuntarlo." });
+      const text = String(body.text || "").trim();
+      if (!text && !attachments.length) return sendJson(response, 400, { ok: false, error: "Escribí un mensaje o adjuntá una imagen." });
       const result = await runWithTimeout(
-        () => facebook.replyToEvent(event, body.text),
-        60_000,
+        () => facebook.replyToEvent(event, text, attachments),
+        attachments.length ? 120_000 : 60_000,
         "Facebook tardó demasiado en mostrar el botón de envío."
       );
-      await crm.recordReply(event, body.text, body.actor).catch((error) => console.error("[crm] respuesta", error.message));
-      return sendJson(response, 200, { ok: true, ...result });
+      // Queda en el aviso: la respuesta se ve en la bandeja, como en el chat de Facebook.
+      event.replies = [...(event.replies || []), { id: randomUUID(), text, media: attachments.map(({ id, name, mimeType }) => ({ id, name, mimeType })), at: now(), replyTo: result.replyTo || null }].slice(-50);
+      event.read = true;
+      await persist();
+      // Ya respondió una persona: lo que la IA tenía pendiente para este aviso o este chat se descarta.
+      const chatKey = isChatEvent(event) ? `chat:${chatTarget?.id || (event.source === "messenger" ? messengerChatId(event) : chatIdFromUrl(event.url) || event.url)}` : null;
+      await ai.resolveManual({ eventId: stored?.id || null, threadKey: chatKey }).catch((error) => console.error("[ai] respuesta manual", error.message));
+      if (text && stored) await crm.recordReply(event, text, body.actor).catch((error) => console.error("[crm] respuesta", error.message));
+      return sendJson(response, 200, { ok: true, ...result, event: stored || null });
     } catch (error) {
       await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/reply] falló", error.stack || error.message);
@@ -3993,6 +5267,53 @@ async function api(request, response, url) {
     return sendJson(response, 200, { ok: true, updated });
   }
 
+  // Detalle de un aviso (qué comentó, con qué reaccionó, en qué publicación). Se lee en una pestaña aparte.
+  const eventDetailMatch = url.pathname.match(/^\/api\/events\/([^/]+)\/detail$/);
+  if (request.method === "POST" && eventDetailMatch) {
+    const event = store.events.find((item) => item.id === eventDetailMatch[1]);
+    if (!event) return sendJson(response, 404, { ok: false, error: "Aviso no encontrado." });
+    if (!event.url) return sendJson(response, 409, { ok: false, error: "Este aviso no tiene enlace a Facebook." });
+    await fetchEventDetail(event);
+    return sendJson(response, 200, { ok: true, event });
+  }
+
+  // Sugerencia de respuesta con Niro IA, con las mismas instrucciones de "Respuestas IA" (no envía nada).
+  const eventSuggestMatch = url.pathname.match(/^\/api\/events\/([^/]+)\/suggest$/);
+  if (request.method === "POST" && eventSuggestMatch) {
+    const event = store.events.find((item) => item.id === eventSuggestMatch[1]);
+    if (!event) return sendJson(response, 404, { ok: false, error: "Aviso no encontrado." });
+    try {
+      if (event.source !== "messenger" && event.url && (!event.detail || !["ok", "not_found"].includes(event.detail.status))) await fetchEventDetail(event);
+      const detail = event.detail || {};
+      const chat = event.source === "messenger" ? store.chats.find((item) => item.url === event.url || String(event.externalId || "").startsWith(`${item.id}:`)) : null;
+      // Chats (Messenger y compradores de Marketplace): la sugerencia sale de la conversación, no del título del aviso.
+      if (isChatEvent(event)) {
+        const lastIncoming = (detail.chat || []).filter((row) => !row.fromMe).at(-1);
+        const marketplace = event.source !== "messenger";
+        const result = await ai.suggestChat({ url: chat?.url || event.url, name: chat?.name || detail.author || actorFromText(event.text)?.name || "", fallbackText: lastIncoming?.text || (marketplace ? "" : stableMessengerPreview(chat?.lastMessage || chat?.preview || "", chat?.name)), channel: marketplace ? "marketplace" : "messenger" });
+        event.suggestion = { reply: result.decision.reply, shouldReply: result.decision.shouldReply, category: result.decision.category, reason: result.decision.reason, escalate: result.decision.escalate, problems: result.problems, at: now() };
+        await persist();
+        return sendJson(response, 200, { ok: true, suggestion: event.suggestion });
+      }
+      const text = detail.text || (detail.reaction ? `Reaccionó con ${detail.reaction.label} ${detail.reaction.emoji}` : event.text);
+      const result = await ai.suggest({
+        channel: event.kind === "mention" ? "mention" : "comment",
+        text,
+        personName: detail.author || chat?.name || actorFromText(event.text)?.name || "Cliente",
+        postText: detail.post?.text || detail.postSnippet || "",
+        ownerName: detail.post?.owner || "",
+        hint: event.text,
+        postUrl: event.url,
+        thread: detail.thread || [],
+      });
+      event.suggestion = { reply: result.decision.reply, shouldReply: result.decision.shouldReply, category: result.decision.category, reason: result.decision.reason, escalate: result.decision.escalate, problems: result.problems, at: now() };
+      await persist();
+      return sendJson(response, 200, { ok: true, suggestion: event.suggestion });
+    } catch (error) {
+      return sendJson(response, 409, { ok: false, error: error.message });
+    }
+  }
+
   const eventMatch = url.pathname.match(/^\/api\/events\/([^/]+)$/);
   if (request.method === "PATCH" && eventMatch) {
     const event = store.events.find((item) => item.id === eventMatch[1]);
@@ -4073,6 +5394,37 @@ async function runDueSchedules() {
     actionInProgress = false;
     scheduleRunInProgress = false;
   }
+}
+
+// Runner de GOTEO: publica las campañas moderadas (drip) a medida que cada grupo vence su hora,
+// INDEPENDIENTE del scheduler global (que puede estar apagado). Así el goteo anda sin despertar
+// otras automatizaciones. Toma el mismo candado que las demás acciones → nunca publica dos a la vez.
+let dripTimer = null;
+async function runDueDrips() {
+  if (shuttingDown || scheduleRunInProgress || actionInProgress || facebook.preparedPost) return;
+  const due = [];
+  for (const schedule of store.schedules) {
+    if (schedule.drip !== true || schedule.status === "paused" || bulkRuns.has(schedule.id)) continue;
+    const job = ensureScheduleJobs(schedule).find((item) => item.status === "queued" && Date.parse(item.runAt) <= Date.now());
+    if (job) due.push({ schedule, job });
+  }
+  due.sort((a, b) => String(a.job.runAt).localeCompare(String(b.job.runAt)));
+  const next = due[0];
+  if (!next) return;
+  scheduleRunInProgress = true;
+  actionInProgress = true;
+  try {
+    await executeScheduleJob(next.schedule, next.job, "drip");
+  } catch (error) {
+    console.error("[drip] publicación falló", error.message);
+  } finally {
+    actionInProgress = false;
+    scheduleRunInProgress = false;
+  }
+}
+function kickDripRunner() {
+  if (!dripTimer) dripTimer = setInterval(() => { runDueDrips().catch((error) => console.error("[drip] ciclo falló", error.message)); }, SCHEDULE_SECONDS * 1000);
+  runDueDrips().catch(() => {});
 }
 
 function startScheduler() {
@@ -4195,15 +5547,22 @@ server.listen(PORT, HOST, () => {
   ai.start();
   explorer.start();
   crm.start();
-  // Un reinicio no debe cortar un envío masivo: se retoman los pendientes recientes.
+  // Un reinicio no debe cortar un envío masivo: se retoman los que tienen pendientes recientes o por venir
+  // (por la hora de cada pendiente, no por cuándo se creó: "Publicar pendientes ahora" sobre una de ayer cuenta).
   for (const schedule of store.schedules) {
-    const recent = Date.now() - Date.parse(schedule.createdAt || 0) < 12 * 3_600_000;
-    if (schedule.mode === "bulk" && recent && schedule.status !== "paused" && (schedule.jobs || []).some((job) => job.status === "queued" || job.status === "running")) {
+    const pending = (schedule.jobs || []).filter((job) => job.status === "queued" || job.status === "running");
+    const recent = pending.some((job) => Date.now() - (Date.parse(job.runAt) || 0) < 12 * 3_600_000);
+    if (schedule.mode === "bulk" && recent && schedule.status !== "paused") {
       for (const job of schedule.jobs) if (job.status === "running") job.status = "queued";
       console.log(`[bulk] retomando envío masivo ${schedule.id}`);
       runScheduleNow(schedule).catch((error) => console.error("[bulk] no se pudo retomar", error.message));
     }
+    // Campañas de goteo (moderado): su runner propio las retoma a medida que cada grupo vence.
+    if (schedule.drip === true && schedule.status !== "paused") {
+      for (const job of (schedule.jobs || [])) if (job.status === "running") job.status = "queued";
+    }
   }
+  kickDripRunner();
 });
 
 async function shutdown() {

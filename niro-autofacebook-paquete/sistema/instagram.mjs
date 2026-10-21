@@ -13,10 +13,13 @@ export function createInstagram(deps) {
 
   // Lee las opciones del selector "Publicar en" del editor de Business Suite.
   async function readDestinations(pageId) {
-    await facebook.openUrl(`https://business.facebook.com/latest/composer/?asset_id=${pageId}`);
+    // Siempre navega: todas las páginas comparten la ruta del editor y solo cambia asset_id.
+    await facebook.openUrl(`https://business.facebook.com/latest/composer/?asset_id=${pageId}`, { fresh: true });
     const page = facebook.homePage;
     const combo = page.locator("[role='combobox']").first();
     await combo.waitFor({ state: "visible", timeout: 40_000 });
+    // Si Business Suite dejó el editor de otra página, lo leído no sirve para esta: mejor fallar que guardar un dato falso.
+    if (new URL(page.url()).searchParams.get("asset_id") !== String(pageId)) throw new Error("Business Suite no abrió el editor de la página pedida.");
     for (const name of [/^OK$/, /^Entendido$/, /^Got it$/]) {
       const button = page.getByRole("button", { name }).first();
       if (await button.isVisible().catch(() => false)) await button.click().catch(() => {});
@@ -43,10 +46,14 @@ export function createInstagram(deps) {
   async function discover({ pageIds = null, onProgress = () => {} } = {}) {
     const pages = db().pages.filter((page) => /^\d+$/.test(String(page.id)) && (!pageIds || pageIds.includes(page.id)));
     const results = [];
+    const unread = [];
+    const retried = new Set();
     for (let index = 0; index < pages.length; index += 1) {
       if (facebook.cancelRequested) break;
       const page = pages[index];
       onProgress(`${index + 1}/${pages.length} · ${page.name}`);
+      // Una página que no se pudo leer no corta la revisión de las demás ni pisa lo que ya se sabía de ella:
+      // se reintenta una vez y, si sigue fallando, se informa al final.
       const result = await withBrowser(async () => {
         const options = await readDestinations(page.id);
         // Cuenta de Instagram = opción con forma de usuario de Instagram (sin espacios:
@@ -57,8 +64,18 @@ export function createInstagram(deps) {
           .find((option) => option.text !== page.name && /^[A-Za-z0-9._]{1,30}$/.test(option.text));
         const needsConnect = options.some((option) => /conectar instagram|connect instagram/i.test(option.text));
         return { options, instagram, needsConnect };
-      });
-      if (result === null) { index -= 1; await new Promise((resolve) => setTimeout(resolve, 3_000)); continue; }
+      }).catch((error) => ({ failed: error.message.split("\n")[0] }));
+      if (result && result.failed) {
+        if (!retried.has(page.id)) { retried.add(page.id); index -= 1; continue; }
+        console.warn(`[instagram] no se pudo revisar ${page.name}: ${result.failed}`);
+        unread.push(page.name);
+        continue;
+      }
+      // null = Chrome ocupado (publicando, sincronizando): se espera y se reintenta. Si se cerró, se corta.
+      if (result === null) {
+        if (!facebook.isOpen) throw new Error("Se cerró el navegador de Facebook durante la revisión. Volvé a intentar.");
+        index -= 1; await new Promise((resolve) => setTimeout(resolve, 3_000)); continue;
+      }
       const id = `instagram:${page.id}`;
       let account = db().socialAccounts.find((item) => item.id === id);
       if (!account) {
@@ -76,8 +93,56 @@ export function createInstagram(deps) {
       results.push(account);
       await persist();
     }
+    // Una cuenta puede seguir apareciendo en "Publicar en" pero con la sesión de Instagram vencida: Business
+    // Suite la marca "Inicio de sesión necesario" y el botón Publicar queda gris. Eso se lee aparte.
+    if (pages.length && !facebook.cancelRequested) {
+      onProgress("Revisando sesiones de Instagram…");
+      // La lista se abre desde una página del negocio: primero las que tienen Instagram (una página ajena al negocio
+      // devuelve "Invalid ID"). Se prueban hasta 3.
+      const linked = accounts().filter((account) => account.username).map((account) => account.pageId);
+      const candidates = [...new Set([...linked, ...pages.map((page) => page.id)])].slice(0, 3);
+      let warnings = null;
+      for (const pageId of candidates) {
+        warnings = await withBrowser(() => readLoginWarnings(pageId)).catch(() => null);
+        if (warnings && Object.keys(warnings).length) break;
+      }
+      if (warnings) {
+        for (const account of accounts()) {
+          const needsLogin = account.username ? warnings[account.username.toLowerCase()] : undefined;
+          if (needsLogin === true) {
+            Object.assign(account, { status: "attention", statusDetail: "Instagram pide iniciar sesión de nuevo (Business Suite: «Inicio de sesión necesario»). Tocá Reconectar.", checkedAt: now() });
+          }
+        }
+        await persist();
+      }
+    }
     broadcast("instagram", { kind: "accounts" });
+    if (unread.length) throw new Error(`No se pudo revisar ${unread.length === 1 ? "esta página" : "estas páginas"}: ${unread.join(", ")}. El resto quedó actualizado; volvé a revisar en unos minutos.`);
     return results;
+  }
+
+  // Lista de cuentas de Instagram de Business Suite: { usuario: true } si dice "Inicio de sesión necesario".
+  async function readLoginWarnings(pageId) {
+    await facebook.openUrl(`https://business.facebook.com/latest/settings/instagram_account?asset_id=${pageId}`, { fresh: true });
+    const page = facebook.homePage;
+    for (let wait = 0; wait < 25; wait += 1) {
+      // Página que no pertenece a este negocio: Business Suite responde "Invalid ID" y no lista nada.
+      if (await page.evaluate(() => /Invalid ID|identificador proporcionado no es válido/i.test(document.body.innerText)).catch(() => false)) return null;
+      if (await page.evaluate(() => /(^|\n)\s*@[A-Za-z0-9._]{2,30}\s*(\n|$)/.test(document.body.innerText)).catch(() => false)) break;
+      await page.waitForTimeout(1_000);
+    }
+    await page.waitForTimeout(1_500);
+    return page.evaluate(() => {
+      const lines = (document.body.innerText || "").split("\n").map((line) => line.trim()).filter(Boolean);
+      const out = {};
+      lines.forEach((line, index) => {
+        const match = line.match(/^@([A-Za-z0-9._]{1,30})$/);
+        if (!match) return;
+        const near = lines.slice(index + 1, index + 3).join(" ");
+        out[match[1].toLowerCase()] = /inicio de sesión necesario|se requiere iniciar sesión|login required|log in required/i.test(near);
+      });
+      return out;
+    });
   }
 
   /* ---------------------------------------------------------- Publicador */
@@ -129,7 +194,11 @@ export function createInstagram(deps) {
       }
     }
     await page.keyboard.press("Escape").catch(() => {});
-    if (!found) throw Object.assign(new Error(`La cuenta @${account.username} ya no aparece en Business Suite. Reconectá Instagram.`), { reconnect: true });
+    if (!found) {
+      // Solo se concluye que hay que reconectar si el editor es el de la página de esta cuenta.
+      if (new URL(page.url()).searchParams.get("asset_id") !== String(account.pageId)) throw new Error(`Business Suite no abrió el editor de @${account.username}. Se reintenta.`);
+      throw Object.assign(new Error(`La cuenta @${account.username} ya no aparece en Business Suite. Reconectá Instagram.`), { reconnect: true });
+    }
     const summary = ((await combo.innerText().catch(() => "")) || "").replace(/\s+/g, " ").trim();
     if (!summary.includes(account.username)) throw new Error(`No pude dejar seleccionada solo la cuenta @${account.username} (quedó: ${summary}).`);
   }
@@ -158,11 +227,23 @@ export function createInstagram(deps) {
     const attachments = (job.media || []).map((id) => mediaById(typeof id === "string" ? id : id?.id)).filter(Boolean);
     validate(job, attachments);
     const format = job.format || "post";
-    await facebook.openUrl(FORMAT_URL[format](account.pageId));
+    await facebook.openUrl(FORMAT_URL[format](account.pageId), { fresh: true });
     const page = facebook.homePage;
     await selectOnlyInstagram(page, account);
     await attach(page, attachments);
-    if (job.caption && format !== "story") {
+    // Con un video, Business Suite pasa al asistente de reel (Crear → Editar → Compartir): igual que en páginas,
+    // hay que avanzar con "Siguiente"; si no, el botón final queda deshabilitado. La descripción del reel se
+    // escribe en el paso Crear (después ya no hay campo), así que la escribe el mismo asistente.
+    let captionDone = false;
+    if (format !== "story" && attachments.some((item) => item.mimeType?.startsWith("video/"))) {
+      const wizard = await facebook.finishReelWizard(job.caption || "");
+      if (wizard.reel && job.caption && !wizard.captionWritten) {
+        await facebook.debugShot("instagram-sin-descripcion").catch(() => {});
+        throw new Error("Business Suite no mostró el campo de descripción del reel.");
+      }
+      captionDone = wizard.reel;
+    }
+    if (job.caption && format !== "story" && !captionDone) {
       // El campo de descripción aparece después de procesar el archivo; puede haber
       // otros campos editables ocultos, así que se elige el visible con etiqueta de texto.
       let editor = null;
@@ -176,7 +257,10 @@ export function createInstagram(deps) {
         }
         if (!editor) await page.waitForTimeout(750);
       }
-      if (!editor) throw new Error("Business Suite no mostró el campo de descripción.");
+      if (!editor) {
+        await facebook.debugShot("instagram-sin-descripcion").catch(() => {});
+        throw new Error("Business Suite no mostró el campo de descripción.");
+      }
       await editor.click();
       await editor.fill(job.caption);
       const written = ((await editor.innerText().catch(() => "")) || "").trim();
@@ -191,16 +275,30 @@ export function createInstagram(deps) {
     // Solo el botón del pie del editor, con texto visible. Los íconos de la vista
     // previa ("Compartir" de Instagram) tienen solo aria-label y no cuentan.
     const label = format === "story" ? /^(Compartir|Share)$/i : /^(Publicar|Publish|Compartir|Share)$/i;
+    // En el asistente de reel también se llama "Compartir" la pestaña del paso (arriba): se toma el más bajo en pantalla.
     let button = null;
     for (let wait = 0; wait < 30 && !button; wait += 1) {
+      let lowest = -Infinity;
       for (const candidate of await page.getByRole("button").all()) {
-        const text = ((await candidate.innerText().catch(() => "")) || "").trim();
-        if (label.test(text) && await candidate.isVisible().catch(() => false)) button = candidate;
+        const text = ((await candidate.innerText().catch(() => "")) || "").replace(/[\s​]+/g, " ").trim();
+        if (!label.test(text) || !(await candidate.isVisible().catch(() => false))) continue;
+        const box = await candidate.boundingBox().catch(() => null);
+        if ((box?.y ?? -1) >= lowest) { lowest = box?.y ?? -1; button = candidate; }
       }
       if (!button) await page.waitForTimeout(700);
     }
     if (!button) throw new Error("Business Suite no mostró el botón para publicar.");
-    if (await button.isDisabled().catch(() => false)) throw new Error("Business Suite no habilitó el botón para publicar (revisá el archivo).");
+    // Un video tarda en procesarse: el botón queda gris hasta que termina (como en páginas, hasta 2 min).
+    for (let wait = 0; wait < 80 && await isDisabled(button); wait += 1) await page.waitForTimeout(1_500);
+    if (await isDisabled(button)) {
+      const notice = await composerNotice(page);
+      await facebook.debugShot("instagram-boton-gris").catch(() => {});
+      if (/reconect|volv[eé] a conectar|vuelve a conectar|reconnect|vincul[aá] (de nuevo|otra vez)|permis/i.test(notice)) {
+        throw Object.assign(new Error(`Business Suite pide reconectar @${account.username}: ${notice}`), { reconnect: true });
+      }
+      throw new Error(`Business Suite no habilitó el botón para publicar${notice ? `: ${notice}` : " (revisá el archivo)"}.`);
+    }
+    facebook.finalClickAttempted = true;
     await button.click();
     // Confirmación: primero un aviso de éxito/error o salida del editor; si no
     // aparece, se busca la publicación en la lista de publicadas de Business Suite.
@@ -222,6 +320,35 @@ export function createInstagram(deps) {
       }
     }
     throw new Error("Instagram sigue procesando: revisá la publicación antes de reintentar para no duplicarla.");
+  }
+
+  async function isDisabled(button) {
+    if ((await button.getAttribute("aria-disabled").catch(() => null)) === "true") return true;
+    return button.isDisabled().catch(() => false);
+  }
+
+  // Aviso que Business Suite muestra cuando no deja publicar (cuenta para reconectar, video fuera de formato…).
+  async function composerNotice(page) {
+    const text = await page.evaluate(() => {
+      const visible = (el) => { const r = el.getBoundingClientRect(); const s = getComputedStyle(el); return r.width > 0 && r.height > 0 && s.visibility !== "hidden" && s.display !== "none"; };
+      const parts = [...document.querySelectorAll("[role='alert'], [aria-live], [role='status']")].filter(visible).map((el) => el.innerText || "");
+      const hint = /reconect|volv[eé] a conectar|reconnect|requisit|relaci[oó]n de aspecto|aspect ratio|duraci[oó]n|duration|formato|no (es )?compatible|not supported|no se puede publicar|can't publish|error/i;
+      for (const el of document.querySelectorAll("span, div")) {
+        if (el.children.length > 2 || !visible(el)) continue;
+        const t = (el.innerText || "").trim();
+        if (t.length > 8 && t.length < 220 && hint.test(t)) parts.push(t);
+      }
+      return [...new Set(parts.map((t) => t.replace(/\s+/g, " ").trim()).filter(Boolean))].slice(0, 3).join(" · ");
+    }).catch(() => "");
+    return text.slice(0, 300);
+  }
+
+  async function markNeedsReconnect(accountId, detail) {
+    const account = accounts().find((item) => item.id === accountId);
+    if (!account || account.status !== "connected") return;
+    Object.assign(account, { status: "attention", statusDetail: detail.slice(0, 300), checkedAt: now() });
+    await persist();
+    broadcast("instagram", { kind: "accounts" });
   }
 
   // Abre la lista de publicadas en otra pestaña y busca el comienzo de la descripción.
@@ -266,8 +393,14 @@ export function createInstagram(deps) {
   }
 
   async function publish(job) {
-    const prepared = await prepare(job);
-    return publishPrepared(prepared.account, prepared.format, job.caption);
+    try {
+      const prepared = await prepare(job);
+      return await publishPrepared(prepared.account, prepared.format, job.caption);
+    } catch (error) {
+      // La tarjeta "Conexiones" y la lista de cuentas muestran que hay que reconectarla.
+      if (error.reconnect) await markNeedsReconnect(job.accountId, error.message).catch(() => {});
+      throw error;
+    }
   }
 
   return { accounts, discover, readDestinations, prepare, publish, publishPrepared, validate, selectOnly, verifyPublished };
