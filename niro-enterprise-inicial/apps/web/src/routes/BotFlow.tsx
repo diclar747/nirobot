@@ -9,6 +9,19 @@ import { funnelStageName, useFunnelNames } from '../components/crm/useFunnelName
 import { useAlerts } from '../context/AlertContext';
 
 type BuilderTab = 'flow' | 'settings' | 'stats';
+// Línea/número de WhatsApp tal como la devuelve /api/org/whatsapp/lines (lo mínimo para el selector).
+interface WaLineLite { id: string; name: string; phone: string | null; isDefault: boolean; isMeta?: boolean }
+// El número de WhatsApp Oficial (Meta) se configura como una línea más con este id. Solo puede ser de negocio:
+// la API oficial no tiene "chat contigo mismo".
+const META_LINE_ID = 'meta';
+
+// Muestra el número lindo (+595 981 123 456) para el selector de líneas del flujo.
+function formatLinePhone(value: string | null | undefined) {
+  const digits = String(value || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('595') && digits.length === 12) return `+595 ${digits.slice(3, 6)} ${digits.slice(6, 9)} ${digits.slice(9)}`;
+  return `+${digits}`;
+}
 type TestMessage = { from: 'user' | 'bot' | 'system' | 'event'; text: string; at: string };
 type SimState = { started: boolean; tags: string[]; assignedToId: string | null; departmentId: string | null };
 type SimTraceStep = { id: string; title: string; type: string };
@@ -35,7 +48,7 @@ const NODE_DEFS: Record<BotNodeType, { label: string; icon: string; color: strin
   menu: { label: 'Menú de opciones', icon: '☰', color: '#0ea5e9', description: 'Opción 1, 2, 3… a cada departamento' },
   keyword: { label: 'Palabra clave', icon: '⌕', color: '#8b5cf6', description: 'Detecta una intención' },
   condition: { label: 'Condición', icon: '◇', color: '#f59e0b', description: 'Toma una decisión' },
-  ai: { label: 'IA / OpenAI', icon: '✦', color: '#a855f7', description: 'Responde con inteligencia artificial' },
+  ai: { label: 'IA de Niro', icon: '✦', color: '#a855f7', description: 'Responde con inteligencia artificial' },
   crm: { label: 'Acción CRM', icon: '▦', color: '#14b8a6', description: 'Actualiza una etapa o etiqueta' },
   agent: { label: 'Agente humano', icon: '♙', color: '#f97316', description: 'Deriva a una persona o departamento' },
   end: { label: 'Fin', icon: '■', color: '#ef476f', description: 'Termina el recorrido' }
@@ -150,6 +163,7 @@ export function BotFlow() {
   const [departments, setDepartments] = useState<Department[]>([]);
   const [users, setUsers] = useState<OrgUser[]>([]);
   const [aiStatus, setAiStatus] = useState<AiStatus | null>(null);
+  const [lines, setLines] = useState<WaLineLite[]>([]);
   const [selectedNodeId, setSelectedNodeId] = useState('');
   const [tab, setTab] = useState<BuilderTab>('flow');
   const [loading, setLoading] = useState(true);
@@ -175,8 +189,10 @@ export function BotFlow() {
       apiGet<{ flow: BotFlow; aiEnabled: boolean; aiConfigured: boolean }>('/api/org/bot-flow'),
       apiGet<{ departments: Department[] }>('/api/org/departments'),
       apiGet<{ users: OrgUser[] }>('/api/org/users').catch(() => ({ users: [] })),
-      apiGet<AiStatus>('/api/org/ai/status').catch(() => null)
-    ]).then(([flowData, departmentData, userData, statusData]) => {
+      apiGet<AiStatus>('/api/org/ai/status').catch(() => null),
+      apiGet<{ lines: WaLineLite[] }>('/api/org/whatsapp/lines').catch(() => ({ lines: [] })),
+      apiGet<{ line: { id: string; name: string; phone: string | null } | null }>('/api/org/wa-official/line').catch(() => ({ line: null }))
+    ]).then(([flowData, departmentData, userData, statusData, linesData, metaData]) => {
       const loaded = flowData.flow;
       if (isSpreadOut(loaded)) {
         const positions = layoutPositions(loaded);
@@ -187,6 +203,7 @@ export function BotFlow() {
       setDepartments(departmentData.departments);
       setUsers(userData.users);
       setAiStatus(statusData);
+      setLines([...(linesData.lines || []), ...(metaData.line ? [{ ...metaData.line, id: META_LINE_ID, isDefault: false, isMeta: true }] : [])]);
     }).catch((err) => setError(err instanceof ApiError ? err.message : 'No se pudo cargar el flujo del bot')).finally(() => setLoading(false));
   }, []);
 
@@ -430,7 +447,8 @@ export function BotFlow() {
 
   async function publishFlow() {
     if (!flow) return;
-    const nextFlow = { ...flow, enabled: true, published: true };
+    // Publicar hace que el recorrido esté vivo. El encendido es POR NÚMERO (barra "Bot por número").
+    const nextFlow = { ...flow, published: true };
     updateFlow(nextFlow);
     await saveFlow(nextFlow);
   }
@@ -500,11 +518,79 @@ export function BotFlow() {
 
   return (
     <PageShell><div className="bot-flow-page">
-      <PageHeader tone="violet" hero={{ eyebrow: 'Automatización', title: 'Conversaciones que se responden solas.', text: 'Combiná IA, palabras clave, CRM y derivación a agentes humanos.', compact: true }} icon={<Glyph c="✦" size={22} />} title="Flujos de Bot" subtitle="Creá experiencias conversacionales con IA, palabras clave, CRM y agentes humanos." actions={<div className="bot-header-actions"><span className={`bot-publish-pill ${flow.published && flow.enabled ? 'active' : ''}`}><i /> {flow.published && flow.enabled ? 'Publicado' : 'Borrador'}</span>{canManage && <button type="button" className="btn secondary" onClick={() => saveFlow()} disabled={saving}>{saving ? 'Guardando…' : 'Guardar'}</button>}{canManage && <button type="button" className="btn" onClick={publishFlow} disabled={saving}>{flow.published && flow.enabled ? <><Glyph c="✓" size={14} /> Publicado</> : 'Publicar flujo'}</button>}</div>} />
+      <PageHeader tone="violet" hero={{ eyebrow: 'Automatización', title: 'Conversaciones que se responden solas.', text: 'Combiná IA, palabras clave, CRM y derivación a agentes humanos.', compact: true }} icon={<Glyph c="✦" size={22} />} title="Flujos de Bot" subtitle="Creá experiencias conversacionales con IA, palabras clave, CRM y agentes humanos." actions={<div className="bot-header-actions"><span className={`bot-publish-pill ${flow.published ? 'active' : ''}`}><i /> {flow.published ? 'Publicado' : 'Borrador'}</span>{canManage && <button type="button" className="btn secondary" onClick={() => saveFlow()} disabled={saving}>{saving ? 'Guardando…' : 'Guardar'}</button>}{canManage && <button type="button" className="btn" onClick={publishFlow} disabled={saving}>{flow.published ? <><Glyph c="✓" size={14} /> Publicado</> : 'Publicar flujo'}</button>}</div>} />
       {error && <div className="alert error">{error}</div>}
       {notice && <div className="alert success">{notice}</div>}
 
       <div className="bot-flow-topbar"><div className="bot-flow-title"><span className="bot-flow-logo">N</span><div><input value={flow.name} onChange={(event) => updateFlow({ name: event.target.value })} disabled={!canManage} aria-label="Nombre del flujo" /><small>{metrics.nodes} nodos · {metrics.connections} conexiones · guardado por organización</small></div></div><div className="bot-flow-tabs" role="tablist">{([['flow', '⚯ Flujo'], ['settings', '⚙ Configuración'], ['stats', '▥ Estadísticas']] as [BuilderTab, string][]).map(([value, label]) => <button type="button" key={value} role="tab" aria-selected={tab === value} className={tab === value ? 'active' : ''} onClick={() => setTab(value)}><Glyph c={label.split(' ')[0]} size={16} /> {label.split(' ').slice(1).join(' ')}</button>)}</div></div>
+
+      {lines.length >= 1 && (() => {
+        const on = flow.enabledLineIds || [];
+        const modes = flow.lineModes || {};
+        const isOn = (id: string) => on.includes(id);
+        const modeOf = (id: string): 'personal' | 'business' =>
+          id === META_LINE_ID ? 'business' : modes[id] === 'personal' || modes[id] === 'business' ? modes[id] : (isOn(id) ? 'business' : 'personal');
+        const assistantOff = flow.assistantOffLineIds || [];
+        const assistantOn = (id: string) => !assistantOff.includes(id);
+        const toggleAssistant = (id: string) => {
+          if (!canManage) return;
+          updateFlow({ assistantOffLineIds: assistantOn(id) ? [...assistantOff, id] : assistantOff.filter((x) => x !== id) });
+        };
+        const setMode = (id: string, mode: 'personal' | 'business') => {
+          if (!canManage) return;
+          updateFlow({
+            lineModes: { ...modes, [id]: mode },
+            // Al pasar a personal, el número deja de atender clientes (se saca del encendido del flujo).
+            enabledLineIds: mode === 'personal' ? on.filter((x) => x !== id) : on
+          });
+        };
+        const toggleOn = (id: string) => {
+          if (!canManage) return;
+          updateFlow({
+            enabledLineIds: isOn(id) ? on.filter((x) => x !== id) : [...on, id],
+            ...(id === META_LINE_ID ? { lineModes: { ...modes, [id]: 'business' } } : {})
+          });
+        };
+        return (
+          <div className="bot-line-scope" role="group" aria-label="Uso de cada número">
+            <span className="bot-line-scope-label"><Glyph c="☏" size={14} /> Uso de cada número:</span>
+            <div className="bot-line-rows">
+              {lines.map((line) => {
+                const mode = modeOf(line.id);
+                const active = isOn(line.id);
+                const phone = formatLinePhone(line.phone);
+                return (
+                  <div className="bot-line-row" key={line.id}>
+                    <div className="bot-line-id">
+                      <strong>{line.name}{line.isDefault ? ' · principal' : ''}{line.isMeta ? ' · Meta' : ''}</strong>
+                      {phone && <small>{phone}</small>}
+                    </div>
+                    <div className="bot-line-modes" role="group" aria-label={`Uso de ${line.name}`}>
+                      {!line.isMeta && <button type="button" className={`bot-mode-btn ${mode === 'personal' ? 'active' : ''}`} onClick={() => setMode(line.id, 'personal')} disabled={!canManage} aria-pressed={mode === 'personal'}>👤 Personal</button>}
+                      <button type="button" className={`bot-mode-btn ${mode === 'business' ? 'active' : ''}`} onClick={() => setMode(line.id, 'business')} disabled={!canManage || line.isMeta} aria-pressed={mode === 'business'} title={line.isMeta ? 'El número de WhatsApp Oficial es siempre de negocio' : undefined}>💼 Negocio</button>
+                    </div>
+                    {mode === 'business' ? (
+                      <button type="button" className={`bot-line-chip ${active ? 'on' : 'off'}`} onClick={() => toggleOn(line.id)} aria-pressed={active} disabled={!canManage} title={active ? 'Bot encendido — tocá para apagar' : 'Bot apagado — tocá para encender'}>
+                        <span className={`bot-line-switch ${active ? 'on' : ''}`} aria-hidden="true"><i /></span>
+                        <strong className="bot-line-state">Bot {active ? 'ON' : 'OFF'}</strong>
+                      </button>
+                    ) : (
+                      <button type="button" className={`bot-line-chip ${assistantOn(line.id) ? 'on' : 'off'}`} onClick={() => toggleAssistant(line.id)} aria-pressed={assistantOn(line.id)} disabled={!canManage} title={assistantOn(line.id) ? 'Asistente de agenda encendido — tocá para apagar' : 'Asistente de agenda apagado — tocá para encender'}>
+                        <span className={`bot-line-switch ${assistantOn(line.id) ? 'on' : ''}`} aria-hidden="true"><i /></span>
+                        <strong className="bot-line-state">🗓️ Asistente {assistantOn(line.id) ? 'ON' : 'OFF'}</strong>
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+            <small className="bot-line-scope-hint">
+              <b>👤 Personal:</b> ese número es para vos — escribiéndote a tu propio WhatsApp agendás y gestionás (no atiende clientes); con <b>Asistente OFF</b> no responde, pero los recordatorios igual te llegan. · <b>💼 Negocio:</b> el bot atiende a tus clientes con el flujo (prendelo con <b>Bot ON</b>). · El número de <b>WhatsApp Oficial</b> (Meta) es siempre de negocio.
+              {!flow.published ? ' · El recorrido todavía no está publicado: acordate de Publicar.' : ''}
+            </small>
+          </div>
+        );
+      })()}
 
       {tab === 'flow' && <div className={`bot-builder-layout${leftMin ? ' left-min' : ''}${rightMin ? ' right-min' : ''}`}>
         {leftMin ? <aside className="bot-palette is-min" aria-label="Herramientas (minimizado)"><button type="button" className="bot-panel-toggle" onClick={() => { setLeftMin(false); writePref('niro_bot_left_min', false); }} title="Mostrar herramientas" aria-label="Mostrar herramientas"><Glyph c="»" size={14} /></button>{PALETTE_TYPES.map((type) => <button key={type} type="button" className="bot-rail-icon" style={{ color: NODE_DEFS[type].color }} draggable onDragStart={(event) => event.dataTransfer.setData('text/plain', `palette:${type}`)} onClick={() => addNode(type)} title={`Agregar: ${NODE_DEFS[type].label}`} aria-label={`Agregar ${NODE_DEFS[type].label}`}><Glyph c={NODE_DEFS[type].icon} size={16} /></button>)}</aside> : <aside className="bot-palette"><button type="button" className="bot-panel-toggle end" onClick={() => { setLeftMin(true); writePref('niro_bot_left_min', true); }} title="Minimizar herramientas" aria-label="Minimizar herramientas"><Glyph c="«" size={14} /></button><div className="bot-panel-kicker">NODOS</div><h3>Construí tu flujo</h3><p>Arrastrá un nodo al lienzo o agregalo con un clic.</p><button type="button" className="bot-palette-start" onClick={() => setSelectedNodeId(flow.nodes.find((node) => node.type === 'start')?.id || '')}><Glyph c="▶" size={13} /> <span>Inicio activo</span></button>{canManage && <button type="button" className="btn secondary small" style={{ width: '100%', margin: '0 0 12px', whiteSpace: 'nowrap', justifyContent: 'center' }} onClick={buildAreasFlow} title="Crea un menú con una opción numerada por cada departamento (1 Ventas, 2 Compras…)"><Glyph c="♙" size={14} /> Menú por áreas</button>}<div className="bot-palette-group"><small>MENSAJES</small>{PALETTE_TYPES.slice(0, 2).map((type) => <PaletteButton key={type} type={type} onAdd={() => addNode(type)} />)}</div><div className="bot-palette-group"><small>LÓGICA</small>{PALETTE_TYPES.slice(2, 5).map((type) => <PaletteButton key={type} type={type} onAdd={() => addNode(type)} />)}</div><div className="bot-palette-group"><small>ACCIONES</small>{PALETTE_TYPES.slice(5).map((type) => <PaletteButton key={type} type={type} onAdd={() => addNode(type)} />)}</div><div className="bot-flow-mini-map"><div className="bot-mini-map-title">Vista general</div><div className="bot-mini-map-dots">{flow.nodes.slice(0, 18).map((node) => <i key={node.id} style={{ background: NODE_DEFS[node.type].color }} />)}</div></div></aside>}
@@ -698,7 +784,7 @@ function NodeProperties({ node, flow, departments, users, onUpdate, onData, onCo
 }
 
 function BotSettings({ flow, aiStatus, canManage, onUpdate, onSave, saving }: { flow: BotFlow; aiStatus: AiStatus | null; canManage: boolean; onUpdate: (patch: Partial<BotFlow>) => void; onSave: () => void; saving: boolean }) {
-  return <section className="bot-settings-layout"><div className="bot-settings-main"><div className="bot-settings-card"><span className="bot-panel-kicker">CONFIGURACIÓN DEL FLUJO</span><h2>Controlá cuándo responde Niro</h2><p>El flujo publicado atiende conversaciones nuevas y aplica las acciones que definiste. Un agente humano siempre toma prioridad.</p><label className="bot-setting-toggle"><input type="checkbox" checked={flow.enabled} disabled={!canManage} onChange={(event) => onUpdate({ enabled: event.target.checked })} /><span><b>Flujo habilitado</b><small>Permite que este recorrido procese mensajes entrantes.</small></span></label><label className="bot-setting-toggle"><input type="checkbox" checked={flow.published} disabled={!canManage} onChange={(event) => onUpdate({ published: event.target.checked })} /><span><b>Versión publicada</b><small>Solo los cambios publicados se aplican en WhatsApp y el widget.</small></span></label></div><div className="bot-settings-card"><span className="bot-panel-kicker">INTELIGENCIA ARTIFICIAL</span><h2>Conectá Niro IA al flujo</h2><p>{aiStatus?.configured ? 'La API de Niro IA está configurada y lista para usar nodos de respuesta inteligente.' : 'La API de Niro IA todavía no está configurada en el servidor.'}</p><div className={`bot-integration-state ${aiStatus?.configured ? 'ready' : ''}`}><i />{aiStatus?.configured ? 'API disponible' : 'Falta configurar NIRO_AI_API_KEY'}<span>Se usa solo en los bloques “Asistente IA” del flujo</span></div></div><button type="button" className="btn" onClick={onSave} disabled={!canManage || saving}>{saving ? 'Guardando…' : 'Guardar configuración'}</button></div><aside className="bot-settings-aside"><div className="bot-settings-illustration"><Glyph c="✦" size={28} /><strong>Niro Flow</strong><small>Automatiza. Entiende. Deriva.</small></div><h3>Buenas prácticas</h3><ul><li>Usá palabras clave específicas y respuestas cortas.</li><li>Derivá a una persona cuando el cliente lo solicite.</li><li>Marcá la etapa CRM en cada camino importante.</li><li>Probá el flujo antes de publicarlo.</li></ul></aside></section>;
+  return <section className="bot-settings-layout"><div className="bot-settings-main"><div className="bot-settings-card"><span className="bot-panel-kicker">CONFIGURACIÓN DEL FLUJO</span><h2>Controlá cuándo responde Niro</h2><p>El recorrido publicado atiende conversaciones nuevas y aplica las acciones que definiste. Un agente humano siempre toma prioridad.</p><div className="bot-setting-note"><b>⌁ El bot se prende y apaga por número.</b><small>Arriba, en <b>“Bot por número”</b>, encendés o apagás el bot en cada WhatsApp por separado: podés tener unos con bot y otros atendidos solo por personas.</small></div><label className="bot-setting-toggle"><input type="checkbox" checked={flow.published} disabled={!canManage} onChange={(event) => onUpdate({ published: event.target.checked })} /><span><b>Versión publicada</b><small>El recorrido (los bloques) está vivo. Solo los cambios publicados se aplican en WhatsApp y el widget.</small></span></label></div><div className="bot-settings-card"><span className="bot-panel-kicker">INTELIGENCIA ARTIFICIAL</span><h2>Conectá Niro IA al flujo</h2><p>{aiStatus?.configured ? 'La API de Niro IA está configurada y lista para usar nodos de respuesta inteligente.' : 'La API de Niro IA todavía no está configurada en el servidor.'}</p><div className={`bot-integration-state ${aiStatus?.configured ? 'ready' : ''}`}><i />{aiStatus?.configured ? 'API disponible' : 'Falta configurar NIRO_AI_API_KEY'}<span>Se usa solo en los bloques “Asistente IA” del flujo</span></div></div><button type="button" className="btn" onClick={onSave} disabled={!canManage || saving}>{saving ? 'Guardando…' : 'Guardar configuración'}</button></div><aside className="bot-settings-aside"><div className="bot-settings-illustration"><Glyph c="✦" size={28} /><strong>Niro Flow</strong><small>Automatiza. Entiende. Deriva.</small></div><h3>Buenas prácticas</h3><ul><li>Usá palabras clave específicas y respuestas cortas.</li><li>Derivá a una persona cuando el cliente lo solicite.</li><li>Marcá la etapa CRM en cada camino importante.</li><li>Probá el flujo antes de publicarlo.</li></ul></aside></section>;
 }
 
 function BotStats({ flow, metrics }: { flow: BotFlow; metrics: { nodes: number; keywords: number; actions: number; ai: number; connections: number } }) {

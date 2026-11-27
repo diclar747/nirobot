@@ -194,9 +194,10 @@ const state = {
     targetSearch: "",
     mode: "now",
     spacing: 60,
-    // Ritmo moderado para publicar en grupos (goteo: cap por día + franja horaria, para que Facebook no limite).
-    paceMode: "equilibrado",
-    perDay: 15,
+    // Ritmo conservador por defecto para publicar en grupos (goteo: cap por día + franja horaria): es el que
+    // menos gatilla el bloqueo anti-spam de Facebook. El usuario puede subirlo desde el selector de ritmo.
+    paceMode: "conservador",
+    perDay: 8,
     fromHour: 8,
     toHour: 21,
     auto: storage.get("niro-schedule-auto", true),
@@ -686,7 +687,7 @@ function kindBreakdown(kinds) {
 
 function publicationRow(publication) {
   const target = publication.target || {};
-  const statusTag = publication.status === "published" ? '<span class="tag green">Publicada</span>' : publication.status === "pending_review" ? '<span class="tag orange">Pendiente de aprobación</span>' : '<span class="tag red">Falló</span>';
+  const statusTag = publication.status === "published" ? '<span class="tag green">Publicada</span>' : publication.status === "unconfirmed" ? '<span class="tag orange" title="Se apretó publicar pero Facebook no confirmó que saliera. Verificá en la red.">Sin confirmar</span>' : publication.status === "pending_review" ? '<span class="tag orange">Pendiente de aprobación</span>' : '<span class="tag red">Falló</span>';
   return `<div class="row">${targetAvatar(target)}<span class="grow"><span class="title">${esc(cleanGroupName(target.name || "Destino"))}</span><span class="sub">${esc(publication.text || "")}</span><span class="sub">${esc(originLabel(publication.origin))} · ${timeAgo(publication.createdAt)}${publication.error ? ` · ${esc(publication.error)}` : ""}</span></span>${statusTag}</div>`;
 }
 
@@ -1162,6 +1163,7 @@ function renderComposer() {
   const tabs = [["profile", "home", "Perfil"], ["story", "sparkles", "Historia"], ["groups", "users", "Grupos"], ["pages", "flag", "Páginas"], ["instagram", "image", "Instagram"], ["all", "rocket", "Todo"]];
   $("#view").innerHTML = `
     <div class="page-title"><div><span class="eyebrow">Publicar</span><h1>Crear publicación</h1><p>Publicá ahora en uno o varios destinos, o programá fechas y horarios. Siempre ves una vista previa antes de enviar.</p></div></div>
+    ${groupRateLimitBanner()}
     <div class="composer-grid">
       <section class="card composer">
         <div class="card-body">
@@ -1474,6 +1476,7 @@ function renderSchedule() {
   $("#view").innerHTML = `
     <div class="page-title"><div><span class="eyebrow">Cola de publicación</span><h1>Programación</h1><p>Calendario de todo lo programado. Tocá un día para agregar una publicación en esa fecha.</p></div>
       <div class="actions"><button class="btn primary" data-action="go-compose" data-mode="schedule">${icon("plus", "sm")} Nueva programación</button></div></div>
+    ${groupRateLimitBanner()}
     <section class="card card-pad" style="display:flex;gap:14px;align-items:center;flex-wrap:wrap">
       <span class="kpi-icon ${schedulerOn ? "bg-green" : "bg-orange"}">${icon("zap")}</span>
       <div style="flex:1;min-width:220px"><strong>${schedulerOn ? `Publicación automática activa · revisa cada ${status.scheduler.intervalSeconds}s` : "Publicación automática inactiva"}</strong><div style="color:var(--muted);font-size:13px">Solo las programaciones marcadas como automáticas se publican solas. Las manuales se preparan para que confirmes.${status.scheduler?.lastError ? ` Último error: ${esc(status.scheduler.lastError)}` : ""}</div></div>
@@ -1492,7 +1495,7 @@ function renderSchedule() {
 }
 
 // Vista del calendario: mes (resumen) o semana (cada destino con su estado). Se recuerda por navegador.
-const JOB_STATUS_LABEL = { queued: "Programado", running: "En proceso", published: "Publicado", pending_review: "Pendiente de aprobación", failed: "Fallido", cancelled: "Cancelado" };
+const JOB_STATUS_LABEL = { queued: "Programado", running: "En proceso", published: "Publicado", unconfirmed: "Sin confirmar", pending_review: "Pendiente de aprobación", failed: "Fallido", cancelled: "Cancelado" };
 function mondayOf(date) { const d = new Date(date); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d; }
 const calendar = { view: storage.get("niro-cal-view") === "week" ? "week" : "month", weekStart: mondayOf(new Date()) };
 function weekTitle() {
@@ -1550,6 +1553,7 @@ function scheduleCard(schedule) {
   const published = jobs.filter((job) => job.status === "published").length;
   const failed = jobs.filter((job) => job.status === "failed").length;
   const review = jobs.filter((job) => job.status === "pending_review").length;
+  const unconfirmed = jobs.filter((job) => job.status === "unconfirmed").length;
   const cancelled = jobs.filter((job) => job.status === "cancelled").length;
   const cancellable = jobs.some((job) => ["queued", "failed"].includes(job.status));
   const running = jobs.some((job) => job.status === "running");
@@ -1565,14 +1569,14 @@ function scheduleCard(schedule) {
           : schedule.mode === "bulk" ? '<span class="tag blue">Envío masivo</span>'
             : schedule.autoPublish ? '<span class="tag orange">Automática</span>' : '<span class="tag violet">Manual</span>';
   return `<article class="schedule-card">
-    <div class="top">${targetAvatar(targets[0] || { type: schedule.destination === "story" ? "story" : "profile" }, "")}<div class="grow"><strong>${esc(names || "Destino")}</strong><p>${esc(schedule.text || "")}</p><span class="time">${published}/${jobs.length} publicadas${review ? ` · ${review} esperando aprobación del admin` : ""}${failed ? ` · ${failed} con error` : ""}${cancelled ? ` · ${cancelled} cancelada(s)` : ""} · ${next ? `próxima ${when(next.runAt)}` : "sin pendientes"}</span></div>${statusTag}</div>
+    <div class="top">${targetAvatar(targets[0] || { type: schedule.destination === "story" ? "story" : "profile" }, "")}<div class="grow"><strong>${esc(names || "Destino")}</strong><p>${esc(schedule.text || "")}</p><span class="time">${published}/${jobs.length} publicadas${unconfirmed ? ` · ${unconfirmed} sin confirmar` : ""}${review ? ` · ${review} esperando aprobación del admin` : ""}${failed ? ` · ${failed} con error` : ""}${cancelled ? ` · ${cancelled} cancelada(s)` : ""} · ${next ? `próxima ${when(next.runAt)}` : "sin pendientes"}</span></div>${statusTag}</div>
     <div class="progress"><span class="ok" style="width:${(published / total) * 100}%"></span><span class="ko" style="width:${(failed / total) * 100}%"></span></div>
     ${next && !["paused", "cancelled", "completed"].includes(schedule.status) ? `<div class="sched-live">
       <span class="sched-countdown ${running ? "now" : ""}" data-next="${esc(next.runAt)}">${icon("clock", "sm")} <b>próxima en …</b></span>
       ${schedule.intervalMinutes ? `<span class="sched-pace">una cada ${schedule.intervalMinutes} min</span>` : schedule.perDay ? `<span class="sched-pace">hasta ${schedule.perDay}/día</span>` : ""}
       <span class="sched-count">${published}/${jobs.length} · ${Math.round((published / total) * 100)}%</span>
     </div>` : ""}
-    <details class="jobs-toggle"><summary>Ver ${jobs.length} publicación(es)</summary><div class="jobs">${jobs.map((job) => `<div class="job">${jobStatusIcon(job)}<span class="grow"><b>${esc(cleanGroupName(job.target?.name || ""))}</b> · ${esc((job.text || "").slice(0, 80))}${job.lastError ? `<br /><span class="err">${esc(job.lastError)}</span>` : ""}</span><span class="time">${job.status === "pending_review" ? "Pendiente de aprobación · " : job.status === "cancelled" ? "Cancelada · " : ""}${when(job.publishedAt || job.sentAt || job.cancelledAt || job.runAt)}</span>${job.status === "queued" ? `<button class="btn ghost xs" data-action="prepare-job" data-schedule="${esc(schedule.id)}" data-job="${esc(job.id)}">Preparar</button><button class="btn ghost xs" data-action="cancel-job" data-schedule="${esc(schedule.id)}" data-job="${esc(job.id)}" title="No publicar este destino">${icon("x", "xs")}</button>` : ""}</div>`).join("")}</div></details>
+    <details class="jobs-toggle"><summary>Ver ${jobs.length} publicación(es)</summary><div class="jobs">${jobs.map((job) => `<div class="job">${jobStatusIcon(job)}<span class="grow"><b>${esc(cleanGroupName(job.target?.name || ""))}</b> · ${esc((job.text || "").slice(0, 80))}${job.lastError ? `<br /><span class="err">${esc(job.lastError)}</span>` : ""}</span><span class="time">${job.status === "unconfirmed" ? "Sin confirmar · " : job.status === "pending_review" ? "Pendiente de aprobación · " : job.status === "cancelled" ? "Cancelada · " : ""}${when(job.publishedAt || job.sentAt || job.cancelledAt || job.runAt)}</span>${job.status === "queued" ? `<button class="btn ghost xs" data-action="prepare-job" data-schedule="${esc(schedule.id)}" data-job="${esc(job.id)}">Preparar</button><button class="btn ghost xs" data-action="cancel-job" data-schedule="${esc(schedule.id)}" data-job="${esc(job.id)}" title="No publicar este destino">${icon("x", "xs")}</button>` : ""}</div>`).join("")}</div></details>
     <div class="actions">
       ${next ? `<button class="btn soft sm" data-action="prepare-job" data-schedule="${esc(schedule.id)}" data-job="${esc(next.id)}">${icon("eye", "sm")} ${schedule.autoPublish ? "Revisar siguiente" : "Preparar siguiente"}</button><button class="btn ghost sm" data-action="run-schedule" data-schedule="${esc(schedule.id)}">${icon("rocket", "sm")} Publicar pendientes ahora</button>` : ""}
       ${schedule.autoPublish && schedule.status !== "completed" ? `<button class="btn ghost sm" data-action="toggle-schedule" data-schedule="${esc(schedule.id)}" data-next="${schedule.status === "paused" ? "queued" : "paused"}">${icon(schedule.status === "paused" ? "play" : "pause", "sm")} ${schedule.status === "paused" ? "Reanudar" : "Pausar"}</button>` : ""}
@@ -1584,9 +1588,48 @@ function scheduleCard(schedule) {
 }
 
 function jobStatusIcon(job) {
-  const map = { published: ["check", "var(--green)"], failed: ["alert", "var(--red)"], running: ["refresh", "var(--orange)"], queued: ["clock", "var(--violet)"], pending_review: ["eye", "var(--orange)"], cancelled: ["x", "var(--muted)"] };
+  if (job.rateLimited) return `<span style="color:var(--red)" title="Facebook frenó esto por protección anti-spam">${icon("alert", "sm")}</span>`;
+  const map = { published: ["check", "var(--green)"], unconfirmed: ["alert", "var(--orange)"], failed: ["alert", "var(--red)"], running: ["refresh", "var(--orange)"], queued: ["clock", "var(--violet)"], pending_review: ["eye", "var(--orange)"], cancelled: ["x", "var(--muted)"] };
   const [name, color] = map[job.status] || map.queued;
   return `<span style="color:${color}">${icon(name, "sm")}</span>`;
+}
+
+// Aviso visible cuando Facebook limitó la cuenta para publicar en grupos (anti-spam). Se muestra arriba de
+// Programación y del compositor para que el usuario entienda por qué "no publica" y no siga reintentando.
+function groupRateLimitBanner() {
+  return identityCheckBanner() + messengerWarningBanner() + groupRateLimitOnlyBanner();
+}
+
+// Facebook pidió confirmar la identidad ("Detectamos actividad inusual"): hasta que la persona lo haga en la app
+// del teléfono no sale nada. La programación afectada queda pausada para no insistir.
+function identityCheckBanner() {
+  if (!state.status?.identityCheck) return "";
+  return `<section class="card card-pad" style="display:flex;gap:12px;align-items:flex-start;border-left:4px solid var(--red);background:var(--red-soft,rgba(220,53,69,.08))">
+    <span class="kpi-icon bg-orange">${icon("alert")}</span>
+    <div style="flex:1;min-width:220px"><strong>Facebook pidió confirmar tu identidad para publicar</strong>
+      <div style="color:var(--muted);font-size:13px">Apareció "Detectamos actividad inusual" ${esc(when(state.status.identityCheck.at))}. Abrí la app de Facebook en tu teléfono y seguí las instrucciones. La programación afectada quedó <b>pausada</b>: reanudala en Programación cuando lo confirmes.</div></div>
+  </section>`;
+}
+
+function messengerWarningBanner() {
+  const info = state.status?.messengerWarning;
+  if (!info) return "";
+  return `<section class="card card-pad" style="display:flex;gap:12px;align-items:flex-start;border-left:4px solid var(--orange,#f59e0b)">
+    <span class="kpi-icon bg-orange">${icon("alert")}</span>
+    <div style="flex:1;min-width:220px"><strong>Messenger no mostró ningún chat</strong>
+      <div style="color:var(--muted);font-size:13px">En la última lectura (${esc(when(info.at))}) Messenger abrió vacío. Abrí la ventana remota de Facebook, entrá a Messenger y comprobá que la sesión esté activa; después volvé a sincronizar.</div></div>
+  </section>`;
+}
+
+function groupRateLimitOnlyBanner() {
+  const info = state.status?.groupRateLimit;
+  if (!info) return "";
+  const retry = info.retryAt ? ` Los pendientes se reintentan solos ${when(info.retryAt)}.` : "";
+  return `<section class="card card-pad" style="display:flex;gap:12px;align-items:flex-start;border-left:4px solid var(--red);background:var(--red-soft,rgba(220,53,69,.08))">
+    <span class="kpi-icon bg-orange">${icon("alert")}</span>
+    <div style="flex:1;min-width:220px"><strong>Facebook limitó temporalmente tu cuenta para publicar en grupos</strong>
+      <div style="color:var(--muted);font-size:13px">Es la protección anti-spam de Facebook (no una falla de Niro), por publicar en muchos grupos seguidos.${retry} Para que el límite se levante: bajá el ritmo a <b>Conservador</b> y no fuerces publicaciones a grupos por unas horas.</div></div>
+  </section>`;
 }
 
 /* ------------------------------------------------------------------ Publicaciones */
@@ -1982,6 +2025,18 @@ const actions = {
     await request(`/api/publications/${encodeURIComponent(el.dataset.id)}/status`, { method: "POST", body: JSON.stringify({ status: "published" }) });
     await refresh({ soft: false });
     toast("Marcada como publicada.");
+  }),
+  "recheck-groups": (el) => run(el, null, async () => {
+    const result = await request("/api/publications/recheck-groups", { method: "POST", body: JSON.stringify({ days: 7 }) });
+    if (!result.total) return toast("No hay publicaciones en grupos de los últimos 7 días para revisar.");
+    state.status = { ...(state.status || {}), groupRecheck: { running: true, done: 0, total: result.total } };
+    renderView();
+    toast(`Revisando ${result.total} publicaciones en grupos en Facebook. Tarda unos segundos por grupo; podés seguir usando el panel.`, { timeout: 9000 });
+  }),
+  "mark-failed": (el) => run(el, null, async () => {
+    await request(`/api/publications/${encodeURIComponent(el.dataset.id)}/status`, { method: "POST", body: JSON.stringify({ status: "failed" }) });
+    await refresh({ soft: false });
+    toast("Marcada como fallida.");
   }),
   "ig-format": (el) => { state.composer.instagram.format = el.dataset.format; renderView(); },
   "go-accounts": () => navigate("#/datos"),
@@ -3064,14 +3119,14 @@ function renderPublications() {
         <label class="field">Hasta<input type="date" data-pub-filter="to" value="${esc(f.to)}" /></label>
         <label class="field">Destino<select data-pub-filter="type">${selectOptions(Object.entries(DESTINATION_LABELS), f.type, "Todos")}</select></label>
         <label class="field">Cuenta<select data-pub-filter="account">${selectOptions(accounts, f.account, "Todas")}</select></label>
-        <label class="field">Estado<select data-pub-filter="status">${selectOptions([["published", "Publicada"], ["pending_review", "Pendiente de aprobación"], ["failed", "Falló"]], f.status, "Todos")}</select></label>
+        <label class="field">Estado<select data-pub-filter="status">${selectOptions([["published", "Publicada"], ["unconfirmed", "Sin confirmar"], ["pending_review", "Pendiente de aprobación"], ["failed", "Falló"]], f.status, "Todos")}</select></label>
         <label class="field">Origen<select data-pub-filter="origin">${selectOptions([["manual", "Manual"], ["schedule", "Programada"], ["scheduler", "Automática"], ["bulk", "Envío masivo"]], f.origin, "Todos")}</select></label>
         <button class="btn ghost sm" data-action="clear-filters" data-kind="pub">Limpiar filtros</button>
       </section>
       <section class="card">
-        <div class="card-head"><h3>Historial <span class="sub">${list.length} de ${state.publications.length}</span></h3><div class="actions"><a class="btn ghost sm" href="${BASE}/api/export?kind=publications&format=csv" download>${icon("download", "sm")} CSV</a><a class="btn ghost sm" href="${BASE}/api/export?kind=publications&format=json" download>JSON</a></div></div>
+        <div class="card-head"><h3>Historial <span class="sub">${list.length} de ${state.publications.length}</span></h3><div class="actions">${(() => { const r = state.status?.groupRecheck; return r?.running ? `<span class="btn ghost sm" aria-busy="true" data-recheck-label>Revisando ${r.done || 0}/${r.total || 0}…</span>` : `<button class="btn ghost sm" data-action="recheck-groups" title="Mira en Facebook si tus publicaciones en grupos (últimos 7 días) ya se publicaron o siguen esperando la aprobación de un admin">${icon("refresh", "sm")} Revisar grupos</button>`; })()}<a class="btn ghost sm" href="${BASE}/api/export?kind=publications&format=csv" download>${icon("download", "sm")} CSV</a><a class="btn ghost sm" href="${BASE}/api/export?kind=publications&format=json" download>JSON</a></div></div>
         <div class="card-body" data-pager-top="pubs">${bulkBar("pub", list, state.pubSelected)}
-        ${list.length ? `<div class="table-wrap"><table class="data"><thead><tr><th></th><th>Destino</th><th>Texto</th><th>Origen</th><th>Estado</th><th>Fecha</th><th></th></tr></thead><tbody>${paged.items.map((publication) => `<tr class="${state.pubSelected.has(publication.id) ? "row-selected" : ""}"><td><input type="checkbox" data-select-item="pub" data-id="${esc(publication.id)}" ${state.pubSelected.has(publication.id) ? "checked" : ""} aria-label="Seleccionar" /></td><td><div style="display:flex;gap:8px;align-items:center">${targetAvatar(publication.target, "xs")}<span><b>${esc(cleanGroupName(publication.target?.name || ""))}</b><br /><small class="sub">${esc(DESTINATION_LABELS[publication.target?.type] || "")}</small></span></div></td><td class="text"><span class="clamp">${esc(publication.text)}</span>${publication.error ? `<span style="color:var(--red);font-size:12px">${esc(String(publication.error).split(/\n\s*Call log:/)[0].replace(/\u001b\[[0-9;]*m/g, "").slice(0, 300))}</span>` : ""}</td><td>${esc(originLabel(publication.origin))}</td><td>${publication.status === "published" ? '<span class="tag green">Publicada</span>' : `${publication.status === "pending_review" ? '<span class="tag orange" title="El grupo revisa las publicaciones: se ve cuando un admin la aprueba">Pendiente de aprobación</span>' : '<span class="tag red">Falló</span>'} <button class="link-btn" data-action="mark-published" data-id="${esc(publication.id)}" title="Usalo si verificaste que sí se publicó">Marcar publicada</button>`}</td><td class="time">${when(publication.createdAt)}</td><td><div class="pub-actions">${publicationLinkButtons(publication)}<button class="round-btn danger-btn" data-action="delete-one" data-kind="pub" data-id="${esc(publication.id)}" title="Eliminar del historial" aria-label="Eliminar">${icon("trash", "sm")}</button></div></td></tr>`).join("")}</tbody></table></div>${pagerHtml(paged, "publicaciones")}` : emptyState("send", state.publications.length ? "Sin resultados con estos filtros" : "Todavía no hay publicaciones registradas", state.publications.length ? "Cambiá o limpiá los filtros." : "Cada publicación que hagas desde Niro queda registrada acá.")}</div>
+        ${list.length ? `<div class="table-wrap"><table class="data"><thead><tr><th></th><th>Destino</th><th>Texto</th><th>Origen</th><th>Estado</th><th>Fecha</th><th></th></tr></thead><tbody>${paged.items.map((publication) => `<tr class="${state.pubSelected.has(publication.id) ? "row-selected" : ""}"><td><input type="checkbox" data-select-item="pub" data-id="${esc(publication.id)}" ${state.pubSelected.has(publication.id) ? "checked" : ""} aria-label="Seleccionar" /></td><td><div style="display:flex;gap:8px;align-items:center">${targetAvatar(publication.target, "xs")}<span><b>${esc(cleanGroupName(publication.target?.name || ""))}</b><br /><small class="sub">${esc(DESTINATION_LABELS[publication.target?.type] || "")}</small></span></div></td><td class="text"><span class="clamp">${esc(publication.text)}</span>${publication.error ? `<span style="color:var(--red);font-size:12px">${esc(String(publication.error).split(/\n\s*Call log:/)[0].replace(/\u001b\[[0-9;]*m/g, "").slice(0, 300))}</span>` : ""}</td><td>${esc(originLabel(publication.origin))}</td><td>${publication.status === "published" ? '<span class="tag green">Publicada</span>' : publication.status === "unconfirmed" ? `<span class="tag orange" title="Se apretó publicar pero Facebook no confirmó que la publicación saliera. Verificá en la red.">Sin confirmar</span> <button class="link-btn" data-action="mark-published" data-id="${esc(publication.id)}" title="Si verificaste que sí salió">Sí salió</button> <button class="link-btn" data-action="mark-failed" data-id="${esc(publication.id)}" title="Si verificaste que no salió">No salió</button>` : `${publication.status === "pending_review" ? '<span class="tag orange" title="El grupo revisa las publicaciones: se ve cuando un admin la aprueba">Pendiente de aprobación</span>' : '<span class="tag red">Falló</span>'} <button class="link-btn" data-action="mark-published" data-id="${esc(publication.id)}" title="Usalo si verificaste que sí se publicó">Marcar publicada</button>`}</td><td class="time">${when(publication.createdAt)}</td><td><div class="pub-actions">${publicationLinkButtons(publication)}<button class="round-btn danger-btn" data-action="delete-one" data-kind="pub" data-id="${esc(publication.id)}" title="Eliminar del historial" aria-label="Eliminar">${icon("trash", "sm")}</button></div></td></tr>`).join("")}</tbody></table></div>${pagerHtml(paged, "publicaciones")}` : emptyState("send", state.publications.length ? "Sin resultados con estos filtros" : "Todavía no hay publicaciones registradas", state.publications.length ? "Cambiá o limpiá los filtros." : "Cada publicación que hagas desde Niro queda registrada acá.")}</div>
       </section>`;
   } else {
     const f = state.postFilter;
@@ -3221,12 +3276,27 @@ function connectStream() {
       const data = JSON.parse(message.data);
       if (data.finished) toast("Terminó la publicación de los pendientes.", { title: "Programación" });
       else if (data.status === "published") toast("Una publicación programada se envió.", { title: "Programación" });
+      else if (data.status === "unconfirmed") toast("Una publicación salió pero Facebook no la confirmó. Revisala en Publicaciones (quedó «Sin confirmar»).", { error: true });
       else if (data.status === "failed") toast("Una publicación programada falló. Revisala en Programación.", { error: true });
     } catch { /* mensaje inválido */ }
     scheduleRefresh(600, ["status", "schedules", "publications", "dashboard"]);
   });
   stream.addEventListener("publication", () => scheduleRefresh(800, ["status", "publications", "schedules", "dashboard"]));
   stream.addEventListener("posts", () => scheduleRefresh(1500, ["status", "posts"]));
+  stream.addEventListener("group-recheck", (message) => {
+    try {
+      const data = JSON.parse(message.data);
+      state.status = { ...(state.status || {}), groupRecheck: data };
+      if (!data.running && data.finishedAt && data.summary) {
+        const s = data.summary;
+        toast(`Revisadas ${data.done}: ${s.published} publicadas, ${s.pending} pendientes de aprobación${s.unknown ? `, ${s.unknown} sin encontrar` : ""}. ${data.changed ? `Se corrigieron ${data.changed}.` : "Sin cambios."}`, { title: "Publicaciones en grupos", timeout: 10000 });
+        scheduleRefresh(300, ["status", "publications", "schedules", "dashboard"]);
+      } else if (location.hash.startsWith("#/publicaciones")) {
+        const label = document.querySelector("[data-recheck-label]");
+        if (label) label.textContent = `Revisando ${data.done}/${data.total}…`;
+      }
+    } catch { /* mensaje inválido */ }
+  });
   // Una revisión de avisos (cada minuto) solo toca avisos y chats; una sincronización completa, todo.
   stream.addEventListener("sync", (message) => {
     let kind = null;

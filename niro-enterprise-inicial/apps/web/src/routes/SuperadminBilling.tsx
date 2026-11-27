@@ -118,6 +118,9 @@ export function SuperadminBilling() {
   const [entering, setEntering] = useState<string | null>(null);
   const [detail, setDetail] = useState<{ customer: Customer; data: Detail } | null>(null);
   const [savingServices, setSavingServices] = useState(false);
+  // Selección de servicios ANTES de guardar (se confirma con el botón "Guardar cambios").
+  const [pendingServiceMode, setPendingServiceMode] = useState<ServiceMode | null>(null);
+  const [servicesMsg, setServicesMsg] = useState<string | null>(null);
   const [savingAffiliate, setSavingAffiliate] = useState(false);
   const [plans, setPlans] = useState<{ id: string; name: string; maxAgents: number }[]>([]);
   const [grantPlan, setGrantPlan] = useState('');
@@ -149,13 +152,22 @@ export function SuperadminBilling() {
     } catch (err) { setError(err instanceof ApiError ? err.message : 'No se pudo aplicar la acción'); }
   }
   async function saveServices(customer: Customer, mode: ServiceMode) {
-    if (mode === modeOf(customer.services)) return;
+    if (mode === modeOf(customer.services)) { setServicesMsg(null); return; }
     setSavingServices(true);
     setError(null);
+    setServicesMsg(null);
     try {
-      await apiPatch(`/api/superadmin/organizations/${customer.id}`, { whatsappEnabled: mode !== 'facebook', facebookEnabled: mode !== 'whatsapp' });
-      const services = { whatsapp: mode !== 'facebook', facebook: mode !== 'whatsapp' };
+      // El back responde la organización actualizada con sus servicios: lo usamos como fuente de
+      // verdad (nada de estado optimista que pueda quedar desfasado del que quedó en la base).
+      const res = await apiPatch<{ organization: { services?: Customer['services'] } }>(
+        `/api/superadmin/organizations/${customer.id}`,
+        { whatsappEnabled: mode !== 'facebook', facebookEnabled: mode !== 'whatsapp' }
+      );
+      const services = res.organization?.services || { whatsapp: mode !== 'facebook', facebook: mode !== 'whatsapp' };
       setDetail((cur) => (cur && cur.customer.id === customer.id ? { ...cur, customer: { ...cur.customer, services } } : cur));
+      setPendingServiceMode(modeOf(services));
+      const label = SERVICE_OPTIONS.find((o) => o.mode === modeOf(services))?.label || '';
+      setServicesMsg(`✓ Guardado: ${label}`);
       await load();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'No se pudieron cambiar los servicios');
@@ -199,6 +211,8 @@ export function SuperadminBilling() {
   async function openDetail(customer: Customer) {
     const d = await apiGet<Detail>(`/api/superadmin/billing/organizations/${customer.id}/users`);
     setDetail({ customer, data: d });
+    setPendingServiceMode(modeOf(customer.services));
+    setServicesMsg(null);
   }
 
   // Soporte: abre el sistema como el cliente (sesión prestada de 2 h, auditada). Se vuelve con "Volver al panel".
@@ -281,18 +295,38 @@ export function SuperadminBilling() {
             <p className="sa-detail-summary">{[clientIdentity(detail.customer).unnamed ? 'Sin nombre de empresa' : clientIdentity(detail.customer).phone, clientIdentity(detail.customer).email, STATE_LABEL[detail.customer.state].label, detail.customer.plan ? detail.customer.plan.name : null].filter(Boolean).join(' · ')}</p>
             <div className="sa-services">
               <h4 style={{ margin: '0 0 6px' }}>Servicios del cliente</h4>
-              <div className="sa-services-options" role="radiogroup" aria-label="Servicios del cliente">
-                {SERVICE_OPTIONS.map((opt) => {
-                  const selected = modeOf(detail.customer.services) === opt.mode;
-                  return (
-                    <label key={opt.mode} className={`sa-service-option ${selected ? 'selected' : ''}`}>
-                      <input type="radio" name="org-services" checked={selected} disabled={savingServices} onChange={() => saveServices(detail.customer, opt.mode)} />
-                      <span><b>{opt.label}</b><small>{opt.hint}</small></span>
-                    </label>
-                  );
-                })}
-              </div>
-              <small style={{ color: 'var(--text-muted)' }}>Se aplica al instante. Todos los usuarios del cliente siguen entrando con el QR de WhatsApp.</small>
+              {(() => {
+                const currentMode = modeOf(detail.customer.services);
+                const chosen = pendingServiceMode ?? currentMode;
+                const dirty = chosen !== currentMode;
+                return (
+                  <>
+                    <div className="sa-services-options" role="radiogroup" aria-label="Servicios del cliente">
+                      {SERVICE_OPTIONS.map((opt) => {
+                        const selected = chosen === opt.mode;
+                        return (
+                          <label key={opt.mode} className={`sa-service-option ${selected ? 'selected' : ''}`}>
+                            <input type="radio" name="org-services" checked={selected} disabled={savingServices}
+                              onChange={() => { setPendingServiceMode(opt.mode); setServicesMsg(null); }} />
+                            <span><b>{opt.label}</b><small>{opt.hint}</small></span>
+                          </label>
+                        );
+                      })}
+                    </div>
+                    <div className="sa-services-save">
+                      <button type="button" className="btn primary small" disabled={!dirty || savingServices}
+                        onClick={() => saveServices(detail.customer, chosen)}>
+                        {savingServices ? 'Guardando…' : 'Guardar cambios'}
+                      </button>
+                      {dirty && !savingServices && (
+                        <button type="button" className="btn secondary small" onClick={() => { setPendingServiceMode(currentMode); setServicesMsg(null); }}>Deshacer</button>
+                      )}
+                      {servicesMsg && <span className="sa-services-ok">{servicesMsg}</span>}
+                    </div>
+                    <small style={{ color: 'var(--text-muted)' }}>Elegí los servicios y tocá «Guardar cambios». Se aplica al instante. Todos los usuarios del cliente siguen entrando con el QR de WhatsApp.</small>
+                  </>
+                );
+              })()}
             </div>
             <div className="aff-admin-toggle">
               <span><b>Programa de socios (revendedor)</b><small>{detail.customer.affiliate?.enabled ? `Socio aprobado · código ${detail.customer.affiliate.code || ''}. Apagalo para suspenderlo (pierde el panel y deja de generar comisiones).` : detail.customer.affiliate?.requested ? 'Envió su solicitud: revisala y aprobala en «Socios» → Solicitudes de socios.' : 'No es socio. Se habilita aprobando su solicitud en «Socios»; este interruptor solo suspende o reactiva a un socio ya aprobado.'}</small></span>

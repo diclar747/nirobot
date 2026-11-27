@@ -33,6 +33,14 @@ const botFlowSchema = z.object({
   name: z.string().min(1).max(120),
   enabled: z.boolean().default(false),
   published: z.boolean().default(false),
+  // Números (WhatsappLine.id) en los que el bot está ENCENDIDO (independiente por número). Lista vacía = apagado en todos.
+  enabledLineIds: z.array(z.string().min(1).max(60)).max(50).optional(),
+  // Legacy: se conserva para migrar flujos viejos; ya no se usa para decidir dónde responde.
+  lineIds: z.array(z.string().min(1).max(60)).max(50).optional(),
+  // Uso de cada número: { [WhatsappLine.id]: 'personal' | 'business' }.
+  lineModes: z.record(z.string().min(1).max(60), z.enum(['personal', 'business'])).optional(),
+  // Números de uso personal con el asistente (agenda/gestión por el chat contigo mismo) APAGADO.
+  assistantOffLineIds: z.array(z.string().min(1).max(60)).max(50).optional(),
   nodes: z.array(botNodeSchema).max(80),
   edges: z.array(botEdgeSchema).max(160)
 });

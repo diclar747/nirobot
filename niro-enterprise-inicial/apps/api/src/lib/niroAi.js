@@ -167,9 +167,41 @@ async function createAgent({ name, systemPrompt, description, category }) {
   return payload.agent || payload;
 }
 
+// El gateway de agentes espera { message, conversationId? } (un solo mensaje de texto) y guarda el
+// historial del lado del servidor por conversationId. El frontend nos manda el array completo de la
+// charla, así que acá tomamos el último mensaje del usuario y reenviamos el conversationId para
+// mantener el contexto entre turnos sin duplicar el historial.
+// Si el gateway no devolvió conversationId en el turno anterior, no tiene el historial: en ese caso se le
+// mandan los turnos previos dentro del mensaje (recortados) para que el agente no pierda el contexto.
+const HISTORY_MAX_TURNS = 12;
+const HISTORY_MAX_CHARS = 6000;
+function withHistory(list, lastIndex) {
+  const prior = list.slice(0, lastIndex)
+    .filter((m) => m && (m.role === 'user' || m.role === 'assistant') && typeof m.content === 'string' && m.content.trim())
+    .slice(-HISTORY_MAX_TURNS);
+  const current = list[lastIndex].content;
+  if (!prior.length) return current;
+  const lines = [];
+  let used = 0;
+  for (const m of [...prior].reverse()) {
+    const line = `${m.role === 'user' ? 'Usuario' : 'Asistente'}: ${m.content.trim()}`;
+    if (used + line.length > HISTORY_MAX_CHARS) break;
+    lines.unshift(line);
+    used += line.length;
+  }
+  if (!lines.length) return current;
+  return `Conversación hasta ahora:\n${lines.join('\n')}\n\nMensaje actual del usuario:\n${current}`;
+}
+
 async function chatWithAgent(agentId, messages, options = {}) {
+  const list = Array.isArray(messages) ? messages : [];
+  let lastIndex = -1;
+  for (let i = list.length - 1; i >= 0; i -= 1) {
+    if (list[i] && list[i].role === 'user' && typeof list[i].content === 'string') { lastIndex = i; break; }
+  }
+  const message = lastIndex < 0 ? '' : (options.conversationId ? list[lastIndex].content : withHistory(list, lastIndex));
   const payload = await request(`/api/v1/agents/${encodeURIComponent(agentId)}/chat`, {
-    json: { messages },
+    json: { message, conversationId: options.conversationId || undefined },
     timeout: options.timeout
   });
   const choice = Array.isArray(payload.choices) ? payload.choices[0] : null;
@@ -178,7 +210,7 @@ async function chatWithAgent(agentId, messages, options = {}) {
     (typeof payload.reply === 'string' && payload.reply) ||
     (typeof payload.content === 'string' && payload.content) ||
     '';
-  return { content: content.trim(), cost: payload.cost ?? null, raw: payload };
+  return { content: content.trim(), cost: payload.cost ?? null, conversationId: payload.conversationId || null, raw: payload };
 }
 
 /**

@@ -380,6 +380,7 @@ svg.i.xs { width: 14px; height: 14px; }
 .day .ev.published { background: var(--green-soft); color: var(--green); }
 .day .ev.failed { background: var(--red-soft); color: var(--red); }
 .day .ev.pending_review { background: var(--orange-soft, #fff1e0); color: var(--orange, #c26a00); }
+.day .ev.unconfirmed { background: var(--orange-soft, #fff1e0); color: var(--orange, #c26a00); }
 .day .ev.cancelled { background: transparent; color: var(--muted); text-decoration: line-through; }
 
 /* Vista semanal y leyenda de estados del calendario */
@@ -399,6 +400,7 @@ svg.i.xs { width: 14px; height: 14px; }
 .ev.week-ev.published, .cal-legend .ev.published { background: var(--green-soft); color: var(--green); }
 .ev.week-ev.failed, .cal-legend .ev.failed { background: var(--red-soft); color: var(--red); }
 .ev.week-ev.pending_review, .cal-legend .ev.pending_review { background: var(--orange-soft, #fff1e0); color: var(--orange, #c26a00); }
+.ev.week-ev.unconfirmed, .cal-legend .ev.unconfirmed { background: var(--orange-soft, #fff1e0); color: var(--orange, #c26a00); }
 .ev.week-ev.running, .cal-legend .ev.running { background: var(--orange-soft, #fff1e0); color: var(--orange, #c26a00); }
 .ev.week-ev.cancelled, .cal-legend .ev.cancelled { background: transparent; color: var(--muted); text-decoration: line-through; border: 1px dashed var(--line-2); }
 @media (max-width: 900px) { .week { grid-template-columns: 1fr; } .week-day { min-height: 0; } }

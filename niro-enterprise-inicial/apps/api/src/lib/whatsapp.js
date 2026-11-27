@@ -1714,6 +1714,40 @@ async function handleInboundMessage(organizationId, sock, waMessage, { historica
     }).catch(() => {});
   }
 
+  // Chat-contigo-mismo: si el dueño se escribe a su PROPIO número, corre el asistente personal
+  // (agenda / finanzas) en vez del flujo normal, que descarta los mensajes propios. Las respuestas
+  // del asistente vuelven como fromMe; el guard de echo evita re-procesarlas (anti-loop).
+  if (!historical && fromMe && phone) {
+    const personalAssistant = require('./personalAssistant');
+    const selfPhone = phoneFromJid(sock.user && sock.user.id);
+    if (selfPhone && phone === selfPhone && !personalAssistant.isEcho(waMessage.key.id)) {
+      // Solo en números de "uso personal" corre el asistente de agenda/gestión. En "uso negocio" el self-chat
+      // no hace nada (el flujo del bot es para los clientes).
+      // Tiene que estar marcado "uso personal" a propósito (antes bastaba con no tener el bot prendido y cada mensaje
+      // que el dueño se mandaba a sí mismo, en cualquier empresa, gastaba IA). Y con el plan vencido no corre.
+      const settingsRow = await prisma.organizationSettings.findUnique({ where: { organizationId }, select: { botFlow: true } }).catch(() => null);
+      const modes = settingsRow && settingsRow.botFlow && typeof settingsRow.botFlow.lineModes === 'object' ? settingsRow.botFlow.lineModes || {} : {};
+      const lineKey = String(lineId || organizationId);
+      const explicitPersonal = modes[lineKey] === 'personal';
+      // El asistente se puede apagar en un número personal sin pasarlo a negocio (los recordatorios igual llegan).
+      const offIds = settingsRow && settingsRow.botFlow && Array.isArray(settingsRow.botFlow.assistantOffLineIds) ? settingsRow.botFlow.assistantOffLineIds : [];
+      const assistantOff = offIds.map(String).includes(lineKey);
+      if (explicitPersonal && !assistantOff && !(await require('./billing').isBlocked(organizationId).catch(() => false))) {
+        await personalAssistant.handleSelfMessage({
+          organizationId,
+          conversation: updated,
+          phone,
+          sessionKey,
+          message,
+          mediaKind: media ? media.kind : null,
+          mediaBuffer: mediaBuffer || null,
+          mediaMime: media ? media.mimeType : null
+        }).catch((err) => console.error('[personalAssistant] error', err.message || err));
+        return;
+      }
+    }
+  }
+
   // Si el cliente contestó la encuesta de una llamada, ya se le respondió: el bot/IA no debe volver a contestarle.
   if (historical || fromMe || surveyHandled) return;
   // Plan vencido: el mensaje queda guardado, pero el bot y la IA dejan de responder.
@@ -1815,6 +1849,58 @@ async function sendText(organizationId, phone, content, options) {
   const sendOpts = buildQuoteOptions(jid, options);
   const sent = await entry.sock.sendMessage(jid, { text: content }, sendOpts);
   return sent && sent.key ? sent.key.id : null;
+}
+
+// --- Recordatorios (Agenda / Movimientos) al chat contigo mismo ---
+// Antes siempre salían por la línea por defecto, aunque el número personal fuera otra línea. Ahora:
+// 1) la línea conectada cuyo número es el guardado en el aviso; 2) si ese número ya no es de ninguna línea
+// (se volvió a vincular otro), la línea marcada "uso personal"; 3) la línea por defecto. Nunca se reenvía a
+// otro número que siga siendo de una línea de la empresa (p. ej. la de ventas) para no mostrar datos personales.
+async function selfChatCandidates(organizationId) {
+  let lines = [];
+  try {
+    lines = await prisma.whatsappLine.findMany({ where: { organizationId }, select: { id: true, sessionKey: true, phone: true, isDefault: true }, orderBy: { position: 'asc' } });
+  } catch { /* sin tabla de líneas: solo la por defecto */ }
+  if (!lines.some((l) => l.sessionKey === organizationId)) lines.unshift({ id: organizationId, sessionKey: organizationId, phone: null, isDefault: true });
+  let modes = {};
+  try {
+    const row = await prisma.organizationSettings.findUnique({ where: { organizationId }, select: { botFlow: true } });
+    if (row && row.botFlow && row.botFlow.lineModes && typeof row.botFlow.lineModes === 'object') modes = row.botFlow.lineModes;
+  } catch { /* sin modos: se usa la por defecto */ }
+  return lines.map((line) => {
+    const entry = sessions.get(line.sessionKey);
+    const live = entry && entry.status === 'connected' && entry.sock && entry.sock.user ? phoneFromJid(entry.sock.user.id) : null;
+    const ctx = sessionContexts.get(line.sessionKey);
+    const lineId = (ctx && ctx.lineId) || line.id;
+    const mode = modes[String(lineId)] || modes[String(line.id)] || modes[String(line.sessionKey)] || null;
+    return { sessionKey: line.sessionKey, phone: live || line.phone || null, connected: !!live, isDefault: line.isDefault || line.sessionKey === organizationId, personal: mode === 'personal' };
+  });
+}
+
+function pickSelfChatLine(candidates, preferredPhone) {
+  const wanted = String(preferredPhone || '').replace(/\D/g, '');
+  if (wanted) {
+    const owner = candidates.find((c) => c.phone === wanted);
+    if (owner) return owner; // ese número sigue siendo de una línea: va por ahí (o se espera a que se conecte)
+  }
+  return candidates.find((c) => c.personal) || candidates.find((c) => c.isDefault) || null;
+}
+
+// Número al que se mandarán los avisos de esta empresa (para guardar en el recordatorio al crearlo).
+async function getReminderPhone(organizationId) {
+  const line = pickSelfChatLine(await selfChatCandidates(organizationId), null);
+  return line && line.phone ? line.phone : null;
+}
+
+// Manda un recordatorio al chat contigo mismo. Lanza si la línea elegida no está conectada o tarda demasiado.
+async function sendSelfReminder(organizationId, preferredPhone, text) {
+  const line = pickSelfChatLine(await selfChatCandidates(organizationId), preferredPhone);
+  if (!line) throw new Error('No hay ninguna línea de WhatsApp para los avisos');
+  if (!line.connected || !line.phone) throw new Error('La línea de WhatsApp de los avisos no está conectada');
+  const id = await withTimeout(sendText(line.sessionKey, line.phone, text), 30000, 'mandar el recordatorio');
+  // El aviso vuelve como mensaje propio al chat contigo mismo: se marca para que el asistente no lo lea como un pedido.
+  try { require('./personalAssistant').markSent(id); } catch { /* sin asistente */ }
+  return { id, phone: line.phone, sessionKey: line.sessionKey };
 }
 
 // Publishing a WhatsApp "estado" (story) goes to status@broadcast with an explicit audience.
@@ -1976,6 +2062,11 @@ module.exports = {
   isRecentMessage,
   getSessionReference: (organizationId) => sessionDir(organizationId),
   sendText: sendText,
+  sendSelfReminder,
+  getReminderPhone,
+  _pickSelfChatLine: pickSelfChatLine,
+  // Número propio conectado de una sesión (self-chat). null si no está conectada.
+  getOwnPhone: (sessionKey) => { const entry = sessions.get(sessionKey); return entry && entry.sock && entry.sock.user ? phoneFromJid(entry.sock.user.id) : (entry ? entry.phone || null : null); },
   sendMedia: sendMedia,
   sendStatusBroadcast: sendStatusBroadcast,
   deleteStatusBroadcast: deleteStatusBroadcast,

@@ -36,3 +36,19 @@ test('media validates MIME and size', () => {
   expect(() => validateMedia({ buffer: Buffer.alloc(6 * 1024 * 1024), mimeType: 'image/jpeg' })).toThrow('5 MB');
   expect(() => validateMedia({ buffer: Buffer.from('exe'), mimeType: 'application/octet-stream' })).toThrow('JPG');
 });
+
+test('plantillas: el aviso dice qué variable está mal ubicada y cómo arreglarlo', () => {
+  const { bodyVariableIssue, validateTemplate } = require('../src/lib/waOfficialPayload');
+  expect(bodyVariableIssue('Hola {{1}}.\n\nMás información: {{3}}')).toContain('terminar con una variable ({{3}})');
+  expect(bodyVariableIssue('{{1}}, te escribimos')).toContain('empezar con una variable ({{1}})');
+  expect(bodyVariableIssue('Más información: {{1}}.')).toBeNull();
+  expect(() => validateTemplate({ name: 'aviso_2', language: 'es', category: 'MARKETING', bodyText: 'Hola {{1}}, info: {{2}}' })).toThrow('({{2}})');
+});
+
+test('rechazos de Meta al crear plantillas llegan en castellano', async () => {
+  const wa = require('../src/lib/waOfficial');
+  const original = global.fetch;
+  global.fetch = jest.fn(async () => ({ ok: false, status: 400, json: async () => ({ error: { code: 100, error_subcode: 2388024, message: 'Content in this language already exists' } }) }));
+  await expect(wa.graph('POST', '/1/message_templates', { token: 't', body: {} })).rejects.toThrow('Ya existe una plantilla con ese nombre');
+  global.fetch = original;
+});

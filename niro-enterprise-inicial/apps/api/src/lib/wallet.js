@@ -209,10 +209,25 @@ async function failOfficialMessage(messageId, errorMessage) {
   if (result) emitToOrg(result.organizationId, 'wallet:balance', { balance: result.balance });
 }
 
+// Devuelve el cobro y deja el mensaje otra vez en cola (el error fue del número de la empresa, no del destinatario).
+async function requeueOfficialMessage(messageId) {
+  const result = await prisma.$transaction(async tx => {
+    const job = await tx.waOfficialMessage.findUnique({ where: { id: messageId } });
+    if (!job || job.status !== 'PROCESSING') return null;
+    const claim = await tx.waOfficialMessage.updateMany({ where: { id: job.id, status: 'PROCESSING' }, data: { status: 'QUEUED', costCharged: 0, errorMessage: null } });
+    if (!claim.count) return null;
+    const org = await tx.organization.update({ where: { id: job.organizationId }, data: { walletBalance: { increment: job.costCharged } }, select: { walletBalance: true } });
+    if (job.costCharged > 0) await tx.walletTransaction.create({ data: { organizationId: job.organizationId, type: 'REFUND', channel: 'WHATSAPP', category: job.category, amount: job.costCharged, balanceAfter: org.walletBalance, reference: job.id, note: 'Devolución: el número todavía no estaba activado' } });
+    if (job.campaignId && job.costCharged > 0) await tx.waOfficialCampaign.update({ where: { id: job.campaignId }, data: { costCharged: { decrement: job.costCharged } } });
+    return { organizationId: job.organizationId, balance: org.walletBalance };
+  });
+  if (result) emitToOrg(result.organizationId, 'wallet:balance', { balance: result.balance });
+}
+
 module.exports = {
   MIN_TOPUP_GS, MAX_TOPUP_GS, SUGGESTED_GS, DEFAULT_PRICES,
   changeBalance, getBalance, listTransactions,
   priceFor, listPrices, charge, refund,
   createTopup, activateTopup, findTopup, syncPendingTopups, validateAmount,
-  chargeOfficialMessage, failOfficialMessage,
+  chargeOfficialMessage, failOfficialMessage, requeueOfficialMessage,
 };

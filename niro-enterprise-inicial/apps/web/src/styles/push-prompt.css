@@ -1,0 +1,101 @@
+/* Aviso para activar notificaciones push (aparece al abrir la app). Tarjeta flotante abajo a la
+   derecha en escritorio; franja inferior en celular, por encima de la barra de navegación. */
+.push-prompt {
+  position: fixed;
+  z-index: 1200;
+  right: 20px;
+  bottom: 20px;
+  width: min(360px, calc(100vw - 32px));
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 16px;
+  background: var(--bg-surface, #fff);
+  border: 1px solid var(--border-color, #e2e8f0);
+  border-radius: 16px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, .22);
+  animation: push-prompt-in .25s ease;
+}
+
+@keyframes push-prompt-in {
+  from { opacity: 0; transform: translateY(12px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+.push-prompt-logo {
+  flex-shrink: 0;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+}
+
+.push-prompt-body { flex: 1; min-width: 0; }
+
+.push-prompt-title {
+  display: block;
+  font-size: .98rem;
+  color: var(--text-main, #0f172a);
+  margin-bottom: 3px;
+}
+
+.push-prompt-text {
+  margin: 0 0 12px;
+  font-size: .85rem;
+  line-height: 1.4;
+  color: var(--text-dim, #64748b);
+}
+
+.push-prompt-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.push-prompt-btn {
+  border: 1px solid transparent;
+  border-radius: 9px;
+  padding: 7px 16px;
+  font-size: .85rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: filter .15s, background .15s;
+}
+.push-prompt-btn:disabled { opacity: .6; cursor: default; }
+
+.push-prompt-btn.ghost {
+  background: transparent;
+  border-color: var(--border-color, #e2e8f0);
+  color: var(--text-dim, #64748b);
+}
+.push-prompt-btn.ghost:hover:not(:disabled) { color: var(--text-main, #0f172a); }
+
+.push-prompt-btn.primary {
+  background: var(--primary, #0284c7);
+  color: #fff; /* nunca var(--primary-text): en tema claro queda invisible */
+}
+.push-prompt-btn.primary:hover:not(:disabled) { filter: brightness(1.08); }
+
+.push-prompt-close {
+  position: absolute;
+  top: 8px;
+  right: 10px;
+  border: 0;
+  background: transparent;
+  color: var(--text-dim, #94a3b8);
+  font-size: 1.3rem;
+  line-height: 1;
+  cursor: pointer;
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+.push-prompt-close:hover { color: var(--text-main, #0f172a); }
+
+/* Celular: franja inferior, por encima de la barra de navegación tipo app. */
+@media (max-width: 720px) {
+  .push-prompt {
+    right: 12px;
+    left: 12px;
+    width: auto;
+    bottom: calc(72px + env(safe-area-inset-bottom, 0px));
+  }
+}

@@ -1,7 +1,7 @@
 // Qué hacer con una publicación programada que falló: reintentarla en unos minutos o darla por fallida.
 
 // Errores de carga/navegador.
-export const RETRYABLE_ERROR = /page\.goto: Timeout|Target page, context or browser has been closed|browser has disconnected|net::ERR_|Navigation failed|Chrome no responde|Niro no responde \(WhatsApp\)/i;
+export const RETRYABLE_ERROR = /page\.goto: Timeout|Target page, context or browser has been closed|browser has disconnected|net::ERR_|Navigation failed|Chrome no responde|Niro no responde \(WhatsApp\)|no dejó apretar el botón/i;
 // Problemas del destino que reintentar no arregla: fallan enseguida y la cola sigue con el resto.
 export const PERMANENT_ERROR = /limitó temporalmente lo que tu perfil|solicitud para unirte|grupo está en pausa|desactivó las publicaciones|ya no está disponible|Requiere reconexión|pide reconectar|Reconectá Instagram|no tiene un identificador|Actualizá la lista de páginas|no tiene una sesión activa|no puede superar|Escribí el texto|No pude dejar solo la página/i;
 // Corte por tiempo: la tarea sigue corriendo de fondo y podría terminar publicando.

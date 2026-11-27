@@ -18,10 +18,19 @@ import { createCrm } from "./crm.mjs";
 // Facebook frena al perfil por un tiempo (protección contra spam): no acepta la publicación y lo dice en el mismo cuadro.
 const RATE_LIMIT_TEXT = /limitamos la frecuencia con la que puedes|proteger a la comunidad (frente al|del|contra el) spam|we limit how often you can|to protect the community from spam|te bloqueamos temporalmente|bloqueo temporal|temporarily blocked|temporarily restricted/i;
 // Aviso de Facebook cuando un grupo revisa las publicaciones antes de mostrarlas.
-const PENDING_REVIEW_TEXT = /pendiente de aprobaci[oó]n|pendientes de aprobaci[oó]n|un administrador (debe )?(la )?(revis|aprob)|los administradores (la )?(revis|aprob)|se envi[oó] a (los )?administradores|enviada para (su )?aprobaci[oó]n|your post is pending|pending (admin )?approval|submitted (it )?for (admin )?(review|approval)|admins? (will )?review/i;
+const PENDING_REVIEW_TEXT = /pendiente de aprobaci[oó]n|pendientes de aprobaci[oó]n|un administrador (debe )?(la )?(revis|aprob)|los administradores (la )?(revis|aprob)|se envi[oó] a (los )?administradores|enviada para (su )?aprobaci[oó]n|administradores del grupo para su aprobaci[oó]n|your post is pending|pending (admin )?approval|submitted (it )?for (admin )?(review|approval)|sent to (the )?(group )?admins|admins? (will )?review/i;
+// Facebook frena la publicación hasta que la persona confirme su identidad en el teléfono ("Detectamos actividad
+// inusual"). Business Suite lo muestra DESPUÉS del clic, ya fuera del editor: sin esto se daba por publicada.
+const IDENTITY_CHECK_TEXT = /detectamos (una )?actividad inusual|confirma tu identidad para poder publicar|confirm your identity to (be able to )?post|we detected unusual activity/i;
+const IDENTITY_CHECK_ERROR = "Facebook pidió confirmar tu identidad antes de publicar (\"Detectamos actividad inusual\"). Abrí la app de Facebook en tu teléfono, seguí las instrucciones y después reintentá: la publicación NO salió.";
+
+// Texto comparable entre lo que se publicó y lo que muestra Facebook: sin tildes, emojis, signos ni saltos de línea.
+function normalizeForMatch(value) {
+  return String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").replace(/\s+/g, " ").trim();
+}
 
 // Estados de un trabajo de la cola que ya terminaron (no se vuelven a publicar solos).
-const JOB_DONE = ["published", "pending_review", "cancelled"];
+const JOB_DONE = ["published", "unconfirmed", "pending_review", "cancelled"];
 
 const ROOT = dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = join(ROOT, "public");
@@ -269,6 +278,8 @@ function recordPublication({ target, text, media = [], origin = "manual", status
   store.publications.unshift(publication);
   if (store.publications.length > 5_000) store.publications.length = 5_000;
   if (status === "published") crm.registerPublication(publication);
+  // Una publicación que salió en Facebook demuestra que ya no hay freno de identidad pendiente.
+  if (status === "published" && target && !String(target.type || "").startsWith("wa_") && store.meta.identityCheck) delete store.meta.identityCheck;
   broadcast("publication", { publication });
   return publication;
 }
@@ -1268,7 +1279,23 @@ class FacebookAgent {
     }
     await this.homePage.waitForTimeout(2_000);
     this.preparedPost = null;
-    if (kind === "story") return { published: true, url: this.homePage.url(), kind };
+    // Historia: antes se daba por publicada apenas se apretaba "Compartir en historia", sin comprobar nada (y la url
+    // guardada era la del editor). Ahora se espera una señal de que Facebook la aceptó —salió del editor /stories/create
+    // o desapareció el botón "Compartir en historia"—. Si a los 30 s sigue en el editor con el botón, no se confirmó:
+    // queda "sin confirmar" (no "publicada") para no mentir. No se reintenta solo: el clic ya se apretó (se duplicaría).
+    if (kind === "story") {
+      let confirmed = false;
+      const deadline = Date.now() + 30_000;
+      while (Date.now() < deadline && !confirmed) {
+        const left = !/\/stories\/create/.test(this.homePage.url());
+        const gone = left ? true : (await this.countVisibleButtons(finalButton).catch(() => 1)) === 0;
+        confirmed = left || gone;
+        if (!confirmed) await this.homePage.waitForTimeout(1_500);
+      }
+      await this.debugShot(confirmed ? "historia-despues-de-publicar" : "historia-sin-confirmar");
+      if (!confirmed) console.warn(`[publish] historia: Facebook no confirmó la publicación en 30 s (${this.homePage.url()})`);
+      return { published: true, unconfirmed: !confirmed, url: this.homePage.url(), kind };
+    }
 
     // Páginas (Business Suite): se espera una señal de que la aceptó —salió del editor, avisó que se publicó o ya no
     // está el botón final— antes de soltar la pestaña. Si no aparece, se guarda una captura para revisar (no se
@@ -1278,13 +1305,30 @@ class FacebookAgent {
       const deadline = Date.now() + 45_000;
       while (Date.now() < deadline && !confirmed) {
         const left = !/\/latest\/(composer|reels_composer)/.test(this.homePage.url());
-        const notice = left ? "" : await this.publishNotices();
-        // Lo que muestra Business Suite al aceptar: "Promociona tu publicación · Ahora que se realizó la publicación…"
-        // (encima del editor, que sigue ahí con el botón Compartir) y, con video, "Procesando…".
-        const said = /se realiz[oó] la publicaci[oó]n|promociona tu publicaci[oó]n|se (public[oó]|comparti[oó]|program[oó])|est[aá] (public[aá]ndose|proces[aá]ndose)|se est[aá] (publicando|procesando|compartiendo)|se publicar[aá] (una vez|cuando)|publicaci[oó]n (creada|compartida|publicada)|reel (publicado|compartido)|now that your post (is|has been) (published|shared)|boost your post|(was|been) (published|shared|scheduled)|is being (published|processed)/i.test(notice);
+        // Se lee siempre (también fuera del editor): el freno "Detectamos actividad inusual" aparece en la lista de
+        // contenido, después de salir del editor, y antes se tomaba como publicada.
+        const notice = await this.publishNotices();
+        if (IDENTITY_CHECK_TEXT.test(notice)) {
+          await this.debugShot("pagina-identidad");
+          console.warn(`[publish] página: Facebook pidió confirmar identidad (${this.homePage.url()})`);
+          throw Object.assign(new Error(IDENTITY_CHECK_ERROR), { identityCheck: true, notPublished: true });
+        }
+        // Lo que muestra Business Suite al aceptar: "Se realizó tu publicación · Crea un anuncio…", "Promociona tu
+        // publicación · Ahora que se realizó la publicación…" (encima del editor, que sigue ahí con el botón Compartir)
+        // y, con video, "Procesando…". Antes solo se aceptaba "la publicación" y quedaban "sin confirmar".
+        const said = /se realiz[oó] (la|tu) publicaci[oó]n|promociona tu publicaci[oó]n|se (public[oó]|comparti[oó]|program[oó])|est[aá] (public[aá]ndose|proces[aá]ndose)|se est[aá] (publicando|procesando|compartiendo)|se publicar[aá] (una vez|cuando)|publicaci[oó]n (creada|compartida|publicada)|reel (publicado|compartido)|now that your post (is|has been) (published|shared)|boost your post|(was|been) (published|shared|scheduled)|is being (published|processed)/i.test(notice);
         const gone = left || said ? true : (await this.countVisibleButtons(finalButton).catch(() => 1)) === 0;
         confirmed = left || said || gone;
         if (!confirmed) await this.homePage.waitForTimeout(1_500);
+      }
+      // El aviso de identidad puede tardar un instante en aparecer después de salir del editor.
+      if (confirmed) {
+        await this.homePage.waitForTimeout(2_500);
+        if (IDENTITY_CHECK_TEXT.test(await this.publishNotices())) {
+          await this.debugShot("pagina-identidad");
+          console.warn(`[publish] página: Facebook pidió confirmar identidad (${this.homePage.url()})`);
+          throw Object.assign(new Error(IDENTITY_CHECK_ERROR), { identityCheck: true, notPublished: true });
+        }
       }
       await this.debugShot(confirmed ? "pagina-despues-de-publicar" : "pagina-sin-confirmar");
       if (!confirmed) console.warn(`[publish] página: Business Suite no confirmó la publicación en 45 s (${this.homePage.url()})`);
@@ -1310,6 +1354,10 @@ class FacebookAgent {
     if (!open && kind === "grupo" && PENDING_REVIEW_TEXT.test(notice)) {
       await this.debugShot("grupo-pendiente-de-aprobacion");
       return { published: false, pendingReview: true, url: this.homePage.url(), kind };
+    }
+    if (open && IDENTITY_CHECK_TEXT.test(notice)) {
+      await this.debugShot(`identidad-${kind}`);
+      throw Object.assign(new Error(IDENTITY_CHECK_ERROR), { identityCheck: true, notPublished: true });
     }
     if (open && RATE_LIMIT_TEXT.test(notice)) {
       await this.debugShot(`limitado-por-facebook-${kind}`);
@@ -1380,6 +1428,38 @@ class FacebookAgent {
     }
   }
 
+  // Dónde está HOY una publicación nuestra en un grupo: "pending" (esperando que un admin la apruebe), "published"
+  // (ya se ve en el grupo) o null (no se encontró en ninguna de las dos listas: rechazada, borrada o Facebook no la
+  // mostró). Se busca el comienzo del texto en "Tu contenido → Pendientes" y "→ Publicadas", en una pestaña aparte.
+  async groupPostState(group, text) {
+    const base = String(group?.url || "").replace(/[?#].*$/, "").replace(/\/+$/, "");
+    if (!/^https:\/\/(www\.)?facebook\.com\/groups\/[^/]+$/.test(base)) return { state: null, reason: "sin enlace del grupo" };
+    const needle = normalizeForMatch(text).slice(0, 40).trim();
+    if (needle.length < 8) return { state: null, reason: "texto muy corto para buscarlo" };
+    await this.open();
+    const tab = await this.context.newPage();
+    const look = async (path) => {
+      await tab.goto(`${base}/${path}`, { waitUntil: "domcontentloaded", timeout: 30_000 });
+      await tab.waitForTimeout(3_500);
+      for (let round = 0; round < 3; round += 1) {
+        const body = await tab.evaluate(() => (document.querySelector("[role='main']") || document.body)?.innerText || "").catch(() => "");
+        if (normalizeForMatch(body).includes(needle)) return true;
+        await tab.mouse.wheel(0, 2_500).catch(() => {});
+        await tab.waitForTimeout(1_500);
+      }
+      return false;
+    };
+    try {
+      if (await look("my_pending_content")) return { state: "pending" };
+      if (await look("my_posted_content")) return { state: "published" };
+      return { state: null, reason: "no aparece ni en pendientes ni en publicadas" };
+    } catch (error) {
+      return { state: null, reason: error.message.split("\n")[0] };
+    } finally {
+      await tab.close().catch(() => {});
+    }
+  }
+
   // Publica en un grupo y COMPRUEBA que Facebook la registró: tiene que subir el contador de publicadas o el de
   // pendientes de aprobación. Antes se daba por publicada con solo apretar el botón, y había grupos donde no
   // quedaba ni publicada ni pendiente.
@@ -1388,6 +1468,10 @@ class FacebookAgent {
     const before = await this.groupContentCounts(group).catch(() => null);
     await this.prepareGroupPost(group, text, media);
     const result = await this.publishPrepared("grupo");
+    // Facebook lo dijo en pantalla ("Se envió a los administradores del grupo para su aprobación"): es la señal más
+    // confiable. Antes el contador de "Tu contenido" la pisaba y quedaba como "Publicada" aunque estuviera esperando
+    // la aprobación de un admin (la persona la veía "pendiente" en Facebook y en Niro decía publicada).
+    if (result?.pendingReview) return result;
     if (!before) return result;
     const hasVideo = media.some((item) => mediaStore.get(typeof item === "string" ? item : item?.id)?.mimeType?.startsWith("video/"));
     const until = Math.min(hardStop, Date.now() + (hasVideo ? 110_000 : 50_000));
@@ -1530,6 +1614,23 @@ class FacebookAgent {
       if (!(await input.count())) throw new Error("Facebook no mostró el selector de fotos para la historia.");
       await input.setInputFiles(visual.path);
       await this.homePage.waitForTimeout(visual.mimeType.startsWith("video/") ? 6_000 : 3_000);
+      // La vista previa tiene que mostrar la foto o el video antes de compartir: con la vista previa vacía, el clic
+      // en "Compartir en historia" no publicaba nada (quedaba "sin confirmar"). Se espera hasta ~40 s. Si no se
+      // reconoce la vista previa se sigue igual (Facebook puede dibujarla de otra forma): la confirmación posterior
+      // decide si salió o queda "sin confirmar".
+      const previewReady = async () => this.homePage.evaluate(() => Array.from(document.querySelectorAll("img, canvas, video, [style*='background-image']")).some((el) => {
+        const box = el.getBoundingClientRect();
+        if (box.width < 180 || box.height < 180) return false; // fotos de perfil y miniaturas
+        if (el.tagName === "IMG") return el.complete && el.naturalWidth > 0;
+        if (el.tagName === "VIDEO") return el.readyState >= 1;
+        return true;
+      })).catch(() => true);
+      const previewDeadline = Date.now() + (visual.mimeType.startsWith("video/") ? 60_000 : 40_000);
+      while (!(await previewReady()) && Date.now() < previewDeadline) await this.homePage.waitForTimeout(1_500);
+      if (!(await previewReady())) {
+        await this.debugShot("historia-sin-vista-previa");
+        console.warn("[publish] historia: no se reconoció la vista previa de la foto/video; se intenta igual");
+      }
       if (cleanTextValue) {
         await this.clickVisibleButton(/Agregar texto|Add text/i);
         await this.homePage.waitForTimeout(800);
@@ -2259,9 +2360,15 @@ class FacebookAgent {
     }
   }
 
+  // Abre la lista de chats. Primero messenger.com (como siempre); si en 15 s no aparece ningún chat
+  // (pasó desde el 12/11: la página queda en blanco, sin pedir contraseña, y el escaneo leía 0 chats sin avisar),
+  // se prueba facebook.com/messages. Si tampoco aparece ninguno, queda registrado en messengerWarning.
   async openMessengerPage() {
     await this.open();
     const messenger = await this.context.newPage();
+    const threadSelector = "a[href*='/messages/t/'], a[href*='/messages/e2ee/t/'], a[href*='/t/']";
+    const hasThreads = () => messenger.waitForSelector(threadSelector, { state: "attached", timeout: 15_000 }).then(() => true).catch(() => false);
+    const loggedOutError = () => new Error(this.mode === "headless" ? "La sesión de Facebook no está activa. Usá “Mostrar navegador” para iniciar sesión." : "No hay una sesión activa. Iniciá sesión en la ventana de Facebook y volvé a escanear.");
     try {
       await messenger.goto("https://www.messenger.com/", { waitUntil: "domcontentloaded", timeout: 60_000 });
       await this.waitForContent(messenger);
@@ -2271,7 +2378,22 @@ class FacebookAgent {
         await continueButton.first().click();
         await this.waitForContent(messenger);
       }
-      if (await this.isLoggedOut(messenger)) throw new Error(this.mode === "headless" ? "La sesión de Facebook no está activa. Usá “Mostrar navegador” para iniciar sesión." : "No hay una sesión activa. Iniciá sesión en la ventana de Facebook y volvé a escanear.");
+      // messenger.com tiene su propio inicio de sesión: puede estar cerrado aunque Facebook esté conectado. En ese
+      // caso (o si no muestra chats) se leen los chats desde facebook.com/messages, que usa la sesión de Facebook.
+      // Solo es "sesión cerrada" si facebook.com también lo dice.
+      const messengerLoggedOut = await this.isLoggedOut(messenger);
+      if (messengerLoggedOut || !(await hasThreads())) {
+        console.warn(`[scan/messenger] messenger.com ${messengerLoggedOut ? "sin sesión" : "no mostró chats"} (url=${messenger.url()}); probando facebook.com/messages`);
+        await messenger.goto("https://www.facebook.com/messages/", { waitUntil: "domcontentloaded", timeout: 60_000 });
+        await this.waitForContent(messenger);
+        if (await this.isLoggedOut(messenger)) throw loggedOutError();
+        if (!(await hasThreads())) {
+          this.messengerWarning = { at: now(), url: messenger.url(), message: "Messenger no mostró ningún chat (ni en messenger.com ni en facebook.com/messages)." };
+          console.warn(`[scan/messenger] tampoco hay chats en facebook.com/messages (url=${messenger.url()})`);
+          return messenger;
+        }
+      }
+      this.messengerWarning = null;
       return messenger;
     } catch (error) {
       await messenger.close().catch(() => {});
@@ -2301,16 +2423,8 @@ class FacebookAgent {
     const profile = await this.collectProfile();
     const groups = await this.collectGroups();
     const pages = await this.collectPages();
-    const messenger = await this.context.newPage();
+    const messenger = await this.openMessengerPage();
     try {
-      await messenger.goto("https://www.messenger.com/", { waitUntil: "domcontentloaded", timeout: 60_000 });
-      await this.waitForContent(messenger);
-      const continueButton = messenger.getByRole("button", { name: /Continuar como/i });
-      if (await continueButton.count()) {
-        await continueButton.first().click();
-        await this.waitForContent(messenger);
-      }
-      if (await this.isLoggedOut(messenger)) throw new Error("No hay una sesión activa de Messenger.");
       const messengerData = await this.collectMessenger(messenger, { deep: true });
       return { profile, groups, pages, messenger: messengerData, notifications: await this.collectFacebookNotifications() };
     } finally {
@@ -2569,7 +2683,7 @@ async function niroWhatsapp(path, { method = "GET", form = null } = {}) {
       method,
       headers: { "x-niro-internal": PANEL_PASSWORD, "x-niro-org": NIRO_ORG_ID },
       body: form || undefined,
-      signal: AbortSignal.timeout(form ? 180_000 : 20_000),
+      signal: AbortSignal.timeout(form ? 330_000 : 20_000),
     });
   } catch (error) {
     if (error?.name === "TimeoutError" || error?.name === "AbortError") throw new Error("WhatsApp tardó demasiado en responder: revisá en Niro si salió antes de reintentar.");
@@ -2611,9 +2725,25 @@ async function publishWhatsapp(target, text, mediaIds) {
     if (file) form.set("file", new Blob([await readFile(file.path)], { type: file.mimeType || "application/octet-stream" }), file.name || "archivo");
     return niroWhatsapp(target.type === "wa_status" ? "/status" : "/group", { method: "POST", form });
   };
-  if (!files.length) return send(null, text);
+  // Un estado a todos los contactos tarda de 1 a 5 min en salir. Niro deja de esperar antes y contesta "sigue
+  // procesando": en 9 de 9 casos revisados el estado SÍ salió minutos después. No es una falla: queda "sin
+  // confirmar" (sin reintento automático, que lo duplicaría) en vez de "falló".
+  const sendSafe = async (file, caption) => {
+    try {
+      return await send(file, caption);
+    } catch (error) {
+      if (target.type === "wa_status" && /sigue procesando|tard[oó] demasiado en responder/i.test(error.message)) {
+        return { published: true, unconfirmed: true, note: "WhatsApp seguía procesando el estado: normalmente sale en unos minutos. Revisalo en Niro → Estados WhatsApp." };
+      }
+      throw error;
+    }
+  };
+  if (!files.length) return sendSafe(null, text);
   let result = null;
-  for (const [index, file] of files.entries()) result = await send(file, index === 0 ? text : "");
+  for (const [index, file] of files.entries()) {
+    const sent = await sendSafe(file, index === 0 ? text : "");
+    result = result?.unconfirmed ? result : sent;
+  }
   return result;
 }
 
@@ -2708,6 +2838,7 @@ function refreshScheduleState(schedule) {
   const failed = jobs.filter((job) => job.status === "failed");
   schedule.completedCount = jobs.filter((job) => job.status === "published").length;
   schedule.reviewCount = jobs.filter((job) => job.status === "pending_review").length;
+  schedule.unconfirmedCount = jobs.filter((job) => job.status === "unconfirmed").length;
   schedule.cancelledCount = jobs.filter((job) => job.status === "cancelled").length;
   schedule.failedCount = failed.length;
   schedule.nextRunAt = pending
@@ -2793,14 +2924,24 @@ async function executeScheduleJob(schedule, job, origin) {
   const media = job.media || schedule.media || [];
   try {
     // Incluye esperar a que Facebook acepte la publicación (y, con video, a que termine de subirlo).
-    const limit = viaWhatsapp ? 200_000 : job.target?.type === "instagram" ? 6 * 60_000 : ["group", "page", "profile"].includes(job.target?.type) ? 330_000 : 75_000;
-    const result = await runWithTimeout(() => publishScheduleJob(schedule, job), limit, job.target?.type === "instagram" ? "Instagram sigue procesando: revisá antes de reintentar para no duplicar." : "Facebook tardó demasiado en publicar la programación.");
+    const limit = viaWhatsapp ? Math.max(1, (job.media || schedule.media || []).length) * 340_000 : job.target?.type === "instagram" ? 6 * 60_000 : ["group", "page", "profile"].includes(job.target?.type) ? 330_000 : job.target?.type === "story" ? 170_000 : 75_000;
+    const result = job.target?.type === "instagram"
+      ? await runInstagramTask(() => publishScheduleJob(schedule, job), limit, "Instagram sigue procesando: revisá antes de reintentar para no duplicar.")
+      : await runWithTimeout(() => publishScheduleJob(schedule, job), limit, "Facebook tardó demasiado en publicar la programación.");
     job.lastError = null;
     if (result?.pendingReview) {
       // Enviada, pero el grupo la muestra recién cuando un admin la aprueba: no se cuenta como publicada.
       job.status = "pending_review";
       job.sentAt = now();
       recordPublication({ target: job.target, text, media, origin, url: result?.url, status: "pending_review", scheduleId: schedule.id, jobId: job.id, aiConfig: schedule.ai || null });
+      return result;
+    }
+    if (result?.unconfirmed) {
+      // Se apretó publicar pero Facebook no confirmó que saliera (historia sin confirmar, página que Business Suite no
+      // confirmó). No se reintenta (el clic ya se dio → se duplicaría) y no se miente: queda "sin confirmar".
+      job.status = "unconfirmed";
+      job.publishedAt = now();
+      recordPublication({ target: job.target, text, media, origin, url: result?.url, status: "unconfirmed", scheduleId: schedule.id, jobId: job.id, aiConfig: schedule.ai || null });
       return result;
     }
     job.status = "published";
@@ -2828,7 +2969,25 @@ async function executeScheduleJob(schedule, job, origin) {
     if ((error.rateLimited || /limitó temporalmente lo que tu perfil/i.test(error.message)) && !viaWhatsapp && schedule?.drip === true) {
       job.status = "failed";
       job.failedAt = now();
+      job.rateLimited = true; // bandera distinguible para el front (badge "bloqueado por Facebook")
+      job.lastError = "Facebook frenó temporalmente la publicación en grupos de tu cuenta (protección anti-spam). No es una falla de Niro: se reintenta solo más adelante.";
       backoffScheduleAfterRateLimit(schedule);
+      // Aviso global: la próxima tanda queda para cuando el goteo reanude (lo movió el backoff a mañana).
+      const retryAt = (schedule.jobs || []).filter((j) => j.status === "queued").map((j) => j.runAt).sort()[0] || null;
+      store.meta.groupRateLimit = { at: now(), retryAt };
+      recordPublication({ target: job.target, text, media, origin, status: "failed", error: error.message, scheduleId: schedule.id, jobId: job.id });
+      await facebook.resetComposer().catch(() => {});
+      throw error;
+    }
+    // Facebook pidió confirmar la identidad en el teléfono: la publicación NO salió y las siguientes tampoco van a
+    // salir hasta que la persona lo haga. Se pausa esta programación (no se insiste) y se avisa arriba del panel.
+    if (error.identityCheck && !viaWhatsapp) {
+      job.status = "failed";
+      job.failedAt = now();
+      job.lastError = error.message;
+      schedule.status = "paused";
+      schedule.pausedReason = "identity";
+      store.meta.identityCheck = { at: now() };
       recordPublication({ target: job.target, text, media, origin, status: "failed", error: error.message, scheduleId: schedule.id, jobId: job.id });
       await facebook.resetComposer().catch(() => {});
       throw error;
@@ -2861,6 +3020,9 @@ const bulkRuns = new Set();
 async function runScheduleNow(schedule) {
   if (bulkRuns.has(schedule.id)) return;
   bulkRuns.add(schedule.id);
+  // Marca guardada: si el servicio se reinicia en medio, al volver se retoma (antes se buscaba mode "bulk",
+  // que ya nadie asignaba, y el envío quedaba cortado).
+  schedule.bulkActive = true;
   try {
     for (;;) {
       if (shuttingDown || schedule.status === "paused" || !store.schedules.includes(schedule)) break;
@@ -2872,7 +3034,8 @@ async function runScheduleNow(schedule) {
       const wait = Date.parse(job.runAt) - Date.now();
       // "Publicar ahora" no adelanta la cola futura: si la próxima recién sale bastante más tarde, se corta
       // (las futuras salen solas en su horario por el programador). Evita volcar semanas de cola de golpe.
-      if (wait > 2 * 60_000) break;
+      // Un reintento (attempts > 0) sí se espera: si no, en una programación manual nadie lo volvía a ejecutar.
+      if (wait > 2 * 60_000 && !(job.attempts > 0 && wait <= 10 * 60_000)) break;
       if (wait > 0) await new Promise((resolve) => setTimeout(resolve, Math.min(wait, 5_000)));
       if (Date.parse(job.runAt) > Date.now()) continue;
       if (actionInProgress || scheduleRunInProgress || facebook.preparedPost) {
@@ -2897,6 +3060,7 @@ async function runScheduleNow(schedule) {
     }
   } finally {
     bulkRuns.delete(schedule.id);
+    if (!shuttingDown) { delete schedule.bulkActive; await persist().catch(() => {}); }
     broadcast("schedule", { scheduleId: schedule.id, status: schedule.status, finished: true });
   }
 }
@@ -3394,15 +3558,40 @@ function sameSecret(received, expected) {
   return timingSafeEqual(left, right);
 }
 
-async function runWithTimeout(task, milliseconds, message) {
+// settleMs: al vencer, en vez de soltar enseguida (la tarea seguiría corriendo de fondo sobre el mismo navegador
+// mientras arranca la siguiente), se espera hasta settleMs más a que la tarea termine y se devuelve su resultado
+// real. Se usa con un corte cooperativo (facebook.taskDeadline) para que la tarea termine sola.
+async function runWithTimeout(task, milliseconds, message, { settleMs = 0 } = {}) {
   let timer;
+  const running = Promise.resolve().then(task);
   try {
     return await Promise.race([
-      task(),
-      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error(message)), milliseconds); }),
+      running,
+      new Promise((_, reject) => { timer = setTimeout(() => reject(Object.assign(new Error(message), { timedOut: true })), milliseconds); }),
     ]);
+  } catch (error) {
+    if (!error?.timedOut || !settleMs) throw error;
+    let settleTimer;
+    const outcome = await Promise.race([
+      running.then((value) => ({ value }), (failure) => ({ failure })),
+      new Promise((resolve) => { settleTimer = setTimeout(() => resolve(null), settleMs); }),
+    ]).finally(() => clearTimeout(settleTimer));
+    if (!outcome) throw error;
+    if (outcome.failure) throw outcome.failure;
+    return outcome.value;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// Corre una publicación de Instagram con corte cooperativo: la tarea deja de apretar "Publicar" o de verificar
+// 20 s antes del límite, y el límite espera hasta 2 min a que termine de verdad antes de soltar el navegador.
+async function runInstagramTask(task, milliseconds, message) {
+  facebook.taskDeadline = Date.now() + milliseconds - 20_000;
+  try {
+    return await runWithTimeout(task, milliseconds, message, { settleMs: 120_000 });
+  } finally {
+    facebook.taskDeadline = null;
   }
 }
 
@@ -3578,6 +3767,10 @@ async function api(request, response, url) {
       profile: store.profile,
       scheduleCount: store.schedules.length,
       pendingScheduleCount: pendingScheduleCount(),
+      groupRateLimit: store.meta.groupRateLimit && (Date.now() - Date.parse(store.meta.groupRateLimit.at) < 12 * 3600 * 1000) ? store.meta.groupRateLimit : null,
+      identityCheck: store.meta.identityCheck && (Date.now() - Date.parse(store.meta.identityCheck.at) < 48 * 3600 * 1000) ? store.meta.identityCheck : null,
+      groupRecheck: groupRecheckState,
+      messengerWarning: facebook.messengerWarning || null,
       lastInventoryAt: store.meta.lastInventoryAt,
       lastChatSyncAt: store.meta.lastChatSyncAt,
       scanInProgress,
@@ -3855,7 +4048,7 @@ async function api(request, response, url) {
       if (!target) return sendJson(response, 404, { ok: false, error: "La cuenta de Instagram no está conectada." });
       const caption = String(body.caption || "").trim().slice(0, 2_200);
       try {
-        const result = await runWithTimeout(() => instagram.publish({ accountId: target.id, format: target.format, media: mediaIdsFrom(body.media), caption }), 6 * 60_000, "Instagram sigue procesando: revisá antes de reintentar para no duplicar.");
+        const result = await runInstagramTask(() => instagram.publish({ accountId: target.id, format: target.format, media: mediaIdsFrom(body.media), caption }), 6 * 60_000, "Instagram sigue procesando: revisá antes de reintentar para no duplicar.");
         recordPublication({ target, text: caption, media: body.media, url: result.url, aiConfig: await publicationAi(body.ai, caption) });
         await persist();
         return sendJson(response, 200, { ok: true, ...result });
@@ -4076,6 +4269,17 @@ async function api(request, response, url) {
     }
     await persist();
     return sendJson(response, 200, { ok: true, deleted: removed.length, remaining: store.posts.length });
+  }
+
+  // "Revisar grupos": comprueba en Facebook si las publicaciones en grupos están publicadas o pendientes de aprobación.
+  if (request.method === "POST" && url.pathname === "/api/publications/recheck-groups") {
+    const body = await readJson(request);
+    if (groupRecheckState.running) return sendJson(response, 409, { ok: false, error: `Ya se están revisando (${groupRecheckState.done}/${groupRecheckState.total}).` });
+    const options = { ids: Array.isArray(body.ids) ? body.ids.map(String) : null, days: body.days, onlyPending: body.onlyPending === true };
+    const total = groupRecheckCandidates(options).length;
+    if (!total) return sendJson(response, 200, { ok: true, total: 0 });
+    recheckGroupPublications(options).catch((error) => console.error("[grupos] revisión falló", error.message));
+    return sendJson(response, 202, { ok: true, total });
   }
 
   const publicationStatusMatch = url.pathname.match(/^\/api\/publications\/([^/]+)\/status$/);
@@ -4907,8 +5111,8 @@ async function api(request, response, url) {
     return exclusive(response, async () => {
     try {
       const body = await readJson(request);
-      const result = await runWithTimeout(() => facebook.publishStory(body.text, Array.isArray(body.media) ? body.media : []), 35_000, "Facebook tardó demasiado en mostrar el botón de historia.");
-      recordPublication({ target: { type: "story", id: "story", name: "Historia / estado" }, text: body.text, media: body.media, url: result.url, aiConfig: await publicationAi(body.ai, body.text) });
+      const result = await runWithTimeout(() => facebook.publishStory(body.text, Array.isArray(body.media) ? body.media : []), 170_000, "Facebook tardó demasiado en publicar la historia.");
+      recordPublication({ target: { type: "story", id: "story", name: "Historia / estado" }, text: body.text, media: body.media, url: result.url, status: result?.unconfirmed ? "unconfirmed" : "published", aiConfig: await publicationAi(body.ai, body.text) });
       await persist();
       return sendJson(response, 200, { ok: true, ...result });
     } catch (error) {
@@ -4942,10 +5146,12 @@ async function api(request, response, url) {
       const group = store.groups.find((item) => item.id === body.groupId);
       if (!group) return sendJson(response, 404, { ok: false, error: "Grupo no encontrado." });
       const result = await runWithTimeout(() => facebook.publishGroupPost(group, body.text, Array.isArray(body.media) ? body.media : []), 330_000, "Facebook tardó demasiado en publicar en el grupo.");
-      recordPublication({ target: { type: "group", id: group.id, name: group.name }, text: body.text, media: body.media, url: result.url, aiConfig: await publicationAi(body.ai, body.text) });
+      recordPublication({ target: { type: "group", id: group.id, name: group.name }, text: body.text, media: body.media, url: result.url, status: result?.pendingReview ? "pending_review" : "published", aiConfig: await publicationAi(body.ai, body.text) });
       await persist();
       return sendJson(response, 200, { ok: true, group, ...result });
     } catch (error) {
+      // Freno de Facebook (anti-spam): deja el aviso global para que el panel lo muestre arriba.
+      if (error.rateLimited || /limitó temporalmente lo que tu perfil/i.test(error.message)) { store.meta.groupRateLimit = { at: now(), retryAt: null }; await persist().catch(() => {}); }
       await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/group-post] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
@@ -4981,10 +5187,11 @@ async function api(request, response, url) {
       const page = store.pages.find((item) => item.id === body.pageId);
       if (!page) return sendJson(response, 404, { ok: false, error: "Página no encontrada." });
       const result = await runWithTimeout(() => facebook.publishPagePost(page, body.text, Array.isArray(body.media) ? body.media : []), 330_000, "Facebook tardó demasiado en publicar en la página.");
-      recordPublication({ target: { type: "page", id: page.id, name: page.name }, text: body.text, media: body.media, url: result.url, aiConfig: await publicationAi(body.ai, body.text) });
+      recordPublication({ target: { type: "page", id: page.id, name: page.name }, text: body.text, media: body.media, url: result.url, status: result?.unconfirmed ? "unconfirmed" : "published", aiConfig: await publicationAi(body.ai, body.text) });
       await persist();
       return sendJson(response, 200, { ok: true, page, ...result });
     } catch (error) {
+      if (error.identityCheck) { store.meta.identityCheck = { at: now() }; await persist().catch(() => {}); }
       await facebook.resetComposer().catch(() => {}); // antes cerraba Chrome y cortaba la sincronización y los envíos en curso
       console.error("[api/page-post] falló", error.stack || error.message);
       return sendJson(response, 409, { ok: false, error: error.message });
@@ -5335,19 +5542,41 @@ async function saveAutomation(patch) {
   await persist();
 }
 
+// Con la sesión de Facebook cerrada, revisar cada minuto no sirve: se espera cada vez más (hasta 10 min) y se
+// avisa en el log una vez por hora. Cuando la sesión vuelve, la primera revisión que funciona retoma el ritmo normal.
+const MONITOR_MAX_BACKOFF_MS = 10 * 60 * 1000;
+let monitorBackoffUntil = 0;
+let monitorLoggedOutStreak = 0;
+let monitorLoggedOutLoggedAt = 0;
+const isLoggedOutMessage = (message) => /sesi[oó]n de Facebook no est[aá] activa|No hay una sesi[oó]n activa/i.test(String(message || ""));
+
 function startMonitor() {
   if (monitorTimer) return;
   monitorState.enabled = true;
   monitorState.lastError = null;
+  monitorBackoffUntil = 0;
+  monitorLoggedOutStreak = 0;
   monitorTimer = setInterval(async () => {
     if (scanInProgress || shuttingDown) return;
+    if (Date.now() < monitorBackoffUntil) return;
     scanInProgress = true;
     try {
       await withSyncPage(() => performScan({ deep: false }));
       monitorState.lastError = null;
+      monitorLoggedOutStreak = 0;
+      monitorBackoffUntil = 0;
     } catch (error) {
       monitorState.lastError = error.message;
-      console.error("[monitor] revisión falló", error.stack || error.message);
+      if (isLoggedOutMessage(error.message)) {
+        monitorLoggedOutStreak += 1;
+        monitorBackoffUntil = Date.now() + Math.min(MONITOR_MAX_BACKOFF_MS, POLL_SECONDS * 1000 * 2 ** Math.min(monitorLoggedOutStreak, 10));
+        if (Date.now() - monitorLoggedOutLoggedAt > 60 * 60 * 1000) {
+          monitorLoggedOutLoggedAt = Date.now();
+          console.warn("[monitor] sesión de Facebook cerrada: se revisa con menos frecuencia hasta que se vuelva a iniciar sesión");
+        }
+      } else {
+        console.error("[monitor] revisión falló", error.stack || error.message);
+      }
     } finally {
       scanInProgress = false;
     }
@@ -5422,6 +5651,94 @@ async function runDueDrips() {
     scheduleRunInProgress = false;
   }
 }
+// REVISIÓN DE PUBLICACIONES EN GRUPOS: mira en Facebook ("Tu contenido") si cada publicación en grupos sigue
+// esperando la aprobación de un admin o ya se publicó, y corrige el historial y el calendario. Así una
+// "Pendiente de aprobación" pasa sola a "Publicada" cuando el admin la aprueba, y una que Niro creyó publicada
+// pero Facebook tiene retenida queda como pendiente (antes decía "Publicada" y en Facebook estaba pendiente).
+// Toma el candado de a una publicación por vez: lo programado puede salir entre medio.
+const groupRecheckState = { running: false, done: 0, total: 0, changed: 0, startedAt: null, finishedAt: null, summary: null };
+const GROUP_RECHECK_EVERY_MS = 3 * 3_600_000;
+
+function groupRecheckCandidates({ ids = null, days = 7, onlyPending = false } = {}) {
+  const since = Date.now() - Math.max(1, Math.min(60, Number(days) || 7)) * 86_400_000;
+  const wanted = Array.isArray(ids) && ids.length ? new Set(ids) : null;
+  return store.publications.filter((publication) => publication.target?.type === "group"
+    && (onlyPending ? publication.status === "pending_review" : ["published", "pending_review"].includes(publication.status))
+    && (wanted ? wanted.has(publication.id) : Date.parse(publication.createdAt) >= since)).slice(0, 60);
+}
+
+function applyGroupState(publication, state) {
+  const next = state === "pending" ? "pending_review" : state === "published" ? "published" : null;
+  if (!next || next === publication.status) return false;
+  publication.status = next;
+  publication.correctedAt = now();
+  publication.note = next === "published" ? "Un admin del grupo la aprobó: ya se ve en el grupo (revisión automática)." : "Facebook la tiene esperando la aprobación de un admin del grupo (revisión automática).";
+  if (next === "published") crm.registerPublication(publication);
+  const schedule = publication.scheduleId ? store.schedules.find((item) => item.id === publication.scheduleId) : null;
+  const job = schedule?.jobs?.find((item) => item.id === publication.jobId);
+  if (job && job.status !== "running") {
+    job.status = next;
+    if (next === "published") job.publishedAt = job.publishedAt || now();
+    refreshScheduleState(schedule);
+  }
+  return true;
+}
+
+async function recheckGroupPublications(options = {}) {
+  if (groupRecheckState.running) return groupRecheckState;
+  const candidates = groupRecheckCandidates(options);
+  Object.assign(groupRecheckState, { running: true, done: 0, total: candidates.length, changed: 0, startedAt: now(), finishedAt: null, summary: null });
+  broadcast("group-recheck", groupRecheckState);
+  const counts = { published: 0, pending: 0, unknown: 0 };
+  const seen = new Map(); // mismo grupo + mismo texto: se busca una sola vez
+  try {
+    for (const publication of candidates) {
+      if (shuttingDown) break;
+      const key = `${publication.target.id}\n${normalizeForMatch(publication.text).slice(0, 40)}`;
+      let result = seen.get(key);
+      // Mismo texto en el mismo grupo varias veces (ej. una por día): si la más nueva está pendiente, de las más
+      // viejas no se puede saber cuál es cuál → no se tocan. Si está publicada, las anteriores también lo están.
+      if (result?.state === "pending") result = { state: null, reason: "hay una más nueva con el mismo texto pendiente" };
+      if (!result) {
+        // Espera su turno sin pisar una publicación en curso (hasta 10 min por ítem).
+        const waitUntil = Date.now() + 10 * 60_000;
+        while ((actionInProgress || scheduleRunInProgress || facebook.preparedPost) && Date.now() < waitUntil && !shuttingDown) await new Promise((resolve) => setTimeout(resolve, 2_000));
+        if (actionInProgress || scheduleRunInProgress || facebook.preparedPost || shuttingDown) break;
+        actionInProgress = true;
+        try {
+          const known = store.groups.find((group) => group.id === publication.target.id);
+          const fallbackUrl = /facebook\.com\/groups\//.test(publication.url || "") ? publication.url : /^[\w.-]+$/.test(publication.target.id || "") ? `https://www.facebook.com/groups/${publication.target.id}` : "";
+          result = await runWithTimeout(() => facebook.groupPostState(known?.url ? known : { url: fallbackUrl }, publication.text), 90_000, "Facebook tardó demasiado en mostrar el contenido del grupo.").catch((error) => ({ state: null, reason: error.message }));
+        } finally {
+          actionInProgress = false;
+        }
+        seen.set(key, result);
+      }
+      publication.recheck = { at: now(), state: result.state, reason: result.reason || null };
+      counts[result.state || "unknown"] += 1;
+      if (applyGroupState(publication, result.state)) groupRecheckState.changed += 1;
+      groupRecheckState.done += 1;
+      broadcast("group-recheck", groupRecheckState);
+    }
+  } finally {
+    groupRecheckState.running = false;
+    groupRecheckState.finishedAt = now();
+    groupRecheckState.summary = counts;
+    store.meta.lastGroupRecheckAt = now();
+    await persist().catch(() => {});
+    broadcast("group-recheck", groupRecheckState);
+    broadcast("publication", {});
+    console.log(`[grupos] revisión: ${groupRecheckState.done}/${groupRecheckState.total} · publicadas ${counts.published} · pendientes ${counts.pending} · sin encontrar ${counts.unknown} · cambiaron ${groupRecheckState.changed}`);
+  }
+  return groupRecheckState;
+}
+
+// Cada 3 h, solo las que siguen "Pendiente de aprobación" de los últimos 7 días (pocas visitas a Facebook).
+setInterval(() => {
+  if (shuttingDown || groupRecheckState.running || !groupRecheckCandidates({ onlyPending: true }).length) return;
+  recheckGroupPublications({ onlyPending: true }).catch((error) => console.error("[grupos] revisión automática falló", error.message));
+}, GROUP_RECHECK_EVERY_MS).unref();
+
 function kickDripRunner() {
   if (!dripTimer) dripTimer = setInterval(() => { runDueDrips().catch((error) => console.error("[drip] ciclo falló", error.message)); }, SCHEDULE_SECONDS * 1000);
   runDueDrips().catch(() => {});
@@ -5549,19 +5866,28 @@ server.listen(PORT, HOST, () => {
   crm.start();
   // Un reinicio no debe cortar un envío masivo: se retoman los que tienen pendientes recientes o por venir
   // (por la hora de cada pendiente, no por cuándo se creó: "Publicar pendientes ahora" sobre una de ayer cuenta).
+  let interrupted = 0;
   for (const schedule of store.schedules) {
-    const pending = (schedule.jobs || []).filter((job) => job.status === "queued" || job.status === "running");
+    // Un trabajo "en proceso" al arrancar es uno que el reinicio cortó en medio de la publicación. No se sabe si
+    // Facebook llegó a recibir el clic final: volver a ponerlo en cola podía duplicarla y dejarlo "en proceso"
+    // trababa la programación para siempre (ni se podía cancelar). Queda "sin confirmar" para revisarlo.
+    for (const job of (schedule.jobs || [])) {
+      if (job.status !== "running") continue;
+      job.status = "unconfirmed";
+      job.publishedAt = now();
+      job.lastError = "Se interrumpió por un reinicio mientras se publicaba: revisá en la red si salió.";
+      recordPublication({ target: job.target, text: job.text || schedule.text, media: job.media || schedule.media || [], origin: schedule.drip ? "drip" : "scheduler", status: "unconfirmed", error: job.lastError, scheduleId: schedule.id, jobId: job.id });
+      interrupted += 1;
+    }
+    refreshScheduleState(schedule);
+    const pending = (schedule.jobs || []).filter((job) => job.status === "queued");
     const recent = pending.some((job) => Date.now() - (Date.parse(job.runAt) || 0) < 12 * 3_600_000);
-    if (schedule.mode === "bulk" && recent && schedule.status !== "paused") {
-      for (const job of schedule.jobs) if (job.status === "running") job.status = "queued";
+    if ((schedule.bulkActive || schedule.mode === "bulk") && recent && schedule.status !== "paused") {
       console.log(`[bulk] retomando envío masivo ${schedule.id}`);
       runScheduleNow(schedule).catch((error) => console.error("[bulk] no se pudo retomar", error.message));
     }
-    // Campañas de goteo (moderado): su runner propio las retoma a medida que cada grupo vence.
-    if (schedule.drip === true && schedule.status !== "paused") {
-      for (const job of (schedule.jobs || [])) if (job.status === "running") job.status = "queued";
-    }
   }
+  if (interrupted) { console.warn(`[schedule] ${interrupted} publicación(es) cortadas por el reinicio quedaron "sin confirmar"`); persist().catch(() => {}); }
   kickDripRunner();
 });
 
@@ -5569,7 +5895,11 @@ async function shutdown() {
   shuttingDown = true;
   stopMonitor();
   stopScheduler();
+  // Se guarda lo último ANTES de cerrar la base (antes el persist() de una publicación en curso llegaba con la
+  // conexión ya cerrada y el estado del trabajo se perdía).
+  await persist().catch(() => {});
   await facebook.close();
+  await persist().catch(() => {});
   await pgStore?.close().catch(() => {});
   server.close(() => process.exit(0));
   setTimeout(() => process.exit(0), 3_000).unref();

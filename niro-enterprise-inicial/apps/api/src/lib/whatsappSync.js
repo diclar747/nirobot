@@ -30,12 +30,34 @@ function sanitizeJob(job) {
   return { id: job.id, type: job.type, status: job.status, total: job.total, processed: job.processed, failed: job.failed, message: job.message, detail: job.detail, startedAt: job.startedAt, finishedAt: job.finishedAt };
 }
 
+// Trabajos que corren en ESTE proceso. Uno "en curso" en la base que no está acá lo cortó un reinicio de la API:
+// antes quedaba PROCESSING para siempre y la organización ya no podía volver a sincronizar.
+const runningHere = new Set();
+
+// Al arrancar el servidor ninguna descarga está corriendo: las que quedaron "en curso" en la base se cortaron
+// con el reinicio. Se cierran todas de una vez (antes solo se cerraban cuando alguien volvía a abrir esa descarga,
+// y mientras tanto la pantalla la mostraba trabada).
+async function cleanupInterruptedJobs() {
+  const r = await prisma.whatsappSyncJob.updateMany({
+    where: { status: { in: ACTIVE }, id: { notIn: [...runningHere] } },
+    data: { status: 'ERROR', message: 'Se interrumpió por un reinicio del servidor. Volvé a iniciar la descarga.', finishedAt: new Date() }
+  });
+  if (r.count) console.log(`[whatsappSync] ${r.count} descarga(s) cortadas por el reinicio marcadas como interrumpidas`);
+  return r.count;
+}
+
 async function activeJob(organizationId, type) {
-  return prisma.whatsappSyncJob.findFirst({ where: { organizationId, type, status: { in: ACTIVE } }, orderBy: { startedAt: 'desc' } });
+  const job = await prisma.whatsappSyncJob.findFirst({ where: { organizationId, type, status: { in: ACTIVE } }, orderBy: { startedAt: 'desc' } });
+  if (job && !runningHere.has(job.id)) {
+    await prisma.whatsappSyncJob.update({ where: { id: job.id }, data: { status: 'ERROR', message: 'Se interrumpió por un reinicio del servidor. Volvé a iniciar la descarga.', finishedAt: new Date() } }).catch(() => {});
+    return null;
+  }
+  return job;
 }
 
 async function createJob(organizationId, type, userId) {
   const job = await prisma.whatsappSyncJob.create({ data: { organizationId, type, status: 'PROCESSING', requestedByUserId: userId || null } });
+  runningHere.add(job.id);
   emitToOrg(organizationId, 'sync:job', { job: sanitizeJob(job) });
   return job;
 }
@@ -52,6 +74,7 @@ async function progress(job, patch, { force = false } = {}) {
 
 async function finish(job, status, message, patch = {}) {
   lastEmit.delete(job.id);
+  runningHere.delete(job.id);
   const updated = await prisma.whatsappSyncJob.update({ where: { id: job.id }, data: { ...patch, status, message, finishedAt: new Date() } });
   emitToOrg(job.organizationId, 'sync:job', { job: sanitizeJob(updated) });
   await audit(prisma, { organizationId: job.organizationId, actorUserId: job.requestedByUserId, action: 'whatsapp_sync.finished', entityType: 'WhatsappSyncJob', entityId: job.id, metadata: { type: job.type, status, processed: updated.processed, failed: updated.failed, message } }).catch(() => {});
@@ -212,4 +235,4 @@ async function deleteImported(organizationId, type, userId) {
   return removed;
 }
 
-module.exports = { TYPES, FLAG, IMPORTED_TAG, getFlags, invalidateFlags, isEnabled, startJob, cancelJob, noteHistoryBatch, getState, updateSettings, deleteImported, sanitizeJob };
+module.exports = { cleanupInterruptedJobs, TYPES, FLAG, IMPORTED_TAG, getFlags, invalidateFlags, isEnabled, startJob, cancelJob, noteHistoryBatch, getState, updateSettings, deleteImported, sanitizeJob };

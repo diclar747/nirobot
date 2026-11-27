@@ -76,187 +76,191 @@ enum CallRecipientStatus {
 }
 
 model Organization {
-  id            String                @id @default(cuid())
-  name          String
-  slug          String                @unique
-  active        Boolean               @default(true)
-  planTier      String                @default("basic")
-  maxUsers      Int                   @default(20)
-  trialEndsAt   DateTime?
-  paidUntil     DateTime?
-  billingExempt Boolean               @default(false)
+  id                     String                   @id @default(cuid())
+  name                   String
+  slug                   String                   @unique
+  active                 Boolean                  @default(true)
+  planTier               String                   @default("basic")
+  maxUsers               Int                      @default(20)
+  trialEndsAt            DateTime?
+  paidUntil              DateTime?
+  billingExempt          Boolean                  @default(false)
   // Copia guardada de la foto de perfil de la cuenta de WhatsApp conectada (el link de WhatsApp vence).
-  whatsappAvatarKey String?
+  whatsappAvatarKey      String?
   // Servicios que el superadmin habilita por cliente (al menos uno). Todos entran con el QR de WhatsApp;
   // un cliente solo-Facebook ve únicamente el módulo Facebook / Instagram.
-  whatsappEnabled Boolean             @default(true)
-  facebookEnabled Boolean             @default(false)
+  whatsappEnabled        Boolean                  @default(true)
+  facebookEnabled        Boolean                  @default(false)
   // Programa de afiliados (revendedores): lo activa el superadmin a quien lo solicitó. affiliateCode arma el
   // enlace público (/r/CODIGO); affiliateRate es el % propio (vacío = el general). referredByOrgId es quien lo
   // trajo con su enlace, y no cambia nunca (primer contacto).
-  affiliateEnabled     Boolean        @default(false)
-  affiliateCode        String?        @unique
-  affiliateRate        Int?
-  affiliateRequestedAt DateTime?
-  affiliateTermsAt     DateTime?
-  referredByOrgId      String?
-  referredAt           DateTime?
-  referredBy           Organization?  @relation("OrgReferrals", fields: [referredByOrgId], references: [id], onDelete: SetNull)
-  referrals            Organization[] @relation("OrgReferrals")
-  affiliateCommissions AffiliateCommission[] @relation("AffiliateCommissionOwner")
-  referredCommissions  AffiliateCommission[] @relation("AffiliateCommissionReferred")
-  affiliatePayouts     AffiliatePayout[]
+  affiliateEnabled       Boolean                  @default(false)
+  affiliateCode          String?                  @unique
+  affiliateRate          Int?
+  affiliateRequestedAt   DateTime?
+  affiliateTermsAt       DateTime?
+  referredByOrgId        String?
+  referredAt             DateTime?
+  referredBy             Organization?            @relation("OrgReferrals", fields: [referredByOrgId], references: [id], onDelete: SetNull)
+  referrals              Organization[]           @relation("OrgReferrals")
+  affiliateCommissions   AffiliateCommission[]    @relation("AffiliateCommissionOwner")
+  referredCommissions    AffiliateCommission[]    @relation("AffiliateCommissionReferred")
+  affiliatePayouts       AffiliatePayout[]
   // Identidad verificada (solicitud de socio aprobada). Es independiente de la membresía: sigue verificado
   // aunque el plan venza, pero sin plan al día no genera comisiones.
-  affiliateVerifiedAt  DateTime?
+  affiliateVerifiedAt    DateTime?
   // Datos para recibir los retiros: { bank, accountType, accountNumber, holderName, holderDocument, extra }
   affiliatePayoutProfile Json?
-  partnerApplication   PartnerApplication?
-  crmBoards            CrmBoard[]
-  crmStageNotifications CrmStageNotification[]
-  planId        String?
-  plan          Plan?                 @relation(fields: [planId], references: [id], onDelete: SetNull)
-  billingPayments BillingPayment[]
-  platformNotices PlatformNotice[]
-  quickReplies  QuickReply[]
-  createdAt     DateTime              @default(now())
-  updatedAt     DateTime              @updatedAt
-  users         User[]
-  departments   Department[]
-  contacts      Contact[]
-  conversations Conversation[]
-  orders        Order[]
-  attachments   Attachment[]
-  settings      OrganizationSettings?
-  campaigns     Campaign[]
-  callAccounts  CallAccount[]
-  callAudios    CallAudio[]
-  callCampaigns CallCampaign[]
-  callDirectRecords CallDirectRecord[]
-  callEvents    CallEvent[]
-  callAuditLogs CallAuditLog[]
-  webhooks              ApiWebhook[]
-  apiKeys       ApiKey[]
-  aiUsageLogs   AiUsageLog[]
-  whatsappStatuses WhatsappStatus[]
-  whatsappGroups WhatsappGroup[]
-  whatsappSyncJobs WhatsappSyncJob[]
-  statusPosts   WhatsappStatusPost[]
-  statusCampaigns WhatsappStatusCampaign[]
-  outcomeCategories OutcomeCategory[]
-  outcomes          ConversationOutcome[]
-  statusViews       WhatsappStatusView[]
+  partnerApplication     PartnerApplication?
+  crmBoards              CrmBoard[]
+  crmStageNotifications  CrmStageNotification[]
+  planId                 String?
+  plan                   Plan?                    @relation(fields: [planId], references: [id], onDelete: SetNull)
+  billingPayments        BillingPayment[]
+  platformNotices        PlatformNotice[]
+  quickReplies           QuickReply[]
+  createdAt              DateTime                 @default(now())
+  updatedAt              DateTime                 @updatedAt
+  users                  User[]
+  departments            Department[]
+  contacts               Contact[]
+  conversations          Conversation[]
+  orders                 Order[]
+  attachments            Attachment[]
+  settings               OrganizationSettings?
+  campaigns              Campaign[]
+  callAccounts           CallAccount[]
+  callAudios             CallAudio[]
+  callCampaigns          CallCampaign[]
+  callDirectRecords      CallDirectRecord[]
+  callEvents             CallEvent[]
+  callAuditLogs          CallAuditLog[]
+  webhooks               ApiWebhook[]
+  apiKeys                ApiKey[]
+  aiUsageLogs            AiUsageLog[]
+  whatsappStatuses       WhatsappStatus[]
+  whatsappGroups         WhatsappGroup[]
+  whatsappSyncJobs       WhatsappSyncJob[]
+  statusPosts            WhatsappStatusPost[]
+  statusCampaigns        WhatsappStatusCampaign[]
+  outcomeCategories      OutcomeCategory[]
+  outcomes               ConversationOutcome[]
+  statusViews            WhatsappStatusView[]
   // SMS prepago: cada crédito es un SMS. El saldo se mueve solo con SmsTransaction (compras, envíos, ajustes).
-  smsBalance        Int    @default(0)
-  smsTransactions   SmsTransaction[]
-  smsPurchases      SmsPurchase[]
-  smsCampaigns      SmsCampaign[]
-  smsMessages       SmsMessage[]
-  mediaAssets       MediaAsset[]
-  internalThreads   InternalThread[]
-  internalTransfers InternalTransfer[]
-  whatsappLines     WhatsappLine[]
+  smsBalance             Int                      @default(0)
+  smsTransactions        SmsTransaction[]
+  smsPurchases           SmsPurchase[]
+  smsCampaigns           SmsCampaign[]
+  smsMessages            SmsMessage[]
+  mediaAssets            MediaAsset[]
+  internalThreads        InternalThread[]
+  internalTransfers      InternalTransfer[]
+  whatsappLines          WhatsappLine[]
   // Billetera en DINERO (₲): saldo único que sirve para WhatsApp oficial (Meta), SMS y más.
   // Se mueve SOLO con WalletTransaction (recargas, consumos, ajustes). Distinto de smsBalance (créditos, legado).
-  walletBalance        Int    @default(0)
-  walletTransactions   WalletTransaction[]
-  walletTopups         WalletTopup[]
+  walletBalance          Int                      @default(0)
+  walletTransactions     WalletTransaction[]
+  walletTopups           WalletTopup[]
   // WhatsApp OFICIAL (Meta Cloud API) — módulo separado de las líneas Baileys.
-  waOfficialAccounts   WaOfficialAccount[]
-  waOfficialTemplates  WaOfficialTemplate[]
-  waOfficialCampaigns  WaOfficialCampaign[]
-  waOfficialMessages   WaOfficialMessage[]
-  waOptIns             WaOptIn[]
+  waOfficialAccounts     WaOfficialAccount[]
+  waOfficialTemplates    WaOfficialTemplate[]
+  waOfficialCampaigns    WaOfficialCampaign[]
+  waOfficialMessages     WaOfficialMessage[]
+  waOptIns               WaOptIn[]
+  // Agenda + asistente personal (chat-contigo-mismo).
+  calendarEvents         CalendarEvent[]
+  assistantDrafts        AssistantDraft[]
+  financeMovements       FinanceMovement[]
 }
 
 model OrganizationSettings {
-  id             String       @id @default(cuid())
-  organizationId String       @unique
-  systemPrompt   String       @default("")
-  welcomeMessage String       @default("¡Hola! ¿En qué podemos ayudarte?")
-  aiEnabled      Boolean      @default(false)
-  menuOptions    Json         @default("[]")
-  botFlow        Json         @default("{}")
-  autoTranscribeAudio Boolean @default(false)
+  id                        String       @id @default(cuid())
+  organizationId            String       @unique
+  systemPrompt              String       @default("")
+  welcomeMessage            String       @default("¡Hola! ¿En qué podemos ayudarte?")
+  aiEnabled                 Boolean      @default(false)
+  menuOptions               Json         @default("[]")
+  botFlow                   Json         @default("{}")
+  autoTranscribeAudio       Boolean      @default(false)
   // Interruptor general de los avisos automáticos al cambiar de etapa en un tablero del CRM (apagado al inicio).
-  crmNotificationsEnabled Boolean @default(false)
+  crmNotificationsEnabled   Boolean      @default(false)
   // Recibir aplicaciones Android (.apk) por WhatsApp. Viene activado; la empresa lo puede apagar en Configuración.
-  allowInboundApps        Boolean @default(true)
-  syncGroupsEnabled         Boolean @default(false)
-  syncContactsEnabled       Boolean @default(false)
-  syncMessageHistoryEnabled Boolean @default(false)
-  syncAvatarsEnabled        Boolean @default(false)
-  syncStatusesEnabled       Boolean @default(false)
+  allowInboundApps          Boolean      @default(true)
+  syncGroupsEnabled         Boolean      @default(false)
+  syncContactsEnabled       Boolean      @default(false)
+  syncMessageHistoryEnabled Boolean      @default(false)
+  syncAvatarsEnabled        Boolean      @default(false)
+  syncStatusesEnabled       Boolean      @default(false)
   // Cuándo eligió la empresa qué traer de su WhatsApp (o que no quiere traer nada). Sin fecha, al conectar se le pregunta.
   syncChoiceAt              DateTime?
   // Identidad visual para las imágenes con IA: { businessName, colors, style, tone, avoid }.
-  brandProfile   Json         @default("{}")
+  brandProfile              Json         @default("{}")
   // Horario de atención: { enabled, timezone, days: { "1": [{ from, to }] }, message, pauseBot }.
-  businessHours  Json         @default("{}")
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  businessHours             Json         @default("{}")
+  organization              Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 }
 
 model User {
-  id                 String             @id @default(cuid())
-  organizationId     String?
-  name               String
-  email              String             @unique
+  id                         String                 @id @default(cuid())
+  organizationId             String?
+  name                       String
+  email                      String                 @unique
   // Para mandarle por WhatsApp la bienvenida con sus datos de acceso al crearlo (opcional).
-  phone              String?
+  phone                      String?
   // "Entrar con Google": identificador estable de la cuenta de Google (claim "sub"). Se vincula la primera vez
   // que entra con Google y no cambia nunca. googleAvatarUrl guarda la foto de Google (URL pública) para mostrarla.
-  googleId           String?            @unique
-  googleAvatarUrl    String?
-  passwordHash       String
-  role               UserRole           @default(AGENT)
+  googleId                   String?                @unique
+  googleAvatarUrl            String?
+  passwordHash               String
+  role                       UserRole               @default(AGENT)
   // Foto de perfil subida por la persona o por un administrador (storageKey "orgId/archivo").
-  avatarKey          String?
+  avatarKey                  String?
   // Titular de una solicitud de socio aprobada: muestra la estrella "Socio verificado" junto al avatar.
-  partnerVerifiedAt  DateTime?
-  active             Boolean            @default(true)
-  mustChangePassword Boolean            @default(false)
-  createdAt          DateTime           @default(now())
-  organization       Organization?      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  memberships        DepartmentMember[]
-  assigned           Conversation[]     @relation("AssignedAgent")
-  messages           Message[]
-  refreshTokens      RefreshToken[]
-  assignedOrders     Order[]            @relation("AssignedOrders")
-  campaigns          Campaign[]
-  callCampaigns      CallCampaign[]       @relation("CallCampaignCreator")
-  callAudios         CallAudio[]          @relation("CallAudioCreator")
-  callAccounts       CallAccount[]        @relation("CallAccountCreator")
-  callDirectRecords  CallDirectRecord[]   @relation("CallDirectRecordCreator")
-  apiKeys            ApiKey[]
-  pushSubscriptions  PushSubscription[]
-  permissions        Json?
-  quickReplies       QuickReply[]
-  conversationReads  ConversationRead[]
+  partnerVerifiedAt          DateTime?
+  active                     Boolean                @default(true)
+  mustChangePassword         Boolean                @default(false)
+  createdAt                  DateTime               @default(now())
+  organization               Organization?          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  memberships                DepartmentMember[]
+  assigned                   Conversation[]         @relation("AssignedAgent")
+  messages                   Message[]
+  refreshTokens              RefreshToken[]
+  assignedOrders             Order[]                @relation("AssignedOrders")
+  campaigns                  Campaign[]
+  callCampaigns              CallCampaign[]         @relation("CallCampaignCreator")
+  callAudios                 CallAudio[]            @relation("CallAudioCreator")
+  callAccounts               CallAccount[]          @relation("CallAccountCreator")
+  callDirectRecords          CallDirectRecord[]     @relation("CallDirectRecordCreator")
+  apiKeys                    ApiKey[]
+  pushSubscriptions          PushSubscription[]
+  permissions                Json?
+  quickReplies               QuickReply[]
+  conversationReads          ConversationRead[]
   // Auto chat: los chats nuevos sin asignar le llegan solos (sin que un administrador se los transfiera).
-  autoChat           Boolean            @default(false)
+  autoChat                   Boolean                @default(false)
   // Multicanal: líneas de WhatsApp que atiende este agente. Vacío = TODAS las líneas (comportamiento histórico).
   // Para la línea por defecto se usa su id (= organizationId); las conversaciones con lineId null son de esa línea.
-  lineIds            String[]           @default([])
-  outcomes           ConversationOutcome[] @relation("OutcomeAgent")
-  callSurveyOptions  CallSurveyOption[]
-  internalThreads    InternalThreadMember[]
-  internalMessages   InternalMessage[]
-  internalTransfersSent      InternalTransfer[] @relation("InternalTransferFrom")
-  internalTransfersRequested InternalTransfer[] @relation("InternalTransferRequester")
-  internalTransfersReceived  InternalTransfer[] @relation("InternalTransferTo")
-  internalTransfersAccepted  InternalTransfer[] @relation("InternalTransferAcceptedBy")
+  lineIds                    String[]               @default([])
+  outcomes                   ConversationOutcome[]  @relation("OutcomeAgent")
+  callSurveyOptions          CallSurveyOption[]
+  internalThreads            InternalThreadMember[]
+  internalMessages           InternalMessage[]
+  internalTransfersSent      InternalTransfer[]     @relation("InternalTransferFrom")
+  internalTransfersRequested InternalTransfer[]     @relation("InternalTransferRequester")
+  internalTransfersReceived  InternalTransfer[]     @relation("InternalTransferTo")
+  internalTransfersAccepted  InternalTransfer[]     @relation("InternalTransferAcceptedBy")
 }
 
 model Department {
-  id             String             @id @default(cuid())
-  organizationId String
-  name           String
-  description    String?
-  createdAt      DateTime           @default(now())
-  organization   Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  members        DepartmentMember[]
-  conversations  Conversation[]
-  surveyOptions  CallSurveyOption[]
+  id                String             @id @default(cuid())
+  organizationId    String
+  name              String
+  description       String?
+  createdAt         DateTime           @default(now())
+  organization      Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  members           DepartmentMember[]
+  conversations     Conversation[]
+  surveyOptions     CallSurveyOption[]
   internalTransfers InternalTransfer[]
 
   @@unique([organizationId, name])
@@ -273,30 +277,30 @@ model DepartmentMember {
 }
 
 model Contact {
-  id                 String              @id @default(cuid())
-  organizationId     String
-  name               String?
-  phone              String?
-  email              String?
-  externalId         String?
-  avatarUrl          String?
-  tags               String[]            @default([])
-  createdAt          DateTime            @default(now())
-  organization       Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  conversations      Conversation[]
-  orders             Order[]
-  crmCards           CrmCard[]
-  campaignRecipients CampaignRecipient[]
+  id                     String                  @id @default(cuid())
+  organizationId         String
+  name                   String?
+  phone                  String?
+  email                  String?
+  externalId             String?
+  avatarUrl              String?
+  tags                   String[]                @default([])
+  createdAt              DateTime                @default(now())
+  organization           Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  conversations          Conversation[]
+  orders                 Order[]
+  crmCards               CrmCard[]
+  campaignRecipients     CampaignRecipient[]
   callCampaignRecipients CallCampaignRecipient[]
-  callSurveyResponses CallSurveyResponse[]
-  directCallRecords CallDirectRecord[]
-  whatsappStatuses WhatsappStatus[]
-  outcomes ConversationOutcome[]
-  callConsentStatus String? @default("UNKNOWN")
-  callConsentAt DateTime?
-  callConsentSource String?
-  callOptedOutAt DateTime?
-  callOptOutSource String?
+  callSurveyResponses    CallSurveyResponse[]
+  directCallRecords      CallDirectRecord[]
+  whatsappStatuses       WhatsappStatus[]
+  outcomes               ConversationOutcome[]
+  callConsentStatus      String?                 @default("UNKNOWN")
+  callConsentAt          DateTime?
+  callConsentSource      String?
+  callOptedOutAt         DateTime?
+  callOptOutSource       String?
 
   @@index([organizationId, phone])
   @@index([organizationId, externalId])
@@ -305,35 +309,36 @@ model Contact {
 }
 
 model Conversation {
-  id             String               @id @default(cuid())
-  organizationId String
-  contactId      String
-  departmentId   String?
-  assignedToId   String?
-  subject        String?
-  status         ConversationStatus   @default(OPEN)
-  priority       ConversationPriority @default(NORMAL)
-  channel        String               @default("web")
+  id                String                @id @default(cuid())
+  organizationId    String
+  contactId         String
+  departmentId      String?
+  assignedToId      String?
+  subject           String?
+  status            ConversationStatus    @default(OPEN)
+  priority          ConversationPriority  @default(NORMAL)
+  channel           String                @default("web")
   // Línea de WhatsApp a la que pertenece el chat. null = la línea por defecto de la organización (todo el
   // historial previo al multicanal queda así; el código resuelve null → línea por defecto). Lo usa la fase 3+.
-  lineId         String?
-  widgetToken    String?              @unique
-  tags           String[]             @default([])
+  lineId            String?
+  widgetToken       String?               @unique
+  tags              String[]              @default([])
   // "Limpiar tablero" del embudo: la conversación sigue en la bandeja, pero no aparece en el tablero hasta que
   // se restaura o el cliente vuelve a escribir.
-  crmArchivedAt  DateTime?
-  createdAt      DateTime             @default(now())
-  updatedAt      DateTime             @updatedAt
-  organization   Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  contact        Contact              @relation(fields: [contactId], references: [id], onDelete: Cascade)
-  department     Department?          @relation(fields: [departmentId], references: [id], onDelete: SetNull)
-  assignedTo     User?                @relation("AssignedAgent", fields: [assignedToId], references: [id], onDelete: SetNull)
-  line           WhatsappLine?        @relation(fields: [lineId], references: [id], onDelete: SetNull)
-  messages       Message[]
-  orders         Order[]
-  crmCards       CrmCard[]
+  crmArchivedAt     DateTime?
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+  organization      Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  contact           Contact               @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  department        Department?           @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  assignedTo        User?                 @relation("AssignedAgent", fields: [assignedToId], references: [id], onDelete: SetNull)
+  line              WhatsappLine?         @relation(fields: [lineId], references: [id], onDelete: SetNull)
+  messages          Message[]
+  orders            Order[]
+  crmCards          CrmCard[]
   directCallRecords CallDirectRecord[]
-  outcomes       ConversationOutcome[]
+  outcomes          ConversationOutcome[]
+  reads             ConversationRead[]
 
   @@index([organizationId, status, updatedAt])
   @@index([organizationId, updatedAt])
@@ -342,7 +347,6 @@ model Conversation {
   @@index([assignedToId])
   @@index([departmentId])
   @@index([tags], type: Gin)
-  reads          ConversationRead[]
 }
 
 model Message {
@@ -367,7 +371,7 @@ model Message {
   staffOnly       Boolean          @default(false)
   createdAt       DateTime         @default(now())
   conversation    Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
-  campaign       Campaign?        @relation(fields: [campaignId], references: [id], onDelete: SetNull)
+  campaign        Campaign?        @relation(fields: [campaignId], references: [id], onDelete: SetNull)
   apiKey          ApiKey?          @relation(fields: [apiKeyId], references: [id], onDelete: SetNull)
   sender          User?            @relation(fields: [senderUserId], references: [id], onDelete: SetNull)
   attachment      Attachment?
@@ -380,20 +384,20 @@ model Message {
 }
 
 model Attachment {
-  id             String       @id @default(cuid())
-  organizationId String
-  messageId      String?      @unique
+  id                String           @id @default(cuid())
+  organizationId    String
+  messageId         String?          @unique
   // Adjunto del chat interno entre usuarios (en vez de un mensaje de un cliente).
-  internalMessageId String?   @unique
-  fileName       String
-  mimeType       String
-  size           Int
-  storageKey     String
-  createdAt      DateTime     @default(now())
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  message        Message?     @relation(fields: [messageId], references: [id], onDelete: Cascade)
-  internalMessage InternalMessage? @relation(fields: [internalMessageId], references: [id], onDelete: Cascade)
-  campaign       Campaign?
+  internalMessageId String?          @unique
+  fileName          String
+  mimeType          String
+  size              Int
+  storageKey        String
+  createdAt         DateTime         @default(now())
+  organization      Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  message           Message?         @relation(fields: [messageId], references: [id], onDelete: Cascade)
+  internalMessage   InternalMessage? @relation(fields: [internalMessageId], references: [id], onDelete: Cascade)
+  campaign          Campaign?
 
   @@index([organizationId])
 }
@@ -450,107 +454,107 @@ model CampaignRecipient {
 }
 
 model CallAccount {
-  id              String   @id @default(cuid())
-  organizationId  String
-  name            String
-  phoneNumber     String?
-  status          String   @default("DISCONNECTED")
-  sessionReference String?
-  lastError       String?
-  createdByUserId String?
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
-  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  createdBy       User?    @relation("CallAccountCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)
-  campaigns       CallCampaign[]
-  attempts        CallAttempt[]
+  id                String             @id @default(cuid())
+  organizationId    String
+  name              String
+  phoneNumber       String?
+  status            String             @default("DISCONNECTED")
+  sessionReference  String?
+  lastError         String?
+  createdByUserId   String?
+  createdAt         DateTime           @default(now())
+  updatedAt         DateTime           @updatedAt
+  organization      Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy         User?              @relation("CallAccountCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  campaigns         CallCampaign[]
+  attempts          CallAttempt[]
   directCallRecords CallDirectRecord[]
 
   @@index([organizationId, status, updatedAt])
 }
 
 model CallAudio {
-  id              String   @id @default(cuid())
-  organizationId  String
-  name            String
-  description     String?
-  storageKey      String
-  mimeType        String
-  size            Int
-  durationSeconds Int?
-  processingStatus String  @default("READY")
-  source          String  @default("UPLOAD")
-  provider        String?
-  voice           String?
-  language        String?
-  createdByUserId String?
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
-  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  createdBy       User?    @relation("CallAudioCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)
-  campaigns       CallCampaign[]
-  attempts        CallAttempt[]
+  id               String         @id @default(cuid())
+  organizationId   String
+  name             String
+  description      String?
+  storageKey       String
+  mimeType         String
+  size             Int
+  durationSeconds  Int?
+  processingStatus String         @default("READY")
+  source           String         @default("UPLOAD")
+  provider         String?
+  voice            String?
+  language         String?
+  createdByUserId  String?
+  createdAt        DateTime       @default(now())
+  updatedAt        DateTime       @updatedAt
+  organization     Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdBy        User?          @relation("CallAudioCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  campaigns        CallCampaign[]
+  attempts         CallAttempt[]
 
   @@index([organizationId, processingStatus, createdAt])
 }
 
 model CallCampaign {
-  id                    String            @id @default(cuid())
-  organizationId        String
-  name                  String
-  description           String?
-  campaignType          String            @default("COMMERCIAL")
-  accountId             String
-  audioId               String
-  status                CallCampaignStatus @default(DRAFT)
-  scheduledAt           DateTime?
-  startedAt             DateTime?
-  completedAt           DateTime?
-  timezone              String            @default("America/Asuncion")
-  maxConcurrent         Int               @default(1)
-  pauseBetweenSeconds   Int               @default(10)
-  maxAttempts           Int               @default(1)
-  answerTimeoutSeconds  Int               @default(30)
-  retryDelaySeconds     Int               @default(300)
-  allowedFrom           String?
-  allowedTo             String?
-  surveyEnabled         Boolean           @default(false)
-  surveyQuestion        String?
-  surveyResponseMethod   String            @default("WHATSAPP")
-  surveyExpiresAt       DateTime?
-  createdByUserId       String?
-  createdAt              DateTime          @default(now())
-  updatedAt              DateTime          @updatedAt
-  organization          Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  account               CallAccount       @relation(fields: [accountId], references: [id], onDelete: Restrict)
-  audio                 CallAudio         @relation(fields: [audioId], references: [id], onDelete: Restrict)
-  createdBy             User?             @relation("CallCampaignCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)
-  recipients            CallCampaignRecipient[]
-  attempts              CallAttempt[]
-  survey                CallSurvey?
-  surveyResponses       CallSurveyResponse[]
-  events                CallEvent[]
-  auditLogs             CallAuditLog[]
+  id                   String                  @id @default(cuid())
+  organizationId       String
+  name                 String
+  description          String?
+  campaignType         String                  @default("COMMERCIAL")
+  accountId            String
+  audioId              String
+  status               CallCampaignStatus      @default(DRAFT)
+  scheduledAt          DateTime?
+  startedAt            DateTime?
+  completedAt          DateTime?
+  timezone             String                  @default("America/Asuncion")
+  maxConcurrent        Int                     @default(1)
+  pauseBetweenSeconds  Int                     @default(10)
+  maxAttempts          Int                     @default(1)
+  answerTimeoutSeconds Int                     @default(30)
+  retryDelaySeconds    Int                     @default(300)
+  allowedFrom          String?
+  allowedTo            String?
+  surveyEnabled        Boolean                 @default(false)
+  surveyQuestion       String?
+  surveyResponseMethod String                  @default("WHATSAPP")
+  surveyExpiresAt      DateTime?
+  createdByUserId      String?
+  createdAt            DateTime                @default(now())
+  updatedAt            DateTime                @updatedAt
+  organization         Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  account              CallAccount             @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  audio                CallAudio               @relation(fields: [audioId], references: [id], onDelete: Restrict)
+  createdBy            User?                   @relation("CallCampaignCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)
+  recipients           CallCampaignRecipient[]
+  attempts             CallAttempt[]
+  survey               CallSurvey?
+  surveyResponses      CallSurveyResponse[]
+  events               CallEvent[]
+  auditLogs            CallAuditLog[]
 
   @@index([organizationId, status, createdAt])
   @@index([accountId, status])
 }
 
 model CallCampaignRecipient {
-  id              String             @id @default(cuid())
-  campaignId      String
-  contactId       String
-  phoneNumber     String
-  status          CallRecipientStatus @default(PENDING)
-  attemptCount    Int                @default(0)
-  lastAttemptAt   DateTime?
-  nextAttemptAt   DateTime?
-  finalResult     String?
-  createdAt       DateTime           @default(now())
-  updatedAt       DateTime           @updatedAt
-  campaign        CallCampaign       @relation(fields: [campaignId], references: [id], onDelete: Cascade)
-  contact         Contact            @relation(fields: [contactId], references: [id], onDelete: Cascade)
-  attempts        CallAttempt[]
+  id            String              @id @default(cuid())
+  campaignId    String
+  contactId     String
+  phoneNumber   String
+  status        CallRecipientStatus @default(PENDING)
+  attemptCount  Int                 @default(0)
+  lastAttemptAt DateTime?
+  nextAttemptAt DateTime?
+  finalResult   String?
+  createdAt     DateTime            @default(now())
+  updatedAt     DateTime            @updatedAt
+  campaign      CallCampaign        @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  contact       Contact             @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  attempts      CallAttempt[]
 
   @@unique([campaignId, contactId])
   @@index([campaignId, status, nextAttemptAt])
@@ -558,28 +562,28 @@ model CallCampaignRecipient {
 }
 
 model CallAttempt {
-  id                 String             @id @default(cuid())
-  campaignId         String
-  campaignContactId  String
-  accountId          String
-  audioId            String?
-  attemptNumber      Int
-  status             CallRecipientStatus @default(STARTING)
-  callId             String?
-  startedAt          DateTime           @default(now())
-  answeredAt         DateTime?
-  finishedAt         DateTime?
-  durationSeconds    Int?
-  errorCode          String?
-  errorMessage       String?
-  providerEventData  Json?
-  createdAt          DateTime           @default(now())
-  campaign           CallCampaign       @relation(fields: [campaignId], references: [id], onDelete: Cascade)
-  campaignContact    CallCampaignRecipient @relation(fields: [campaignContactId], references: [id], onDelete: Cascade)
-  account            CallAccount        @relation(fields: [accountId], references: [id], onDelete: Restrict)
-  audio              CallAudio?         @relation(fields: [audioId], references: [id], onDelete: SetNull)
-  surveyResponses    CallSurveyResponse[]
-  events             CallEvent[]
+  id                String                @id @default(cuid())
+  campaignId        String
+  campaignContactId String
+  accountId         String
+  audioId           String?
+  attemptNumber     Int
+  status            CallRecipientStatus   @default(STARTING)
+  callId            String?
+  startedAt         DateTime              @default(now())
+  answeredAt        DateTime?
+  finishedAt        DateTime?
+  durationSeconds   Int?
+  errorCode         String?
+  errorMessage      String?
+  providerEventData Json?
+  createdAt         DateTime              @default(now())
+  campaign          CallCampaign          @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  campaignContact   CallCampaignRecipient @relation(fields: [campaignContactId], references: [id], onDelete: Cascade)
+  account           CallAccount           @relation(fields: [accountId], references: [id], onDelete: Restrict)
+  audio             CallAudio?            @relation(fields: [audioId], references: [id], onDelete: SetNull)
+  surveyResponses   CallSurveyResponse[]
+  events            CallEvent[]
 
   @@index([campaignId, createdAt])
   @@index([campaignContactId, attemptNumber])
@@ -608,7 +612,7 @@ model CallDirectRecord {
   organization      Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   account           CallAccount         @relation(fields: [accountId], references: [id], onDelete: Restrict)
   contact           Contact?            @relation(fields: [contactId], references: [id], onDelete: SetNull)
-  conversation      Conversation?      @relation(fields: [conversationId], references: [id], onDelete: SetNull)
+  conversation      Conversation?       @relation(fields: [conversationId], references: [id], onDelete: SetNull)
   createdBy         User?               @relation("CallDirectRecordCreator", fields: [createdByUserId], references: [id], onDelete: SetNull)
 
   @@index([organizationId, createdAt])
@@ -618,13 +622,13 @@ model CallDirectRecord {
 }
 
 model CallSurvey {
-  id             String   @id @default(cuid())
-  campaignId     String   @unique
+  id             String               @id @default(cuid())
+  campaignId     String               @unique
   question       String
-  responseMethod String   @default("WHATSAPP")
+  responseMethod String               @default("WHATSAPP")
   expiresAt      DateTime?
-  createdAt      DateTime @default(now())
-  campaign       CallCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  createdAt      DateTime             @default(now())
+  campaign       CallCampaign         @relation(fields: [campaignId], references: [id], onDelete: Cascade)
   options        CallSurveyOption[]
   responses      CallSurveyResponse[]
 }
@@ -648,18 +652,18 @@ model CallSurveyOption {
 }
 
 model CallSurveyResponse {
-  id              String   @id @default(cuid())
+  id              String       @id @default(cuid())
   surveyId        String
   campaignId      String
   contactId       String
   attemptId       String?
   responseValue   String
   responseChannel String
-  status          String   @default("RESPONDED")
-  respondedAt     DateTime @default(now())
-  survey          CallSurvey @relation(fields: [surveyId], references: [id], onDelete: Cascade)
+  status          String       @default("RESPONDED")
+  respondedAt     DateTime     @default(now())
+  survey          CallSurvey   @relation(fields: [surveyId], references: [id], onDelete: Cascade)
   campaign        CallCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
-  contact         Contact @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  contact         Contact      @relation(fields: [contactId], references: [id], onDelete: Cascade)
   attempt         CallAttempt? @relation(fields: [attemptId], references: [id], onDelete: SetNull)
 
   @@index([campaignId, respondedAt])
@@ -667,23 +671,23 @@ model CallSurveyResponse {
 }
 
 model CallEvent {
-  id          String   @id @default(cuid())
+  id             String       @id @default(cuid())
   organizationId String
-  campaignId  String
-  attemptId   String?
-  eventType   String
-  eventPayload Json?
-  createdAt   DateTime @default(now())
-  organization Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  campaign    CallCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
-  attempt     CallAttempt? @relation(fields: [attemptId], references: [id], onDelete: SetNull)
+  campaignId     String
+  attemptId      String?
+  eventType      String
+  eventPayload   Json?
+  createdAt      DateTime     @default(now())
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  campaign       CallCampaign @relation(fields: [campaignId], references: [id], onDelete: Cascade)
+  attempt        CallAttempt? @relation(fields: [attemptId], references: [id], onDelete: SetNull)
 
   @@index([organizationId, createdAt])
   @@index([campaignId, createdAt])
 }
 
 model CallAuditLog {
-  id             String   @id @default(cuid())
+  id             String        @id @default(cuid())
   organizationId String
   campaignId     String?
   userId         String?
@@ -691,8 +695,8 @@ model CallAuditLog {
   entityType     String
   entityId       String?
   details        Json?
-  createdAt      DateTime @default(now())
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdAt      DateTime      @default(now())
+  organization   Organization  @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   campaign       CallCampaign? @relation(fields: [campaignId], references: [id], onDelete: Cascade)
 
   @@index([organizationId, createdAt])
@@ -870,7 +874,7 @@ model WhatsappStatus {
 // Estados que la organización publica desde Nirobot (texto o imagen), inmediatos o programados.
 // La cola vive en esta tabla: un worker reclama de forma atómica las publicaciones vencidas.
 model WhatsappStatusPost {
-  id                 String       @id @default(cuid())
+  id                 String                  @id @default(cuid())
   organizationId     String
   createdByUserId    String?
   contentType        String
@@ -881,9 +885,9 @@ model WhatsappStatusPost {
   backgroundColor    String?
   fontStyle          Int?
   audienceType       String
-  audienceTags       String[]     @default([])
-  audienceContactIds String[]     @default([])
-  audienceCount      Int          @default(0)
+  audienceTags       String[]                @default([])
+  audienceContactIds String[]                @default([])
+  audienceCount      Int                     @default(0)
   publicationMode    String
   scheduledAt        DateTime?
   publishedAt        DateTime?
@@ -892,10 +896,10 @@ model WhatsappStatusPost {
   nextAttemptAt      DateTime?
   waMessageId        String?
   errorMessage       String?
-  retryCount         Int          @default(0)
-  createdAt          DateTime     @default(now())
-  updatedAt          DateTime     @updatedAt
-  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  retryCount         Int                     @default(0)
+  createdAt          DateTime                @default(now())
+  updatedAt          DateTime                @updatedAt
+  organization       Organization            @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   campaignId         String?
   sequence           Int?
   attempts           WhatsappStatusAttempt[]
@@ -909,19 +913,19 @@ model WhatsappStatusPost {
 // Campaña de estados: una serie de publicaciones que salen solas cada N horas.
 // Cada ítem es un WhatsappStatusPost programado; pausar la campaña detiene al worker.
 model WhatsappStatusCampaign {
-  id               String       @id @default(cuid())
-  organizationId   String
-  createdByUserId  String?
-  name             String
-  intervalHours    Int
-  startAt          DateTime
-  replacePrevious  Boolean      @default(false)
-  status           String       @default("active")
-  totalItems       Int
-  createdAt        DateTime     @default(now())
-  updatedAt        DateTime     @updatedAt
-  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  posts            WhatsappStatusPost[]
+  id              String               @id @default(cuid())
+  organizationId  String
+  createdByUserId String?
+  name            String
+  intervalHours   Int
+  startAt         DateTime
+  replacePrevious Boolean              @default(false)
+  status          String               @default("active")
+  totalItems      Int
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+  organization    Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  posts           WhatsappStatusPost[]
 
   @@index([organizationId, status])
 }
@@ -938,7 +942,6 @@ model WhatsappStatusAttempt {
 
   @@index([postId])
 }
-
 
 // Cobro del plan mensual (Winsap: link de pago con tarjeta / QR Bancard).
 model BillingPayment {
@@ -966,16 +969,16 @@ model BillingPayment {
 
 // Avisos del superadmin hacia los clientes. audience: all | trial | active | expired | org
 model PlatformNotice {
-  id             String               @id @default(cuid())
-  audience       String               @default("all")
-  organizationId String?
-  title          String
-  body           String               @db.Text
-  level          String               @default("info") // info | warning | success
+  id              String               @id @default(cuid())
+  audience        String               @default("all")
+  organizationId  String?
+  title           String
+  body            String               @db.Text
+  level           String               @default("info") // info | warning | success
   createdByUserId String?
-  createdAt      DateTime             @default(now())
-  organization   Organization?        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  reads          PlatformNoticeRead[]
+  createdAt       DateTime             @default(now())
+  organization    Organization?        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  reads           PlatformNoticeRead[]
 
   @@index([createdAt])
 }
@@ -990,28 +993,26 @@ model PlatformNoticeRead {
   @@unique([noticeId, userId])
 }
 
-
 // Planes de suscripción (editables desde el superadmin). maxAgents = agentes ADEMÁS del propietario.
 model Plan {
-  id          String         @id @default(cuid())
-  name        String
-  description String?
-  priceGs     Int
-  maxAgents   Int
+  id            String         @id @default(cuid())
+  name          String
+  description   String?
+  priceGs       Int
+  maxAgents     Int
   // Líneas de WhatsApp que puede conectar el cliente (números distintos). 1 = comportamiento histórico (una sola línea).
   // El tope se valida al conectar una línea nueva (fase 2+); los planes existentes quedan en 1 por la migración.
-  maxLines    Int            @default(1)
+  maxLines      Int            @default(1)
   // Qué incluye: whatsapp | social (Facebook/Instagram) | combined (los dos). Al pagar se habilitan esos módulos.
-  modules     String         @default("whatsapp")
-  features    String[]       @default([])
-  active      Boolean        @default(true)
-  popular     Boolean        @default(false)
-  sortOrder   Int            @default(0)
-  createdAt   DateTime       @default(now())
-  updatedAt   DateTime       @updatedAt
+  modules       String         @default("whatsapp")
+  features      String[]       @default([])
+  active        Boolean        @default(true)
+  popular       Boolean        @default(false)
+  sortOrder     Int            @default(0)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
   organizations Organization[]
 }
-
 
 // Una línea de WhatsApp conectada a la organización (un número). Hasta el multicanal había exactamente una
 // sesión por organización, en SESSION_ROOT/<organizationId>. Para no migrar esas carpetas, la línea "por
@@ -1040,7 +1041,6 @@ model WhatsappLine {
   @@index([organizationId, position])
 }
 
-
 // Respuestas rápidas del chat: se despliegan escribiendo "/" y el atajo.
 model QuickReply {
   id              String       @id @default(cuid())
@@ -1060,7 +1060,6 @@ model QuickReply {
   @@unique([organizationId, shortcut])
   @@index([organizationId, usageCount])
 }
-
 
 // Hasta cuándo leyó cada usuario cada conversación (mensajes entrantes posteriores = no leídos).
 // Chat interno entre usuarios de la misma empresa (pestaña "Internas" del Inbox): un hilo por pareja de usuarios.
@@ -1088,28 +1087,28 @@ model InternalThreadMember {
   // Hasta cuándo le llegaron los mensajes (tenía la app abierta): ✓✓ gris. lastReadAt = ✓✓ azul.
   lastDeliveredAt DateTime?
   thread          InternalThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
-  user       User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user            User           @relation(fields: [userId], references: [id], onDelete: Cascade)
 
   @@id([threadId, userId])
   @@index([userId])
 }
 
 model InternalMessage {
-  id           String         @id @default(cuid())
+  id           String            @id @default(cuid())
   threadId     String
   senderUserId String
   content      String
   // message = escrito por una persona; event = aviso del sistema ("transfirió…", "aceptó…");
   // transfer = tarjeta con la conversación transferida (en el chat que la recibe).
-  kind         String         @default("message")
+  kind         String            @default("message")
   transferId   String?
   // Nota de voz grabada en el chat (no un archivo de audio adjuntado).
-  voice        Boolean        @default(false)
+  voice        Boolean           @default(false)
   // [{ userId, emoji }]: una reacción por persona.
-  reactions    Json           @default("[]")
-  createdAt    DateTime       @default(now())
-  thread       InternalThread @relation(fields: [threadId], references: [id], onDelete: Cascade)
-  sender       User           @relation(fields: [senderUserId], references: [id], onDelete: Cascade)
+  reactions    Json              @default("[]")
+  createdAt    DateTime          @default(now())
+  thread       InternalThread    @relation(fields: [threadId], references: [id], onDelete: Cascade)
+  sender       User              @relation(fields: [senderUserId], references: [id], onDelete: Cascade)
   transfer     InternalTransfer? @relation(fields: [transferId], references: [id], onDelete: SetNull)
   attachment   Attachment?
 
@@ -1119,7 +1118,7 @@ model InternalMessage {
 // Transferencia de un chat interno: quien la hace (from) le pasa a otra persona (to) o a un área su conversación con
 // requester. Al aceptarla, la conversación sigue entre requester y quien aceptó, con el historial anterior a la vista.
 model InternalTransfer {
-  id             String         @id @default(cuid())
+  id             String            @id @default(cuid())
   organizationId String
   sourceThreadId String
   fromUserId     String
@@ -1128,19 +1127,19 @@ model InternalTransfer {
   departmentId   String?
   note           String?
   // pending | accepted | rejected | cancelled
-  status         String         @default("pending")
+  status         String            @default("pending")
   acceptedById   String?
   targetThreadId String?
-  createdAt      DateTime       @default(now())
+  createdAt      DateTime          @default(now())
   respondedAt    DateTime?
-  organization   Organization   @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  sourceThread   InternalThread @relation("InternalTransferSource", fields: [sourceThreadId], references: [id], onDelete: Cascade)
-  targetThread   InternalThread? @relation("InternalTransferTarget", fields: [targetThreadId], references: [id], onDelete: SetNull)
-  fromUser       User           @relation("InternalTransferFrom", fields: [fromUserId], references: [id], onDelete: Cascade)
-  requester      User           @relation("InternalTransferRequester", fields: [requesterId], references: [id], onDelete: Cascade)
-  toUser         User?          @relation("InternalTransferTo", fields: [toUserId], references: [id], onDelete: SetNull)
-  acceptedBy     User?          @relation("InternalTransferAcceptedBy", fields: [acceptedById], references: [id], onDelete: SetNull)
-  department     Department?    @relation(fields: [departmentId], references: [id], onDelete: SetNull)
+  organization   Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  sourceThread   InternalThread    @relation("InternalTransferSource", fields: [sourceThreadId], references: [id], onDelete: Cascade)
+  targetThread   InternalThread?   @relation("InternalTransferTarget", fields: [targetThreadId], references: [id], onDelete: SetNull)
+  fromUser       User              @relation("InternalTransferFrom", fields: [fromUserId], references: [id], onDelete: Cascade)
+  requester      User              @relation("InternalTransferRequester", fields: [requesterId], references: [id], onDelete: Cascade)
+  toUser         User?             @relation("InternalTransferTo", fields: [toUserId], references: [id], onDelete: SetNull)
+  acceptedBy     User?             @relation("InternalTransferAcceptedBy", fields: [acceptedById], references: [id], onDelete: SetNull)
+  department     Department?       @relation(fields: [departmentId], references: [id], onDelete: SetNull)
   messages       InternalMessage[]
 
   @@index([organizationId, status])
@@ -1163,15 +1162,15 @@ model ConversationRead {
 // Categorías de gestión que crea cada empresa (venta cerrada, venta perdida, cotización enviada…).
 // kind resume el resultado para las estadísticas: WON (venta), LOST (venta perdida), QUOTE (cotización), OTHER.
 model OutcomeCategory {
-  id             String   @id @default(cuid())
+  id             String                @id @default(cuid())
   organizationId String
   name           String
-  kind           String   @default("OTHER")
-  requiresAmount Boolean  @default(false)
-  color          String   @default("#64748b")
-  sortOrder      Int      @default(0)
-  active         Boolean  @default(true)
-  createdAt      DateTime @default(now())
+  kind           String                @default("OTHER")
+  requiresAmount Boolean               @default(false)
+  color          String                @default("#64748b")
+  sortOrder      Int                   @default(0)
+  active         Boolean               @default(true)
+  createdAt      DateTime              @default(now())
   organization   Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   outcomes       ConversationOutcome[]
 
@@ -1182,7 +1181,7 @@ model OutcomeCategory {
 // Gestión registrada por un agente sobre una conversación: cierre (con o sin venta) o avance (p. ej. cotización enviada).
 // Guarda copia del nombre de la categoría y del agente para que el historial no cambie si luego se renombran o borran.
 model ConversationOutcome {
-  id                 String   @id @default(cuid())
+  id                 String           @id @default(cuid())
   organizationId     String
   conversationId     String
   contactId          String?
@@ -1190,11 +1189,11 @@ model ConversationOutcome {
   agentName          String
   categoryId         String?
   categoryName       String
-  kind               String   @default("OTHER")
-  amount             Decimal? @db.Decimal(14, 2)
+  kind               String           @default("OTHER")
+  amount             Decimal?         @db.Decimal(14, 2)
   note               String?
-  closedConversation Boolean  @default(false)
-  createdAt          DateTime @default(now())
+  closedConversation Boolean          @default(false)
+  createdAt          DateTime         @default(now())
   organization       Organization     @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   conversation       Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
   contact            Contact?         @relation(fields: [contactId], references: [id], onDelete: SetNull)
@@ -1210,7 +1209,7 @@ model ConversationOutcome {
 // así sirve para los publicados desde Nirobot y para los subidos desde el teléfono. Solo hay datos de quienes
 // tienen activadas las confirmaciones de lectura: WhatsApp no informa las vistas de los demás.
 model WhatsappStatusView {
-  id             String    @id @default(cuid())
+  id             String       @id @default(cuid())
   organizationId String
   waMessageId    String
   viewerJid      String
@@ -1220,8 +1219,8 @@ model WhatsappStatusView {
   viewedAt       DateTime?
   reaction       String?
   reactedAt      DateTime?
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @updatedAt
+  createdAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@unique([organizationId, waMessageId, viewerJid])
@@ -1230,7 +1229,7 @@ model WhatsappStatusView {
 
 // Libro de saldo SMS: type = PURCHASE | CONSUMPTION | REFUND | ADJUSTMENT. amount es con signo (+ suma, - resta).
 model SmsTransaction {
-  id              String   @id @default(cuid())
+  id              String       @id @default(cuid())
   organizationId  String
   type            String
   amount          Int
@@ -1238,7 +1237,7 @@ model SmsTransaction {
   note            String?
   reference       String?
   createdByUserId String?
-  createdAt       DateTime @default(now())
+  createdAt       DateTime     @default(now())
   organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@index([organizationId, createdAt])
@@ -1246,13 +1245,13 @@ model SmsTransaction {
 
 // Recarga de saldo. source = CARD (pago en línea con Winsap) | ADMIN (asignada por el superadmin).
 model SmsPurchase {
-  id              String   @id @default(cuid())
+  id              String       @id @default(cuid())
   organizationId  String
   credits         Int
   unitPrice       Int
   amount          Int
-  status          String   @default("pending") // pending | paid | failed | expired
-  source          String   @default("CARD")
+  status          String       @default("pending") // pending | paid | failed | expired
+  source          String       @default("CARD")
   winsapLinkId    String?
   winsapLinkToken String?
   paymentUrl      String?
@@ -1262,7 +1261,7 @@ model SmsPurchase {
   createdByUserId String?
   paidAt          DateTime?
   raw             Json?
-  createdAt       DateTime @default(now())
+  createdAt       DateTime     @default(now())
   organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@index([organizationId, createdAt])
@@ -1270,44 +1269,44 @@ model SmsPurchase {
 }
 
 model SmsCampaign {
-  id               String   @id @default(cuid())
-  organizationId   String
-  name             String
-  message          String   @db.Text
-  stripAccents     Boolean  @default(true)
-  source           String   @default("CAMPAIGN") // CAMPAIGN | QUICK
-  status           String   @default("DRAFT")    // DRAFT | SCHEDULED | SENDING | PAUSED | COMPLETED | CANCELLED
-  pauseReason      String?
-  scheduledAt      DateTime?
-  startedAt        DateTime?
-  completedAt      DateTime?
-  createdByUserId  String?
-  createdAt        DateTime @default(now())
-  updatedAt        DateTime @updatedAt
-  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  messages         SmsMessage[]
+  id              String       @id @default(cuid())
+  organizationId  String
+  name            String
+  message         String       @db.Text
+  stripAccents    Boolean      @default(true)
+  source          String       @default("CAMPAIGN") // CAMPAIGN | QUICK
+  status          String       @default("DRAFT") // DRAFT | SCHEDULED | SENDING | PAUSED | COMPLETED | CANCELLED
+  pauseReason     String?
+  scheduledAt     DateTime?
+  startedAt       DateTime?
+  completedAt     DateTime?
+  createdByUserId String?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  messages        SmsMessage[]
 
   @@index([organizationId, status, createdAt])
 }
 
 // Un SMS a un destinatario. Guarda el texto ya personalizado tal como se envió.
 model SmsMessage {
-  id                String   @id @default(cuid())
+  id                String       @id @default(cuid())
   organizationId    String
   campaignId        String?
   contactId         String?
   name              String?
   phone             String
-  body              String   @db.Text
-  encoding          String   @default("gsm7")
-  status            String   @default("PENDING") // PENDING | SENDING | SENT | DELIVERED | FAILED | CANCELLED
+  body              String       @db.Text
+  encoding          String       @default("gsm7")
+  status            String       @default("PENDING") // PENDING | SENDING | SENT | DELIVERED | FAILED | CANCELLED
   providerMessageId String?
   errorMessage      String?
-  credits           Int      @default(1)
+  credits           Int          @default(1)
   sentAt            DateTime?
   deliveredAt       DateTime?
-  createdAt         DateTime @default(now())
-  updatedAt         DateTime @updatedAt
+  createdAt         DateTime     @default(now())
+  updatedAt         DateTime     @updatedAt
   organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   campaign          SmsCampaign? @relation(fields: [campaignId], references: [id], onDelete: Cascade)
 
@@ -1318,7 +1317,7 @@ model SmsMessage {
 
 // Grupos de WhatsApp de la cuenta conectada (se descargan al conectar y con "Sincronizar").
 model WhatsappGroup {
-  id             String   @id @default(cuid())
+  id             String                @id @default(cuid())
   organizationId String
   jid            String
   name           String
@@ -1326,11 +1325,11 @@ model WhatsappGroup {
   ownerJid       String?
   ownerPhone     String?
   groupCreatedAt DateTime?
-  announce       Boolean  @default(false)
+  announce       Boolean               @default(false)
   avatarUrl      String?
-  size           Int      @default(0)
-  syncedAt       DateTime @default(now())
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  size           Int                   @default(0)
+  syncedAt       DateTime              @default(now())
+  organization   Organization          @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   members        WhatsappGroupMember[]
 
   @@unique([organizationId, jid])
@@ -1338,16 +1337,16 @@ model WhatsappGroup {
 }
 
 model WhatsappGroupMember {
-  id       String  @id @default(cuid())
-  groupId  String
-  jid      String
-  lid      String?
-  phone    String?
-  name     String?
+  id        String        @id @default(cuid())
+  groupId   String
+  jid       String
+  lid       String?
+  phone     String?
+  name      String?
   avatarUrl String?
-  role     String?
-  isSelf   Boolean @default(false)
-  group    WhatsappGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
+  role      String?
+  isSelf    Boolean       @default(false)
+  group     WhatsappGroup @relation(fields: [groupId], references: [id], onDelete: Cascade)
 
   @@unique([groupId, jid])
   @@index([groupId])
@@ -1355,17 +1354,17 @@ model WhatsappGroupMember {
 
 // Trabajos de importación desde WhatsApp (grupos, contactos, historial, avatares, estados).
 model WhatsappSyncJob {
-  id                String    @id @default(cuid())
+  id                String       @id @default(cuid())
   organizationId    String
   type              String
-  status            String    @default("PROCESSING")
-  total             Int       @default(0)
-  processed         Int       @default(0)
-  failed            Int       @default(0)
+  status            String       @default("PROCESSING")
+  total             Int          @default(0)
+  processed         Int          @default(0)
+  failed            Int          @default(0)
   detail            Json?
   message           String?
   requestedByUserId String?
-  startedAt         DateTime  @default(now())
+  startedAt         DateTime     @default(now())
   finishedAt        DateTime?
   organization      Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
@@ -1375,28 +1374,28 @@ model WhatsappSyncJob {
 // Comisión por cada pago de plan de un cliente referido. status: available (para retirar) | requested (en un retiro
 // pendiente) | paid (depositada) | lost (el afiliado no tenía el plan al día cuando pagó el referido) | void (anulada).
 model AffiliateCommission {
-  id             String       @id @default(cuid())
-  affiliateOrgId String
-  referredOrgId  String?
+  id                 String           @id @default(cuid())
+  affiliateOrgId     String
+  referredOrgId      String?
   // null en ajustes manuales y devoluciones (no vienen de un pago). Único: un pago nunca comisiona dos veces.
-  paymentId      String?      @unique
+  paymentId          String?          @unique
   // kind: sale (venta o renovación) | refund (descuento por devolución) | adjustment (ajuste manual, + o −)
-  kind           String       @default("sale")
-  baseAmount     Int
-  rate           Int
-  amount         Int
+  kind               String           @default("sale")
+  baseAmount         Int
+  rate               Int
+  amount             Int
   // pending (en garantía hasta availableAt) | available (aprobada) | requested | paid | lost | void | reversed
-  status         String       @default("available")
-  availableAt    DateTime?
-  reason         String?
-  note           String?
+  status             String           @default("available")
+  availableAt        DateTime?
+  reason             String?
+  note               String?
   sourceCommissionId String?
-  createdByUserId String?
-  payoutId       String?
-  createdAt      DateTime     @default(now())
-  affiliate      Organization @relation("AffiliateCommissionOwner", fields: [affiliateOrgId], references: [id], onDelete: Cascade)
-  referred       Organization? @relation("AffiliateCommissionReferred", fields: [referredOrgId], references: [id], onDelete: Cascade)
-  payout         AffiliatePayout? @relation(fields: [payoutId], references: [id], onDelete: SetNull)
+  createdByUserId    String?
+  payoutId           String?
+  createdAt          DateTime         @default(now())
+  affiliate          Organization     @relation("AffiliateCommissionOwner", fields: [affiliateOrgId], references: [id], onDelete: Cascade)
+  referred           Organization?    @relation("AffiliateCommissionReferred", fields: [referredOrgId], references: [id], onDelete: Cascade)
+  payout             AffiliatePayout? @relation(fields: [payoutId], references: [id], onDelete: SetNull)
 
   @@index([affiliateOrgId, createdAt])
   @@index([affiliateOrgId, status])
@@ -1405,29 +1404,29 @@ model AffiliateCommission {
 
 // Retiro de ganancias: el afiliado lo pide (pending) y el superadmin lo deposita (paid) o lo rechaza (rejected).
 model AffiliatePayout {
-  id             String       @id @default(cuid())
-  affiliateOrgId String
-  amount         Int
+  id                String                @id @default(cuid())
+  affiliateOrgId    String
+  amount            Int
   // pending (pedido) → approved (aprobado, todavía no transferido) → paid (transferido, con comprobante) | rejected
-  status         String       @default("pending")
-  details        String
+  status            String                @default("pending")
+  details           String
   // Copia de los datos bancarios confirmados al pedir el retiro (no cambia si el socio los edita después).
-  bankSnapshot   Json?
-  reference      String?
-  note           String?
-  requestedAt    DateTime     @default(now())
+  bankSnapshot      Json?
+  reference         String?
+  note              String?
+  requestedAt       DateTime              @default(now())
   requestedByUserId String?
-  approvedAt     DateTime?
-  approvedByUserId String?
+  approvedAt        DateTime?
+  approvedByUserId  String?
   // Fecha de la transferencia y comprobante (archivo privado) cargados al marcarlo como pagado.
-  paidAt         DateTime?
-  receiptKey     String?
-  receiptMime    String?
-  receiptName    String?
-  processedAt    DateTime?
+  paidAt            DateTime?
+  receiptKey        String?
+  receiptMime       String?
+  receiptName       String?
+  processedAt       DateTime?
   processedByUserId String?
-  affiliate      Organization @relation(fields: [affiliateOrgId], references: [id], onDelete: Cascade)
-  commissions    AffiliateCommission[]
+  affiliate         Organization          @relation(fields: [affiliateOrgId], references: [id], onDelete: Cascade)
+  commissions       AffiliateCommission[]
 
   @@index([affiliateOrgId, requestedAt])
   @@index([status])
@@ -1447,7 +1446,7 @@ model PlatformSetting {
 model MediaAsset {
   id               String       @id @default(cuid())
   organizationId   String
-  source           String       // ai | upload
+  source           String // ai | upload
   title            String       @default("")
   prompt           String?
   format           String       @default("square") // square | vertical | horizontal
@@ -1472,18 +1471,18 @@ model MediaAsset {
 
 // Pedidos de demostración que llegan desde la página pública (niro.com.py). Los ve el superadmin.
 model DemoRequest {
-  id          String   @id @default(cuid())
-  name        String
-  company     String?
-  phone       String
-  email       String?
-  interest    String   @default("combined") // whatsapp | social | combined
-  message     String?
-  status      String   @default("new") // new | contacted | closed
-  note        String?
-  ip          String?
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+  id        String   @id @default(cuid())
+  name      String
+  company   String?
+  phone     String
+  email     String?
+  interest  String   @default("combined") // whatsapp | social | combined
+  message   String?
+  status    String   @default("new") // new | contacted | closed
+  note      String?
+  ip        String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
 
   @@index([status, createdAt])
 }
@@ -1491,14 +1490,14 @@ model DemoRequest {
 // Solicitud para ser socio: datos personales del titular, copia privada del documento y aceptación de términos.
 // Una por organización; se corrige y reenvía sobre la misma fila (el historial queda en PartnerApplicationEvent).
 model PartnerApplication {
-  id               String    @id @default(cuid())
-  organizationId   String    @unique
+  id               String                    @id @default(cuid())
+  organizationId   String                    @unique
   userId           String
   // submitted (en revisión) | needs_changes (requiere correcciones) | rejected | approved
-  status           String    @default("submitted")
+  status           String                    @default("submitted")
   fullName         String
   documentNumber   String
-  birthDate        DateTime  @db.Date
+  birthDate        DateTime                  @db.Date
   address          String
   phone            String
   // Copia del documento de identidad: clave del almacenamiento privado. Solo el titular y el superadmin la abren.
@@ -1510,27 +1509,27 @@ model PartnerApplication {
   termsAcceptedAt  DateTime
   // Cada declaración obligatoria aceptada: [{ key, text, acceptedAt }]
   declarations     Json
-  submittedAt      DateTime  @default(now())
+  submittedAt      DateTime                  @default(now())
   reviewedAt       DateTime?
   reviewedByUserId String?
   reviewNote       String?
-  createdAt        DateTime  @default(now())
-  updatedAt        DateTime  @updatedAt
-  organization     Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdAt        DateTime                  @default(now())
+  updatedAt        DateTime                  @updatedAt
+  organization     Organization              @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   events           PartnerApplicationEvent[]
 
   @@index([status, submittedAt])
 }
 
 model PartnerApplicationEvent {
-  id            String   @id @default(cuid())
+  id            String             @id @default(cuid())
   applicationId String
   // submitted | resubmitted | needs_changes | rejected | approved | suspended | reactivated
   type          String
   note          String?
   actorUserId   String?
   actorName     String?
-  createdAt     DateTime @default(now())
+  createdAt     DateTime           @default(now())
   application   PartnerApplication @relation(fields: [applicationId], references: [id], onDelete: Cascade)
 
   @@index([applicationId, createdAt])
@@ -1609,33 +1608,33 @@ model CrmCard {
 // Un registro por movimiento que debe avisar: es la cola de envío y también el historial. Un mismo movimiento
 // (moveKey) nunca crea dos registros, y los reintentos reutilizan el mismo.
 model CrmStageNotification {
-  id              String    @id @default(cuid())
-  organizationId  String
-  boardId         String
-  stageId         String
+  id             String       @id @default(cuid())
+  organizationId String
+  boardId        String
+  stageId        String
   // Tarjeta de un tablero propio, o conversación si el movimiento fue en el embudo.
-  cardId          String?
-  conversationId  String?
-  contactId       String?
-  boardName       String
-  fromStageName   String?
-  toStageName     String
-  moveKey         String
-  movedByUserId   String?
-  movedByName     String?
+  cardId         String?
+  conversationId String?
+  contactId      String?
+  boardName      String
+  fromStageName  String?
+  toStageName    String
+  moveKey        String
+  movedByUserId  String?
+  movedByName    String?
   // Mensaje ya preparado (con las variables reemplazadas), cuenta que lo envía y teléfono de destino.
-  message         String    @default("") @db.Text
-  account         String?
-  phone           String?
+  message        String       @default("") @db.Text
+  account        String?
+  phone          String?
   // pending | sent | failed | skipped | cancelled. "Entregado" se lee del mensaje enviado (messageId).
-  status          String    @default("pending")
-  reason          String?
-  attempts        Int       @default(0)
-  messageId       String?
-  createdAt       DateTime  @default(now())
-  sentAt          DateTime?
-  updatedAt       DateTime  @updatedAt
-  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  status         String       @default("pending")
+  reason         String?
+  attempts       Int          @default(0)
+  messageId      String?
+  createdAt      DateTime     @default(now())
+  sentAt         DateTime?
+  updatedAt      DateTime     @updatedAt
+  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@unique([organizationId, moveKey])
   @@index([organizationId, status, createdAt])
@@ -1650,18 +1649,18 @@ model CrmStageNotification {
 
 // Movimiento de la billetera en ₲. El saldo vive en Organization.walletBalance y SOLO se mueve acá.
 model WalletTransaction {
-  id              String   @id @default(cuid())
+  id              String       @id @default(cuid())
   organizationId  String
-  type            String   // TOPUP | DEBIT | REFUND | ADJUST
-  channel         String?  // WHATSAPP | SMS | PLAN
-  category        String?  // marketing | utility | authentication | service | sms
-  amount          Int      // ₲ con signo: + carga, - consumo
-  balanceAfter    Int      // ₲ saldo resultante
-  quantity        Int      @default(1) // mensajes/unidades del movimiento
+  type            String // TOPUP | DEBIT | REFUND | ADJUST
+  channel         String? // WHATSAPP | SMS | PLAN
+  category        String? // marketing | utility | authentication | service | sms
+  amount          Int // ₲ con signo: + carga, - consumo
+  balanceAfter    Int // ₲ saldo resultante
+  quantity        Int          @default(1) // mensajes/unidades del movimiento
   note            String?
-  reference       String?  // id de campaña/mensaje/recarga asociada
+  reference       String? // id de campaña/mensaje/recarga asociada
   createdByUserId String?
-  createdAt       DateTime @default(now())
+  createdAt       DateTime     @default(now())
   organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@index([organizationId, createdAt])
@@ -1670,11 +1669,11 @@ model WalletTransaction {
 
 // Recarga de saldo en ₲ con Winsap (tarjeta / QR bancario). Igual criterio que SmsPurchase, pero acredita DINERO.
 model WalletTopup {
-  id              String    @id @default(cuid())
+  id              String       @id @default(cuid())
   organizationId  String
-  amount          Int       // ₲ a acreditar al confirmarse el pago
-  status          String    @default("pending") // pending | paid | failed | expired
-  source          String    @default("CARD")    // CARD (Winsap) | ADMIN (asignado por superadmin)
+  amount          Int // ₲ a acreditar al confirmarse el pago
+  status          String       @default("pending") // pending | paid | failed | expired
+  source          String       @default("CARD") // CARD (Winsap) | ADMIN (asignado por superadmin)
   winsapLinkId    String?
   winsapLinkToken String?
   paymentUrl      String?
@@ -1684,7 +1683,7 @@ model WalletTopup {
   createdByUserId String?
   paidAt          DateTime?
   raw             Json?
-  createdAt       DateTime  @default(now())
+  createdAt       DateTime     @default(now())
   organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@index([organizationId, createdAt])
@@ -1694,10 +1693,10 @@ model WalletTopup {
 // Precio por canal/categoría que se le cobra al cliente (lo fija el superadmin). Global, no por organización.
 model MessagingPrice {
   id        String   @id @default(cuid())
-  channel   String   // WHATSAPP | SMS
-  category  String   // marketing | utility | authentication | service | sms
-  price     Int      // ₲ por mensaje que paga el cliente
-  cost      Int?     // ₲ costo estimado (Meta/proveedor) — referencia de margen
+  channel   String // WHATSAPP | SMS
+  category  String // marketing | utility | authentication | service | sms
+  price     Int // ₲ por mensaje que paga el cliente
+  cost      Int? // ₲ costo estimado (Meta/proveedor) — referencia de margen
   active    Boolean  @default(true)
   note      String?
   createdAt DateTime @default(now())
@@ -1711,19 +1710,20 @@ model WaOfficialAccount {
   isCoexistence  Boolean?
   platformType   String?
   lastVerifiedAt DateTime?
-  id             String   @id @default(cuid())
+  registrationPin String? // PIN de verificación en dos pasos con el que Niro activó el número en la Cloud API
+  id             String               @id @default(cuid())
   organizationId String
-  wabaId         String   // WhatsApp Business Account ID
-  phoneNumberId  String   @unique // ID del número en la Cloud API
-  displayPhone   String?  // +595...
-  verifiedName   String?  // nombre para mostrar aprobado por Meta
-  qualityRating  String?  // GREEN | YELLOW | RED
-  messagingLimit String?  // TIER_250 | TIER_1K | TIER_10K | ...
-  status         String   @default("connected") // connected | disconnected | flagged | pending
-  accessToken    String?  @db.Text // token del negocio (cifrado a nivel app)
-  connectedAt    DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  wabaId         String // WhatsApp Business Account ID
+  phoneNumberId  String               @unique // ID del número en la Cloud API
+  displayPhone   String? // +595...
+  verifiedName   String? // nombre para mostrar aprobado por Meta
+  qualityRating  String? // GREEN | YELLOW | RED
+  messagingLimit String? // TIER_250 | TIER_1K | TIER_10K | ...
+  status         String               @default("connected") // connected | disconnected | flagged | pending
+  accessToken    String?              @db.Text // token del negocio (cifrado a nivel app)
+  connectedAt    DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
+  organization   Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   templates      WaOfficialTemplate[]
   campaigns      WaOfficialCampaign[]
 
@@ -1733,23 +1733,23 @@ model WaOfficialAccount {
 
 // Plantilla de mensaje (la aprueba Meta una vez). La categoría FINAL (la que define Meta) manda para el cobro.
 model WaOfficialTemplate {
-  id              String   @id @default(cuid())
+  id              String               @id @default(cuid())
   organizationId  String
   accountId       String
-  metaTemplateId  String?  // id de la plantilla en Meta
+  metaTemplateId  String? // id de la plantilla en Meta
   name            String
-  language        String   @default("es")
-  category        String   // marketing | utility | authentication (la final de Meta)
-  status          String   @default("PENDING") // PENDING | APPROVED | REJECTED | PAUSED | DISABLED
-  bodyText        String   @db.Text
-  components      Json?    // header/body/buttons tal como los espera Meta
-  variablesCount  Int      @default(0)
+  language        String               @default("es")
+  category        String // marketing | utility | authentication (la final de Meta)
+  status          String               @default("PENDING") // PENDING | APPROVED | REJECTED | PAUSED | DISABLED
+  bodyText        String               @db.Text
+  components      Json? // header/body/buttons tal como los espera Meta
+  variablesCount  Int                  @default(0)
   rejectionReason String?
   createdByUserId String?
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
-  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  account         WaOfficialAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  createdAt       DateTime             @default(now())
+  updatedAt       DateTime             @updatedAt
+  organization    Organization         @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  account         WaOfficialAccount    @relation(fields: [accountId], references: [id], onDelete: Cascade)
   campaigns       WaOfficialCampaign[]
 
   @@index([organizationId, status])
@@ -1759,53 +1759,53 @@ model WaOfficialTemplate {
 // Campaña por la API oficial: una plantilla aprobada a una lista con opt-in. Cobra según la categoría.
 model WaOfficialCampaign {
   requestKey      String?
-  @@unique([organizationId, requestKey])
-  id              String   @id @default(cuid())
+  id              String              @id @default(cuid())
   organizationId  String
   accountId       String
   templateId      String?
   name            String
-  status          String   @default("DRAFT") // DRAFT | SCHEDULED | SENDING | PAUSED | COMPLETED | CANCELLED
-  category        String?  // copia de la categoría de la plantilla al enviar (para el cobro)
-  unitPrice       Int      @default(0) // ₲ por mensaje al momento de enviar
+  status          String              @default("DRAFT") // DRAFT | SCHEDULED | SENDING | PAUSED | COMPLETED | CANCELLED
+  category        String? // copia de la categoría de la plantilla al enviar (para el cobro)
+  unitPrice       Int                 @default(0) // ₲ por mensaje al momento de enviar
   scheduledAt     DateTime?
   startedAt       DateTime?
   completedAt     DateTime?
-  totalCount      Int      @default(0)
-  sentCount       Int      @default(0)
-  failedCount     Int      @default(0)
-  costCharged     Int      @default(0) // ₲ total descontado de la billetera
+  totalCount      Int                 @default(0)
+  sentCount       Int                 @default(0)
+  failedCount     Int                 @default(0)
+  costCharged     Int                 @default(0) // ₲ total descontado de la billetera
   createdByUserId String?
-  createdAt       DateTime @default(now())
-  updatedAt       DateTime @updatedAt
-  organization    Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
-  account         WaOfficialAccount @relation(fields: [accountId], references: [id], onDelete: Cascade)
+  createdAt       DateTime            @default(now())
+  updatedAt       DateTime            @updatedAt
+  organization    Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  account         WaOfficialAccount   @relation(fields: [accountId], references: [id], onDelete: Cascade)
   template        WaOfficialTemplate? @relation(fields: [templateId], references: [id], onDelete: SetNull)
   messages        WaOfficialMessage[]
 
+  @@unique([organizationId, requestKey])
   @@index([organizationId, status, createdAt])
 }
 
 // Un mensaje oficial a un destinatario. Guarda el costo que se descontó por él.
 model WaOfficialMessage {
   replies        WaOfficialReply[]
-  id             String   @id @default(cuid())
+  id             String              @id @default(cuid())
   organizationId String
   campaignId     String?
   contactId      String?
   phone          String
-  category       String?  // para el cobro
-  variables      Json?    // valores de las variables {{1}},{{2}}… por destinatario (personalización)
-  status         String   @default("QUEUED") // QUEUED | SENT | DELIVERED | READ | FAILED
+  category       String? // para el cobro
+  variables      Json? // valores de las variables {{1}},{{2}}… por destinatario (personalización)
+  status         String              @default("QUEUED") // QUEUED | SENT | DELIVERED | READ | FAILED
   metaMessageId  String?
-  costCharged    Int      @default(0) // ₲ descontado por este mensaje
+  costCharged    Int                 @default(0) // ₲ descontado por este mensaje
   errorMessage   String?
   sentAt         DateTime?
   deliveredAt    DateTime?
   readAt         DateTime?
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
-  organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  createdAt      DateTime            @default(now())
+  updatedAt      DateTime            @updatedAt
+  organization   Organization        @relation(fields: [organizationId], references: [id], onDelete: Cascade)
   campaign       WaOfficialCampaign? @relation(fields: [campaignId], references: [id], onDelete: Cascade)
 
   @@index([organizationId, createdAt])
@@ -1815,13 +1815,13 @@ model WaOfficialMessage {
 
 // Consentimiento (opt-in) por número — requisito de Meta para poder enviarle campañas.
 model WaOptIn {
-  id             String   @id @default(cuid())
+  id             String       @id @default(cuid())
   organizationId String
   phone          String
-  source         String?  // formulario | chat | import | manual
-  status         String   @default("OPTED_IN") // OPTED_IN | OPTED_OUT
-  consentAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  source         String? // formulario | chat | import | manual
+  status         String       @default("OPTED_IN") // OPTED_IN | OPTED_OUT
+  consentAt      DateTime     @default(now())
+  updatedAt      DateTime     @updatedAt
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@unique([organizationId, phone])
@@ -1830,14 +1830,187 @@ model WaOptIn {
 
 // Respuestas a botones de campañas: deduplicadas por el identificador de Meta.
 model WaOfficialReply {
-  id            String @id @default(cuid())
-  metaMessageId String @unique
+  id            String            @id @default(cuid())
+  metaMessageId String            @unique
   messageId     String
   phone         String
-  text          String @db.Text
+  text          String            @db.Text
   payload       String?
-  receivedAt    DateTime @default(now())
+  receivedAt    DateTime          @default(now())
   message       WaOfficialMessage @relation(fields: [messageId], references: [id], onDelete: Cascade)
 
   @@index([messageId, receivedAt])
+}
+
+// ============================================================================
+//  AGENDA + ASISTENTE PERSONAL (chat-contigo-mismo)
+//  El dueño se escribe a su propio número (texto/audio/foto) y la IA de Niro
+//  interpreta la intención: agenda una actividad y la recuerda, o (fase 2)
+//  registra un movimiento de dinero. La confirmación se hace por 1/2 en el chat.
+// ============================================================================
+
+enum EventCategory {
+  MEETING
+  MEDICATION
+  TASK
+  OTHER
+}
+
+enum EventStatus {
+  SCHEDULED
+  DONE
+  CANCELLED
+}
+
+enum EventSource {
+  ASSISTANT
+  WEB
+}
+
+enum ReminderChannel {
+  WHATSAPP
+  PUSH
+  BOTH
+}
+
+enum ReminderStatus {
+  PENDING
+  SENT
+  FAILED
+}
+
+enum AssistantDraftKind {
+  AGENDA
+  FINANCE
+}
+
+// Una actividad del calendario: reunión, toma de medicación, tarea, etc.
+model CalendarEvent {
+  id              String          @id @default(cuid())
+  organizationId  String
+  createdByUserId String?
+  title           String
+  description     String?         @db.Text
+  category        EventCategory   @default(OTHER)
+  startAt         DateTime
+  endAt           DateTime?
+  allDay          Boolean         @default(false)
+  location        String?
+  status          EventStatus     @default(SCHEDULED)
+  source          EventSource     @default(WEB)
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+  organization    Organization    @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  reminders       EventReminder[]
+
+  @@index([organizationId, startAt])
+}
+
+// Aviso programado de un evento. fireAt = startAt - offsetMinutes. El scheduler
+// (lib/agendaReminders) manda por WhatsApp a targetPhone y push al dueño.
+model EventReminder {
+  id             String          @id @default(cuid())
+  eventId        String
+  organizationId String
+  fireAt         DateTime
+  offsetMinutes  Int             @default(0)
+  channel        ReminderChannel @default(BOTH)
+  // Número propio (self-chat) al que se manda el recordatorio por WhatsApp.
+  targetPhone    String?
+  status         ReminderStatus  @default(PENDING)
+  sentAt         DateTime?
+  createdAt      DateTime        @default(now())
+  event          CalendarEvent   @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([status, fireAt])
+  @@index([eventId])
+}
+
+// Borrador a confirmar por el usuario en el self-chat (uno activo por conversación).
+// payload guarda la propuesta ya parseada; al responder 1/2 (agenda) o 1-7 (finanzas)
+// se crea el registro real y se borra el borrador.
+model AssistantDraft {
+  id              String             @id @default(cuid())
+  organizationId  String
+  conversationId  String             @unique
+  kind            AssistantDraftKind
+  payload         Json
+  sourceMessageId String?
+  expiresAt       DateTime
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+  organization    Organization       @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+}
+
+// ============================================================================
+//  MOVIMIENTOS (finanzas personales estilo Cifra)
+//  Gastos/ingresos, pendientes, préstamos y transferencias. Se cargan por el
+//  chat-contigo-mismo (texto/audio/foto de comprobante con OCR) o por la web.
+// ============================================================================
+
+enum FinanceType {
+  EXPENSE // gasto (ya pagado)
+  INCOME // ingreso (ya cobrado)
+  EXPENSE_PENDING // gasto pendiente de pago
+  INCOME_PENDING // ingreso pendiente de cobro
+  LENT // presté dinero (me lo deben)
+  BORROWED // me prestaron (lo debo)
+  TRANSFER // transferencia entre cuentas propias (no es ingreso ni gasto)
+}
+
+enum FinanceStatus {
+  CONFIRMED
+  PENDING
+  SETTLED
+  CANCELLED
+}
+
+model FinanceMovement {
+  id                  String            @id @default(cuid())
+  organizationId      String
+  createdByUserId     String?
+  type                FinanceType
+  // Importe en la unidad entera de la moneda (guaraníes sin decimales). Se guarda como BigInt.
+  amount              BigInt
+  currency            String            @default("PYG")
+  description         String?
+  counterparty        String? // beneficiario o pagador / a quién le presté o quién me prestó
+  category            String?
+  occurredAt          DateTime // fecha del movimiento
+  dueAt               DateTime? // vencimiento (pendientes y préstamos)
+  installments        Int? // cantidad de cuotas, si aplica
+  status              FinanceStatus     @default(CONFIRMED)
+  source              String            @default("web") // 'assistant' | 'web'
+  receiptAttachmentId String? // comprobante guardado (Attachment.id)
+  reference           String? // nro de operación del comprobante
+  bank                String? // entidad del comprobante
+  rawText             String?           @db.Text
+  createdAt           DateTime          @default(now())
+  updatedAt           DateTime          @updatedAt
+  organization        Organization      @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+  reminders           FinanceReminder[]
+
+  @@index([organizationId, occurredAt])
+  @@index([organizationId, type, status])
+  @@index([organizationId, reference])
+}
+
+// Aviso de vencimiento de un movimiento pendiente/préstamo (por pagar, por cobrar, presté, me prestaron).
+// Mismo patrón que EventReminder: se dispara una sola vez (PENDING → SENT) y manda por WhatsApp al
+// self-chat (targetPhone) y/o por notificación push. offsetDays = días antes del vencimiento (0 = el día).
+model FinanceReminder {
+  id                String          @id @default(cuid())
+  financeMovementId String
+  organizationId    String
+  fireAt            DateTime
+  offsetDays        Int             @default(0)
+  channel           ReminderChannel @default(BOTH)
+  targetPhone       String?
+  status            ReminderStatus  @default(PENDING)
+  sentAt            DateTime?
+  createdAt         DateTime        @default(now())
+  movement          FinanceMovement @relation(fields: [financeMovementId], references: [id], onDelete: Cascade)
+
+  @@index([status, fireAt])
+  @@index([financeMovementId])
 }

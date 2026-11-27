@@ -1,4 +1,4 @@
-type SignupInfo = { wabaId: string; phoneNumberId?: string };
+type SignupInfo = { wabaId: string; phoneNumberId?: string; coexistence: boolean };
 type Facebook = { init: (options: unknown) => void; login: (callback: (result: { authResponse?: { code?: string } }) => void, options: unknown) => void };
 declare global { interface Window { FB?: Facebook; fbAsyncInit?: () => void } }
 let sdkPromise: Promise<void> | null = null;
@@ -20,8 +20,14 @@ export function loadMetaSdk(appId: string, version: string): Promise<void> {
   }).catch(error => { sdkPromise = null; throw error; });
   return sdkPromise;
 }
-/** Both completion signals can arrive in either order; never reuse a previous session. */
-export function launchMetaCoexistence(configId: string): { result: Promise<SignupInfo & { code: string }>; cancel: () => void } {
+/** Both completion signals can arrive in either order; never reuse a previous session.
+ *  opts.coexistence=true PREFIERE conservar la app de WhatsApp Business (pide el modo app-onboarding),
+ *  pero Meta decide: si el número no es elegible (p. ej. un chip nuevo sin WhatsApp) hace el alta
+ *  ESTÁNDAR igual. Por eso aceptamos AMBOS finales del SDK —estándar `FINISH` y coexistencia
+ *  `FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING`— y devolvemos en `coexistence` cuál ocurrió de verdad,
+ *  para que el backend aplique (o no) la verificación de coexistencia que corresponde. */
+export function launchMetaSignup(configId: string, opts: { coexistence?: boolean } = {}): { result: Promise<SignupInfo & { code: string }>; cancel: () => void } {
+  const preferCoexistence = opts.coexistence === true;
   let cancel = () => {};
   const result = new Promise<SignupInfo & { code: string }>((resolve, reject) => {
     let info: SignupInfo | null = null;
@@ -36,11 +42,15 @@ export function launchMetaCoexistence(configId: string): { result: Promise<Signu
         const data = typeof event.data === 'string' ? JSON.parse(event.data) : event.data;
         if (data?.type !== 'WA_EMBEDDED_SIGNUP') return;
         if (['CANCEL', 'ERROR'].includes(data.event)) { fail(data.data?.error_message || 'La conexión se canceló en Meta. Podés volver a intentarlo.'); return; }
-        if (data.event === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING' && data.data?.waba_id) {
-          info = { wabaId: String(data.data.waba_id), phoneNumberId: data.data.phone_number_id ? String(data.data.phone_number_id) : undefined };
+        // Aceptamos los DOS finales posibles. `coexistence` sale del evento real que mandó Meta,
+        // no de lo que pedimos, así el número queda guardado tanto en alta estándar como en coexistencia.
+        if ((data.event === 'FINISH' || data.event === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING') && data.data?.waba_id) {
+          info = {
+            wabaId: String(data.data.waba_id),
+            phoneNumberId: data.data.phone_number_id ? String(data.data.phone_number_id) : undefined,
+            coexistence: data.event === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING',
+          };
           complete();
-        } else if (data.event === 'FINISH') {
-          fail('Meta finalizó el flujo estándar, no el de coexistencia. No elimines tu WhatsApp Business; revisá la configuración de la app con soporte.');
         }
       } catch { /* unrelated messages */ }
     };
@@ -52,7 +62,7 @@ export function launchMetaCoexistence(configId: string): { result: Promise<Signu
       window.FB.login(response => {
         if (!response.authResponse?.code) { fail('Meta no autorizó la conexión. No se modificó tu número en Niro.'); return; }
         code = response.authResponse.code; complete();
-      }, { config_id: configId, response_type: 'code', override_default_response_type: true, extras: { setup: {}, featureType: 'whatsapp_business_app_onboarding', sessionInfoVersion: '3' } });
+      }, { config_id: configId, response_type: 'code', override_default_response_type: true, extras: { setup: {}, ...(preferCoexistence ? { featureType: 'whatsapp_business_app_onboarding' } : {}), sessionInfoVersion: '3' } });
     } catch { fail('No se pudo abrir Meta. Permití ventanas emergentes y volvé a intentar.'); }
   });
   return { result, cancel: () => cancel() };

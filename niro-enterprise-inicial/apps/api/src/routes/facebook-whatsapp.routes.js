@@ -15,7 +15,7 @@ const billing = require('../lib/billing');
 const router = express.Router();
 const ORG_ID = /^[A-Za-z0-9_-]{8,64}$/;
 const STATUS_TEXT_MAX = 700;
-const STATUS_WAIT_MS = 120000;
+const STATUS_WAIT_MS = 300000; // un estado a todos los contactos tarda de 1 a 5 min
 
 async function internalAuth(req, _res, next) {
   try {

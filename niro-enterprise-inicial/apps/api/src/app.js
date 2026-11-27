@@ -117,6 +117,8 @@ app.use('/api/org/sms', require('./routes/sms.routes'));
 app.use('/api/org/wallet', require('./routes/wallet.routes'));
 app.use('/api/org/wa-official', require('./routes/waofficial.routes').router);
 app.use('/api/org/management', require('./routes/management.routes'));
+app.use('/api/org/agenda', require('./routes/agenda.routes'));
+app.use('/api/org/movimientos', require('./routes/movimientos.routes'));
 app.use('/api/org/whatsapp', whatsappRoutes);
 app.use('/api/org/campaigns', campaignsRoutes);
 app.use('/api/org/quick-replies', require('./routes/quick-replies.routes'));

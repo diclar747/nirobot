@@ -687,11 +687,29 @@ export class PgStore {
   }
 
   // Serializa las escrituras: dos persist() simultáneos no se mezclan.
+  // El estado se fotografía al llamar (la memoria sigue cambiando), pero la diferencia contra lo ya guardado se
+  // calcula DENTRO de la cola, cuando la escritura anterior ya terminó. Antes se calculaba al llamar, contra un
+  // índice que todavía no incluía la escritura en curso: un item agregado en A y borrado antes de B quedaba
+  // huérfano en PostgreSQL y reaparecía al reiniciar.
   save(store) {
+    const captured = {};
+    for (const name of Object.keys(COLLECTIONS)) {
+      captured[name] = { next: this._index(store[name]), value: name === "schedules" ? JSON.parse(JSON.stringify(store[name] || [])) : null };
+    }
+    for (const name of ["profile", "meta"]) {
+      const value = store[name] ?? (name === "profile" ? null : {});
+      captured[name] = { json: JSON.stringify(value) };
+    }
+    const task = this.queue.then(() => this._write(this._diff(captured)));
+    this.queue = task.catch(() => {});
+    return task;
+  }
+
+  _diff(captured) {
     const snapshot = {};
     for (const name of Object.keys(COLLECTIONS)) {
       const spec = COLLECTIONS[name];
-      const next = this._index(store[name]);
+      const { next, value } = captured[name];
       const prev = this.items.get(name);
       const changed = [];
       const moved = [];
@@ -704,17 +722,14 @@ export class PgStore {
       // Primera vez (colección sin índice): se escribe completa y se borra lo que no esté en memoria.
       const full = !prev;
       if (full || changed.length || moved.length || removed.length) {
-        snapshot[name] = { full, next, changed, moved, removed, value: name === "schedules" ? store[name] : null };
+        snapshot[name] = { full, next, changed, moved, removed, value };
       }
     }
     for (const name of ["profile", "meta"]) {
-      const value = store[name] ?? (name === "profile" ? null : {});
-      const json = JSON.stringify(value);
+      const { json } = captured[name];
       if (this.snapshots.get(name) !== json) snapshot[name] = { value: JSON.parse(json), json };
     }
-    const task = this.queue.then(() => this._write(snapshot));
-    this.queue = task.catch(() => {});
-    return task;
+    return snapshot;
   }
 
   async _write(snapshot) {

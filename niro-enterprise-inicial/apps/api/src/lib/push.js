@@ -57,13 +57,16 @@ async function removeSubscription(userId, endpoint) {
 // Manda a todas las suscripciones de un usuario. Una suscripción vencida/revocada (404/410 del
 // navegador/servicio push) se borra sola; cualquier otro error queda logueado pero nunca corta
 // el flujo que llamó a esto — mandar una notificación jamás debe romper un mensaje real.
+// Devuelve cuántos dispositivos aceptaron la notificación (0 = no le llegó a nadie), para que quien
+// llama (p. ej. los recordatorios) sepa si de verdad se avisó.
 async function sendToUser(userId, payload) {
-  if (!isConfigured() || !userId) return;
-  if (!ensureVapidApplied()) return;
+  if (!isConfigured() || !userId) return 0;
+  if (!ensureVapidApplied()) return 0;
   const subscriptions = await prisma.pushSubscription.findMany({ where: { userId } });
-  if (subscriptions.length === 0) return;
+  if (subscriptions.length === 0) return 0;
 
   const body = JSON.stringify(payload);
+  let delivered = 0;
   await Promise.all(
     subscriptions.map(async (sub) => {
       try {
@@ -71,6 +74,7 @@ async function sendToUser(userId, payload) {
           { endpoint: sub.endpoint, keys: { p256dh: sub.p256dh, auth: sub.auth } },
           body
         );
+        delivered += 1;
       } catch (err) {
         if (err && (err.statusCode === 404 || err.statusCode === 410)) {
           await prisma.pushSubscription.delete({ where: { id: sub.id } }).catch(() => {});
@@ -80,22 +84,24 @@ async function sendToUser(userId, payload) {
       }
     })
   );
+  return delivered;
 }
 
 async function sendToUsers(userIds, payload) {
-  await Promise.all([...new Set(userIds.filter(Boolean))].map((userId) => sendToUser(userId, payload)));
+  const counts = await Promise.all([...new Set(userIds.filter(Boolean))].map((userId) => sendToUser(userId, payload)));
+  return counts.reduce((a, n) => a + (Number(n) || 0), 0);
 }
 
 // Alerta a los que gestionan la bandeja de una organización (dueño/admin/supervisor) — se usa
 // cuando llega una conversación sin agente asignado, para que alguien la tome.
 async function sendToOrgManagers(organizationId, payload, { skipOnline = true } = {}) {
-  if (!isConfigured() || !organizationId) return;
+  if (!isConfigured() || !organizationId) return 0;
   const managers = await prisma.user.findMany({
     where: { organizationId, active: true, role: { in: ['OWNER', 'ADMIN', 'SUPERVISOR'] } },
     select: { id: true }
   });
   const targets = managers.map((m) => m.id).filter((id) => !skipOnline || !isUserOnline(organizationId, id));
-  await sendToUsers(targets, payload);
+  return sendToUsers(targets, payload);
 }
 
 // Notifica a un agente puntual, salvo que ya tenga la app abierta (tiene un socket conectado) —

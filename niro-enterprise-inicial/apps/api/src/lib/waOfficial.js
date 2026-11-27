@@ -21,6 +21,40 @@ function isConfigured() { return Boolean(APP_ID() && APP_SECRET()); }
 function publicConfig() { return { appId: APP_ID(), configId: CONFIG_ID(), graphVersion: GRAPH_VERSION, embeddedReady: Boolean(isConfigured() && CONFIG_ID() && VERIFY_TOKEN()), coexistence: true, webhookConfigured: Boolean(VERIFY_TOKEN()), billingMode: process.env.WA_META_BILLING_MODE || 'customer'  }; }
 
 // ---------------------------------------------------------------- Graph API
+// Errores de Meta que el cliente puede resolver: se muestran en castellano y con el paso a seguir.
+const NOT_REGISTERED = 133010;
+const META_ERRORS_ES = {
+  133010: 'El número todavía no está activado en WhatsApp Cloud API. Activalo con tu PIN en WhatsApp Oficial → Resumen.',
+  133005: 'El PIN no coincide con la verificación en dos pasos de este número. Usá el PIN que ya tiene o cambialo en WhatsApp Manager (Números de teléfono → Verificación en dos pasos).',
+  133006: 'Meta todavía no verificó este número. Terminá la verificación por SMS o llamada en WhatsApp Manager y volvé a intentar.',
+  133016: 'Demasiados intentos de activación seguidos. Esperá unos minutos y volvé a intentar.',
+  133004: 'El servidor de Meta no está disponible en este momento. Volvé a intentar en unos minutos.',
+  131030: 'Este número de destino no está en la lista de prueba de Meta. Agregalo en WhatsApp Manager o pasá la app a modo Live.',
+  131031: 'Meta bloqueó la cuenta de WhatsApp Business. Revisá los avisos en WhatsApp Manager.',
+  131042: 'Hay un problema con el método de pago de la cuenta de WhatsApp en Meta. Revisalo en el Business Manager.',
+  131047: 'Pasaron más de 24 h desde el último mensaje de este contacto: solo se le puede escribir con una plantilla.',
+  131026: 'Meta no pudo entregar el mensaje a este número (puede que no use WhatsApp).',
+  132001: 'La plantilla no existe en Meta para este idioma. Sincronizá las plantillas.',
+  132000: 'La cantidad de variables no coincide con la plantilla aprobada.',
+};
+// Rechazos al crear plantillas (vienen con code 100 y un error_subcode).
+const META_SUBCODES_ES = {
+  2388024: 'Ya existe una plantilla con ese nombre en ese idioma. Cambiá el nombre (por ejemplo, agregale _2).',
+  2388023: 'Meta todavía está borrando una plantilla con ese nombre. Usá otro nombre o esperá unas semanas.',
+  2388299: 'Las variables no pueden ir al principio ni al final del mensaje. Agregá texto antes y después.',
+  2388293: 'Hay demasiadas variables para lo corto del mensaje. Agregá más texto fijo o usá menos variables.',
+  2388040: 'Uno de los textos supera el largo permitido por Meta.',
+  2388047: 'El formato del encabezado no es válido. Revisá el texto o el archivo de ejemplo.',
+  2388072: 'El cuerpo del mensaje tiene un formato que Meta no acepta (revisá saltos de línea seguidos, emojis o caracteres especiales).',
+  2388019: 'Se alcanzó el máximo de plantillas de la cuenta de WhatsApp. Borrá las que no uses.',
+};
+// El número tiene que estar registrado (activado) en la Cloud API para poder enviar. Un número agregado por
+// Embedded Signup o a mano queda "PENDING" / platform_type NOT_APPLICABLE hasta que se llama a /register con un PIN.
+function needsRegistration(account) {
+  return Boolean(account) && account.isCoexistence !== true && Boolean(account.platformType) && account.platformType !== 'CLOUD_API';
+}
+const NOT_REGISTERED_MSG = META_ERRORS_ES[NOT_REGISTERED];
+
 async function graph(method, path, { token, body = null, params = null } = {}) {
   let url = `${GRAPH_BASE}${path.startsWith('/') ? path : `/${path}`}`;
   if (params) url += `?${new URLSearchParams(params).toString()}`;
@@ -31,7 +65,11 @@ async function graph(method, path, { token, body = null, params = null } = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok) {
-    const msg = data?.error?.message || `Meta respondió ${res.status}`;
+    const code = data?.error?.code;
+    const sub = data?.error?.error_subcode;
+    const msg = META_SUBCODES_ES[sub] ? `${META_SUBCODES_ES[sub]} (#${sub})`
+      : META_ERRORS_ES[code] ? `${META_ERRORS_ES[code]} (#${code})`
+      : (data?.error?.error_user_msg || data?.error?.message || `Meta respondió ${res.status}`);
     throw Object.assign(new HttpError(res.status === 401 ? 502 : 400, msg), { metaError: data?.error || null, metaRejected: true });
   }
   return data;
@@ -79,6 +117,11 @@ async function onboardAccount(organizationId, { code, wabaId, phoneNumberId, acc
     ? await prisma.waOfficialAccount.update({ where: { id: existing.id }, data })
     : await prisma.waOfficialAccount.create({ data: { ...data, organizationId, phoneNumberId } });
   emitToOrg(organizationId, 'wa-official:account', { account: sanitizeAccount(account) });
+  // El número recién vinculado todavía no envía: se activa en la Cloud API acá mismo, sin pedirle nada al cliente.
+  if (needsRegistration(account)) {
+    try { return await registerPhone(organizationId); }
+    catch (error) { console.warn('[wa-oficial] no se pudo activar el número automáticamente:', error.message); }
+  }
   return account;
 }
 
@@ -106,9 +149,37 @@ async function refreshAccount(account) {
   }
 }
 
+// Activa el número en la Cloud API (POST /{phone}/register). Meta exige un PIN de 6 dígitos, que queda como
+// verificación en dos pasos del número. El Embedded Signup NO activa el número: lo tiene que hacer la plataforma.
+// Sin PIN del cliente, Niro genera uno y lo guarda (para volver a activarlo si hiciera falta). Solo si el número ya
+// tenía una verificación en dos pasos con otro PIN (#133005) hace falta que el cliente escriba el suyo.
+function randomPin() { return String(crypto.randomInt(0, 1000000)).padStart(6, '0'); }
+
+async function registerPhone(organizationId, pin) {
+  const account = await getAccount(organizationId);
+  if (!account?.accessToken) throw new HttpError(409, 'Primero conectá tu número de WhatsApp Oficial.');
+  const typed = String(pin ?? '').replace(/\s/g, '');
+  if (typed && !/^\d{6}$/.test(typed)) throw new HttpError(400, 'El PIN tiene que ser de 6 números.');
+  const code = typed || account.registrationPin || randomPin();
+  try {
+    await graph('POST', `/${account.phoneNumberId}/register`, { token: account.accessToken, body: { messaging_product: 'whatsapp', pin: code } });
+  } catch (error) {
+    if (!typed && error.metaError?.code === 133005) {
+      throw Object.assign(new HttpError(409, 'Este número ya tenía una verificación en dos pasos con otro PIN. Escribí ese PIN para activarlo (o cambialo en WhatsApp Manager → Números de teléfono → Verificación en dos pasos).'), { pinRequired: true });
+    }
+    throw error;
+  }
+  await prisma.waOfficialAccount.update({ where: { id: account.id }, data: { registrationPin: code } });
+  let fresh = await refreshAccount(account).catch(() => account);
+  // Meta confirmó el registro; si todavía no actualizó platform_type, no volvemos a pedir la activación.
+  if (needsRegistration(fresh)) fresh = await prisma.waOfficialAccount.update({ where: { id: account.id }, data: { platformType: 'CLOUD_API', lastVerifiedAt: new Date() } });
+  emitToOrg(organizationId, 'wa-official:account', { account: sanitizeAccount(fresh) });
+  return fresh;
+}
+
 function sanitizeAccount(a) {
   if (!a) return null;
-  return { id: a.id, wabaId: a.wabaId, phoneNumberId: a.phoneNumberId, displayPhone: a.displayPhone, verifiedName: a.verifiedName, qualityRating: a.qualityRating, messagingLimit: a.messagingLimit, status: a.status, connectedAt: a.connectedAt, isCoexistence: a.isCoexistence, platformType: a.platformType, lastVerifiedAt: a.lastVerifiedAt };
+  return { id: a.id, wabaId: a.wabaId, phoneNumberId: a.phoneNumberId, displayPhone: a.displayPhone, verifiedName: a.verifiedName, qualityRating: a.qualityRating, messagingLimit: a.messagingLimit, status: a.status, connectedAt: a.connectedAt, isCoexistence: a.isCoexistence, platformType: a.platformType, lastVerifiedAt: a.lastVerifiedAt, needsRegistration: needsRegistration(a) };
 }
 
 // ---------------------------------------------------------------- Plantillas
@@ -195,7 +266,11 @@ async function createTemplate(organizationId, input) {
 }
 
 async function listTemplates(organizationId) {
-  return prisma.waOfficialTemplate.findMany({ where: { organizationId }, orderBy: { createdAt: 'desc' } });
+  // Solo las plantillas del número ACTUALMENTE conectado. Si no, se mezclan las de números
+  // viejos/desconectados y el usuario ve plantillas que no puede usar ni sincronizar.
+  const account = await getAccount(organizationId);
+  if (!account) return [];
+  return prisma.waOfficialTemplate.findMany({ where: { organizationId, accountId: account.id }, orderBy: { createdAt: 'desc' } });
 }
 
 // Sincroniza el estado (aprobada/rechazada) y la categoría FINAL desde Meta.
@@ -260,6 +335,7 @@ async function createCampaign(organizationId, userId, input) {
   if (existing) return existing;
   const account = await getAccount(organizationId);
   if (!account || account.status !== 'connected') throw new HttpError(409, 'Primero conectá tu número de WhatsApp Oficial.');
+  if (needsRegistration(account)) throw new HttpError(409, NOT_REGISTERED_MSG);
   const template = await prisma.waOfficialTemplate.findFirst({ where: { organizationId, id: input.templateId } });
   if (!template) throw new HttpError(400, 'Elegí una plantilla.');
   if (template.status !== 'APPROVED') throw new HttpError(409, 'La plantilla todavía no está aprobada por Meta.');
@@ -301,6 +377,8 @@ async function runCampaign(campaignId) {
     const account = await prisma.waOfficialAccount.findUnique({ where: { id: campaign.accountId } });
     const template = campaign.templateId ? await prisma.waOfficialTemplate.findUnique({ where: { id: campaign.templateId } }) : null;
     if (!account?.accessToken || !template || template.status !== 'APPROVED') { await prisma.waOfficialCampaign.update({ where: { id: campaignId }, data: { status: 'FAILED' } }); return; }
+    // Número sin activar: no se gasta ningún destinatario; la campaña queda como está para mandarla después de activarlo.
+    if (needsRegistration(account)) { emitToOrg(campaign.organizationId, 'wa-official:campaign', { campaignId, status: campaign.status, reason: 'not-registered' }); return; }
     const claimed = await prisma.waOfficialCampaign.updateMany({ where: { id: campaignId, status: { in: ['DRAFT', 'PAUSED'] } }, data: { status: 'SENDING', startedAt: new Date() } });
     if (!claimed.count) return;
     for (;;) {
@@ -332,6 +410,14 @@ async function runCampaign(campaignId) {
         metaId = response?.messages?.[0]?.id;
         if (!metaId) throw new Error('Meta no devolvió la confirmación del envío.');
       } catch (error) {
+        if (error.metaRejected && error.metaError?.code === NOT_REGISTERED) {
+          // Problema del número, no del destinatario: no se descarta a nadie. Se pausa hasta activar el número.
+          await wallet.requeueOfficialMessage(job.id);
+          try { await prisma.waOfficialAccount.update({ where: { id: account.id }, data: { platformType: 'NOT_APPLICABLE' } }); } catch { /* el estado se corrige al refrescar */ }
+          await prisma.waOfficialCampaign.update({ where: { id: campaignId }, data: { status: 'PAUSED' } });
+          emitToOrg(campaign.organizationId, 'wa-official:campaign', { campaignId, status: 'PAUSED', reason: 'not-registered' });
+          break;
+        }
         if (error.metaRejected) {
           await wallet.failOfficialMessage(job.id, error.message);
         } else {
@@ -371,22 +457,35 @@ function verifyWebhook(query) {
   return null;
 }
 
+async function recordCampaignReply(value, incoming) {
+  const sent = await prisma.waOfficialMessage.findFirst({ where: { metaMessageId: incoming.context.id }, include: { campaign: { include: { account: true } } } });
+  if (!sent || sent.phone !== incoming.from || sent.campaign?.account?.phoneNumberId !== value.metadata?.phone_number_id) return;
+  const text = incoming.button?.text || incoming.interactive?.button_reply?.title || incoming.interactive?.list_reply?.title || incoming.text?.body;
+  if (!text) return;
+  await prisma.waOfficialReply.upsert({ where: { metaMessageId: incoming.id }, update: {}, create: {
+    metaMessageId: incoming.id, messageId: sent.id, phone: incoming.from, text: String(text).slice(0, 4096),
+    payload: incoming.button?.payload || incoming.interactive?.button_reply?.id || incoming.interactive?.list_reply?.id || null,
+  } });
+  emitToOrg(sent.organizationId, 'wa-official:message', { id: sent.id });
+}
+
 // Actualiza estados de mensajes (enviado/entregado/leído/fallido) y de plantillas desde los eventos de Meta.
 async function handleWebhookEvent(body) {
   for (const entry of body?.entry || []) {
     for (const change of entry.changes || []) {
       const value = change.value || {};
+      const inboxAccount = (value.messages || []).length && value.metadata?.phone_number_id
+        ? await prisma.waOfficialAccount.findUnique({ where: { phoneNumberId: String(value.metadata.phone_number_id) } })
+        : null;
       for (const incoming of value.messages || []) {
-        if (!incoming.id || !incoming.context?.id || !incoming.from) continue;
-        const sent = await prisma.waOfficialMessage.findFirst({ where: { metaMessageId: incoming.context.id }, include: { campaign: { include: { account: true } } } });
-        if (!sent || sent.phone !== incoming.from || sent.campaign?.account?.phoneNumberId !== value.metadata?.phone_number_id) continue;
-        const text = incoming.button?.text || incoming.interactive?.button_reply?.title || incoming.interactive?.list_reply?.title || incoming.text?.body;
-        if (!text) continue;
-        await prisma.waOfficialReply.upsert({ where: { metaMessageId: incoming.id }, update: {}, create: {
-          metaMessageId: incoming.id, messageId: sent.id, phone: incoming.from, text: String(text).slice(0, 4096),
-          payload: incoming.button?.payload || incoming.interactive?.button_reply?.id || incoming.interactive?.list_reply?.id || null,
-        } });
-        emitToOrg(sent.organizationId, 'wa-official:message', { id: sent.id });
+        if (!incoming.id || !incoming.from) continue;
+        // Respuesta a una campaña: queda registrada en el historial de esa campaña.
+        if (incoming.context?.id) await recordCampaignReply(value, incoming).catch((err) => console.error('[wa-oficial] respuesta de campaña', err.message));
+        // Todo mensaje entrante va a la bandeja (y al bot). En segundo plano: Meta necesita el 200 rápido y reintenta
+        // si tardamos; el guardado no duplica (se identifica por el id del mensaje de Meta).
+        if (inboxAccount && inboxAccount.status !== 'disconnected') {
+          require('./waOfficialInbox').handleInbound(inboxAccount, value, incoming).catch((err) => console.error('[wa-oficial] mensaje entrante', err.message));
+        }
       }
       // estados de mensajes
       for (const st of value.statuses || []) {
@@ -394,7 +493,8 @@ async function handleWebhookEvent(body) {
         const status = map[st.status] || null;
         if (!status || !st.id) continue;
         const msg = await prisma.waOfficialMessage.findFirst({ where: { OR: [{ metaMessageId: String(st.id) }, ...(st.biz_opaque_callback_data ? [{ id: String(st.biz_opaque_callback_data) }] : [])] }, include: { campaign: { include: { account: true } } } });
-        if (!msg || msg.campaign?.account?.phoneNumberId !== value.metadata?.phone_number_id) continue;
+        if (!msg) { await require('./waOfficialInbox').applyStatus(st).catch(() => false); continue; }
+        if (msg.campaign?.account?.phoneNumberId !== value.metadata?.phone_number_id) continue;
         const ranks = { QUEUED: 0, SENT: 1, DELIVERED: 2, READ: 3 };
         if (msg.status === 'READ' || (status !== 'FAILED' && (ranks[status] || 0) <= (ranks[msg.status] || 0))) continue;
         if (status === 'FAILED' && ['DELIVERED', 'READ'].includes(msg.status)) continue;
@@ -422,8 +522,8 @@ async function handleWebhookEvent(body) {
 }
 
 module.exports = {
-  isConfigured, publicConfig, GRAPH_VERSION,
-  onboardAccount, getAccount, refreshAccount, sanitizeAccount,
+  isConfigured, publicConfig, GRAPH_VERSION, GRAPH_BASE, graph,
+  onboardAccount, getAccount, refreshAccount, sanitizeAccount, registerPhone, needsRegistration, NOT_REGISTERED_MSG,
   createTemplate, listTemplates, syncTemplates, uploadTemplateMedia,
   setOptIn, isOptedIn,
   createCampaign, estimateCampaign, runCampaign,

@@ -49,15 +49,16 @@ async function sendAgentWelcome({ organizationId, conversationId, agent }) {
   const firstName = String(agent.name || '').trim().split(/\s+/)[0] || 'tu asesor';
   const area = conversation.department?.name;
   const content = `¡Bienvenido/a! Soy ${firstName}${area ? ` del área de ${area}` : ''}. ¿En qué puedo ayudarte?`;
-  const phone = conversation.contact?.phone;
-  const viaWhatsapp = conversation.channel === 'whatsapp' && phone;
+  // Por el mismo canal y la misma línea por la que escribió el cliente (QR o WhatsApp Oficial).
+  const sender = require('./channelSend').senderFor(conversation, organizationId);
+  const viaWhatsapp = Boolean(sender);
   const message = await prisma.message.create({
     data: { conversationId, senderUserId: agent.id, direction: 'OUTBOUND', content, ...(viaWhatsapp ? { deliveryStatus: 'pending' } : {}) },
     include: MESSAGE_INCLUDE
   });
   broadcastMessage(organizationId, conversationId, message);
   if (viaWhatsapp) {
-    require('./whatsapp').sendText(organizationId, phone, content)
+    sender.text(content)
       .then((waMessageId) => waMessageId && prisma.message.update({ where: { id: message.id }, data: { waMessageId }, include: MESSAGE_INCLUDE }))
       .then((withId) => withId && emitToOrg(organizationId, 'message:updated', { conversationId, message: require('./conversations').sanitizeMessage(withId) }))
       .catch((err) => console.error('[bot] saludo del agente no se envió:', err.message || err));

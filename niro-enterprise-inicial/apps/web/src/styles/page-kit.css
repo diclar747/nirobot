@@ -628,6 +628,8 @@
 .sa-service-option input { margin-top: 3px; accent-color: var(--primary); }
 .sa-service-option b { display: block; font-size: 13px; color: var(--text-main); }
 .sa-service-option small { display: block; font-size: 12px; color: var(--text-muted); line-height: 1.35; margin-top: 2px; }
+.sa-services-save { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin: 8px 0 6px; }
+.sa-services-ok { font-size: 12px; font-weight: 600; color: var(--success, #10b981); }
 
 /* ---------- Superadmin · tabla de clientes ---------- */
 .sa-clients-tools { display: flex; align-items: center; justify-content: flex-end; gap: 8px; flex-wrap: wrap; min-width: 0; }

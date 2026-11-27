@@ -5,6 +5,39 @@
 .bot-publish-pill.active{border-color:#10b9814d;background:var(--success-soft);color:var(--success)}
 .bot-flow-loading{display:grid;min-height:320px;place-items:center;border:1px solid var(--border-color);border-radius:16px;background:var(--bg-surface);color:var(--text-muted)}
 .bot-flow-topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:9px 12px;border:1px solid var(--border-color);border-radius:12px;background:var(--bg-surface)}
+.bot-line-scope{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:10px 0 0;padding:10px 12px;border:1px solid var(--border-color);border-radius:12px;background:var(--bg-surface)}
+.bot-line-scope-label{display:inline-flex;align-items:center;gap:6px;font-size:12px;font-weight:800;letter-spacing:.02em;color:var(--text-muted);text-transform:uppercase}
+.bot-line-chip{display:inline-flex;align-items:center;gap:7px;padding:6px 13px;border:1px solid var(--border-color);border-radius:999px;background:var(--bg-surface-2);color:var(--text-muted);cursor:pointer;font-size:13px;font-weight:700;transition:all .12s}
+.bot-line-chip:hover:not(:disabled){border-color:var(--primary-glow)}
+.bot-line-chip.on{border-color:#10b981;background:var(--success-soft);color:var(--success)}
+.bot-line-chip.off{opacity:.9}
+.bot-line-chip:disabled{cursor:default;opacity:.6}
+/* mini interruptor dentro del chip */
+.bot-line-switch{position:relative;display:inline-block;width:28px;height:16px;border-radius:999px;background:var(--border-color);transition:background .12s;flex:0 0 auto}
+.bot-line-switch i{position:absolute;top:2px;left:2px;width:12px;height:12px;border-radius:50%;background:#fff;transition:left .12s}
+.bot-line-switch.on{background:#10b981}
+.bot-line-switch.on i{left:14px}
+.bot-line-state{font-size:11px;font-weight:800;letter-spacing:.04em;color:var(--text-dim)}
+.bot-line-chip.on .bot-line-state{color:var(--success)}
+.bot-line-allbtn{padding:6px 12px;border:1px dashed var(--border-color);border-radius:999px;background:transparent;color:var(--text-muted);cursor:pointer;font-size:12px;font-weight:700}
+.bot-line-allbtn:hover{border-color:var(--primary-glow);color:var(--text)}
+.bot-line-scope-hint{flex:1 1 100%;margin:2px 0 0;font-size:12px;color:var(--text-dim);line-height:1.5}
+/* Uso por número: Personal / Negocio */
+.bot-line-scope{flex-direction:column;align-items:stretch}
+.bot-line-rows{display:flex;flex-direction:column;gap:8px;width:100%}
+.bot-line-row{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:10px 12px;border:1px solid var(--border-color);border-radius:12px;background:var(--bg-surface-2)}
+.bot-line-id{display:flex;flex-direction:column;min-width:0;flex:1 1 170px}
+.bot-line-id strong{font-size:13px;color:var(--text-main);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.bot-line-id small{font-size:11px;color:var(--text-muted)}
+.bot-line-modes{display:inline-flex;background:var(--bg-surface);border:1px solid var(--border-color);border-radius:999px;padding:3px;flex:0 0 auto}
+.bot-mode-btn{border:0;background:transparent;color:var(--text-dim);font-weight:700;font-size:12.5px;padding:6px 14px;border-radius:999px;cursor:pointer;transition:all .12s;white-space:nowrap}
+.bot-mode-btn:hover:not(:disabled){color:var(--text-main)}
+.bot-mode-btn.active{background:var(--primary);color:#fff}
+.bot-mode-btn:disabled{cursor:default;opacity:.6}
+.bot-line-personal-note{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;font-weight:700;color:var(--primary);white-space:nowrap}
+.bot-setting-note{margin:0 0 4px;padding:11px 13px;border:1px solid var(--border-color);border-radius:10px;background:var(--bg-surface-2)}
+.bot-setting-note b{display:block;font-size:13px;color:var(--text)}
+.bot-setting-note small{display:block;margin-top:3px;font-size:12px;color:var(--text-dim);line-height:1.45}
 .bot-flow-title{display:flex;min-width:0;align-items:center;gap:9px}
 .bot-flow-logo{display:grid;width:31px;height:31px;flex-shrink:0;place-items:center;border-radius:9px;background:linear-gradient(135deg,#2563eb,#8b5cf6);color:#fff;font-weight:900}
 .bot-flow-title input{width:min(320px,30vw);border:0;outline:0;background:transparent;color:var(--text-main);font-size:13px;font-weight:850}

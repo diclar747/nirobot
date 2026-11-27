@@ -2,7 +2,7 @@
 // Antes esta lógica estaba copiada tres veces y no hacía lo mismo en cada copia: en el PRIMER mensaje de una
 // conversación no se avisaba la derivación a un agente ni se usaba la IA.
 const { prisma } = require('./prisma');
-const { runBotFlow, conversationUpdateData } = require('./botFlow');
+const { runBotFlow, conversationUpdateData, botActiveForLine } = require('./botFlow');
 const { CONVERSATION_INCLUDE, MESSAGE_INCLUDE, sanitizeConversation, sanitizeMessage, sendBotMessage } = require('./conversations');
 const { emitToOrg } = require('./realtime');
 const aiBot = require('./aiBot');
@@ -16,6 +16,17 @@ const aiBot = require('./aiBot');
  */
 async function handleBotTurn({ organizationId, conversation, contact, content = '', isNewConversation = false, settings, organizationName = null, deliver = null }) {
   if (!settings) return null;
+
+  // El bot se enciende/apaga de forma independiente por número (WhatsappLine). Si esta conversación entró
+  // por un número donde el bot está apagado, no interviene en ese número (ni respuestas, ni aviso fuera de horario).
+  // Solo aplica a WhatsApp: el widget y los demás canales no tienen "número", y atarlos al modo de la línea principal
+  // dejaba el bot del widget mudo cuando la principal es de uso personal.
+  const channel = String(conversation.channel || '').toLowerCase();
+  // El número de WhatsApp Oficial (Meta) se prende/apaga igual que una línea, con su propio id ('meta').
+  const isWhatsapp = channel === 'whatsapp' || channel === 'whatsapp_official';
+  const botLineId = channel === 'whatsapp_official' ? require('./waOfficialInbox').META_LINE_ID : conversation.lineId;
+  if (isWhatsapp && !botActiveForLine(settings.botFlow, { lineId: botLineId, organizationId })) return null;
+  if (!isWhatsapp && settings.botFlow && settings.botFlow.published !== true) return null;
 
   // Guarda la respuesta y la manda por el canal. El id que devuelve WhatsApp se guarda en el mismo mensaje: sin eso,
   // cuando WhatsApp devuelve el eco del mensaje enviado se guardaba otra vez y la respuesta aparecía duplicada en el chat.

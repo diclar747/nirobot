@@ -15,7 +15,8 @@ const chatMessageSchema = z.object({
 });
 
 const agentChatSchema = z.object({
-  messages: z.array(chatMessageSchema).min(1).max(40)
+  messages: z.array(chatMessageSchema).min(1).max(40),
+  conversationId: z.string().min(1).max(120).optional()
 });
 
 const testChatSchema = z.object({

@@ -7,6 +7,16 @@ export function createInstagram(deps) {
   const { getStore, persist, broadcast, facebook, now, cleanText, withBrowser, mediaById } = deps;
   const db = () => getStore();
 
+  // Corte por tiempo cooperativo: quien llama fija facebook.taskDeadline (ms). Pasado ese momento la tarea no
+  // aprieta "Publicar" ni sigue esperando: antes el corte de afuera liberaba el navegador mientras esta tarea seguía
+  // usando la misma pestaña y podía publicar encima del trabajo siguiente.
+  function pastDeadline() {
+    return Boolean(facebook.taskDeadline) && Date.now() > facebook.taskDeadline;
+  }
+  function checkDeadline() {
+    if (pastDeadline()) throw new Error("Business Suite se demoró y la tarea se cortó antes de apretar Publicar en Instagram; no se publicó nada.");
+  }
+
   function accounts() {
     return db().socialAccounts.filter((account) => account.platform === "instagram");
   }
@@ -248,6 +258,7 @@ export function createInstagram(deps) {
       // otros campos editables ocultos, así que se elige el visible con etiqueta de texto.
       let editor = null;
       for (let wait = 0; wait < 40 && !editor; wait += 1) {
+        checkDeadline();
         for (const candidate of await page.locator("[contenteditable=true]").all()) {
           if (!(await candidate.isVisible().catch(() => false))) continue;
           const label = (await candidate.getAttribute("aria-label")) || "";
@@ -278,6 +289,7 @@ export function createInstagram(deps) {
     // En el asistente de reel también se llama "Compartir" la pestaña del paso (arriba): se toma el más bajo en pantalla.
     let button = null;
     for (let wait = 0; wait < 30 && !button; wait += 1) {
+      checkDeadline();
       let lowest = -Infinity;
       for (const candidate of await page.getByRole("button").all()) {
         const text = ((await candidate.innerText().catch(() => "")) || "").replace(/[\s​]+/g, " ").trim();
@@ -289,7 +301,10 @@ export function createInstagram(deps) {
     }
     if (!button) throw new Error("Business Suite no mostró el botón para publicar.");
     // Un video tarda en procesarse: el botón queda gris hasta que termina (como en páginas, hasta 2 min).
-    for (let wait = 0; wait < 80 && await isDisabled(button); wait += 1) await page.waitForTimeout(1_500);
+    for (let wait = 0; wait < 80 && await isDisabled(button); wait += 1) {
+      checkDeadline();
+      await page.waitForTimeout(1_500);
+    }
     if (await isDisabled(button)) {
       const notice = await composerNotice(page);
       await facebook.debugShot("instagram-boton-gris").catch(() => {});
@@ -298,8 +313,17 @@ export function createInstagram(deps) {
       }
       throw new Error(`Business Suite no habilitó el botón para publicar${notice ? `: ${notice}` : " (revisá el archivo)"}.`);
     }
+    // Si el clic no llega a darse (algo tapa el botón y Playwright vence a los 30 s), no salió nada: se cierra lo que
+    // tape y el error queda reintentable. Antes se marcaba "clic dado" antes de intentar y la publicación quedaba
+    // fallida sin reintento aunque nunca se hubiera publicado.
+    checkDeadline();
+    try {
+      await button.click({ timeout: 30_000 });
+    } catch (error) {
+      await page.keyboard.press("Escape").catch(() => {});
+      throw new Error(`Business Suite no dejó apretar el botón para publicar en Instagram (algo lo tapaba); no se publicó (${error.message.split("\n")[0]}).`);
+    }
     facebook.finalClickAttempted = true;
-    await button.click();
     // Confirmación: primero un aviso de éxito/error o salida del editor; si no
     // aparece, se busca la publicación en la lista de publicadas de Business Suite.
     for (let wait = 0; wait < 20; wait += 1) {
@@ -309,12 +333,14 @@ export function createInstagram(deps) {
         if (/no se pudo|couldn't|error al publicar|something went wrong/i.test(text)) return "error";
         return null;
       }).catch(() => null);
+      // Salir del editor hacia el login o un control de seguridad NO es publicar.
+      if (/\/(login|checkpoint)\b|two_step_verification/i.test(page.url())) throw new Error("Business Suite pidió iniciar sesión o confirmar la identidad al publicar en Instagram: revisá la cuenta antes de reintentar.");
       if (state === "ok" || !/composer/.test(page.url())) return { published: true, account: account.username, url: page.url() };
       if (state === "error") throw new Error("Business Suite informó un error al publicar en Instagram.");
       await page.waitForTimeout(1_000);
     }
     if (caption && format !== "story") {
-      for (let attempt = 0; attempt < 6; attempt += 1) {
+      for (let attempt = 0; attempt < 6 && !pastDeadline(); attempt += 1) {
         if (await verifyPublished(account, caption)) return { published: true, account: account.username, url: page.url(), verified: "lista de publicadas" };
         await page.waitForTimeout(10_000);
       }

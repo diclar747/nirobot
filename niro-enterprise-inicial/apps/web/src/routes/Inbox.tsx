@@ -39,6 +39,7 @@ type ConvFilterTab = 'all' | 'clients' | 'internal';
 
 // Multicanal: una línea de WhatsApp conectada (para la barra de líneas y el filtro del Inbox).
 interface WaLine { id: string; name: string; phone: string | null; isDefault: boolean; status: string; avatarUrl: string | null; }
+const META_LINE_ID = 'meta';
 
 const QUICK_REACTIONS = ['👍', '❤️', '😂', '😮', '😢', '🙏'];
 
@@ -151,6 +152,8 @@ export function Inbox() {
   // Multicanal: líneas conectadas y filtro por línea (null = todas). La barra solo aparece con 2+ líneas,
   // así una cuenta de una sola línea ve el Inbox exactamente igual que siempre.
   const [lines, setLines] = useState<WaLine[]>([]);
+  // Número de WhatsApp Oficial (Meta): aparece como un chip más; sus chats tienen channel 'whatsapp_official'.
+  const [metaLine, setMetaLine] = useState<WaLine | null>(null);
   const [lineFilter, setLineFilter] = useState<string | null>(null);
   // Pestaña "Internas": chat entre usuarios de la empresa (ver components/InternalChat.tsx).
   const [internalUserId, setInternalUserId] = useState<string | null>(null);
@@ -344,14 +347,26 @@ export function Inbox() {
       setLines((prev) => prev.map((l) => (l.id === p.lineId ? { ...l, status: p.status || l.status, phone: p.phone ?? l.phone, avatarUrl: p.avatarUrl ?? l.avatarUrl } : l)));
     };
     socket.on('whatsapp:line_status', onLine);
-    return () => { alive = false; socket.off('whatsapp:line_status', onLine); };
+    const loadMeta = () => apiGet<{ line: Omit<WaLine, 'isDefault' | 'avatarUrl'> | null }>('/api/org/wa-official/line')
+      .then((d) => { if (alive) setMetaLine(d.line ? { ...d.line, isDefault: false, avatarUrl: null } : null); })
+      .catch(() => {});
+    loadMeta();
+    socket.on('wa-official:account', loadMeta);
+    return () => { alive = false; socket.off('whatsapp:line_status', onLine); socket.off('wa-official:account', loadMeta); };
   }, []);
+
+  const allLines = metaLine ? [...lines, metaLine] : lines;
+  // Con el número de Meta además de una línea QR también hay chips: se arranca en la primera (la principal).
+  useEffect(() => {
+    if (!lineFilter && allLines.length > 1) setLineFilter(allLines[0].id);
+  }, [allLines.length, lineFilter]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const defaultLineId = lines.find((l) => l.isDefault)?.id || null;
   // La conversación sin lineId pertenece a la línea por defecto.
-  const lineOf = (c: Conversation) => c.lineId || defaultLineId;
+  const lineOf = (c: Conversation) => (c.channel === 'whatsapp_official' ? META_LINE_ID : c.lineId || defaultLineId);
   // Valor de línea para los estados (y cualquier recurso con lineId null en la por defecto): 'all' | 'default' | <lineId>.
   const statusLineParam = !lineFilter ? undefined : (lineFilter === defaultLineId ? 'default' : lineFilter);
+  const isMetaFilter = lineFilter === META_LINE_ID; // los estados de WhatsApp no existen en la API oficial
 
   const filteredConversations = conversations.filter((c) => {
     if (tab === 'internal') return c.channel === 'internal';
@@ -487,9 +502,9 @@ export function Inbox() {
             </div>
           </div>
 
-          {!isInternalTab && lines.length > 1 && (
-            <div className="inbox-line-bar" style={{ display: 'flex', gap: 6, padding: '8px 10px', overflowX: 'auto', borderBottom: '1px solid var(--border)' }}>
-              {lines.map((l) => {
+          {!isInternalTab && allLines.length > 1 && (
+            <div className="inbox-line-bar" style={{ display: 'flex', flexWrap: 'wrap', gap: 6, padding: '8px 10px', borderBottom: '1px solid var(--border)' }}>
+              {allLines.map((l) => {
                 const on = l.status === 'connected';
                 const active = lineFilter === l.id;
                 return (
@@ -498,7 +513,7 @@ export function Inbox() {
                     className={`inbox-line-chip ${active ? 'active' : ''}`}
                     style={{ display: 'inline-flex', alignItems: 'center', gap: 6, padding: '5px 10px', borderRadius: 999, border: '1px solid var(--border)', background: active ? 'var(--primary-soft, #e0f2f1)' : 'var(--surface)', color: active ? 'var(--primary-text, #0f766e)' : 'var(--text)', fontSize: 12.5, fontWeight: 600, whiteSpace: 'nowrap', cursor: 'pointer' }}>
                     <span style={{ width: 20, height: 20, borderRadius: '50%', flexShrink: 0, overflow: 'hidden', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', background: l.avatarUrl ? `center/cover url(${l.avatarUrl})` : 'var(--primary-soft, #e0f2f1)', fontSize: 10, fontWeight: 700 }}>
-                      {!l.avatarUrl && (l.name || 'WA').slice(0, 2).toUpperCase()}
+                      {!l.avatarUrl && (l.id === META_LINE_ID ? '✓' : (l.name || 'WA').slice(0, 2).toUpperCase())}
                     </span>
                     {l.name}
                     <span style={{ width: 7, height: 7, borderRadius: '50%', background: on ? 'var(--success, #16a34a)' : 'var(--text-dim, #9ca3af)' }} />
@@ -508,7 +523,7 @@ export function Inbox() {
             </div>
           )}
 
-          {!isInternalTab && <StatusStories line={statusLineParam} />}
+          {!isInternalTab && !isMetaFilter && <StatusStories line={statusLineParam} />}
 
           {isInternalTab ? (
             <div className="crm-conv-list-items">
@@ -1445,7 +1460,7 @@ function ActiveChatWindow({
                 )}
               </div>
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 11.5, marginTop: 1 }}>
-                <span style={{ color: 'var(--text-dim)', fontWeight: 600, textTransform: 'capitalize' }}>{conversation.channel}</span>
+                <span style={{ color: 'var(--text-dim)', fontWeight: 600, textTransform: 'capitalize' }}>{conversation.channel === 'whatsapp_official' ? 'WhatsApp Oficial' : conversation.channel}</span>
                 {cleanPhone && (
                   <a
                     href={`https://wa.me/${cleanPhone}`}

@@ -24,10 +24,25 @@ async function getSettings(organizationId) {
   return settings;
 }
 
+// Migra un flujo legacy (sin enabledLineIds) al modelo de encendido por número, usando las líneas reales.
+// El bot queda encendido donde antes respondía: si enabled → sus lineIds, o TODAS las líneas si no limitaba.
+async function withEnabledLineIds(flow, organizationId) {
+  if (Array.isArray(flow.enabledLineIds)) return flow;
+  const lines = await prisma.whatsappLine.findMany({ where: { organizationId }, select: { id: true } });
+  const allIds = Array.from(new Set([organizationId, ...lines.map((l) => l.id)])); // org id = línea principal
+  let enabledLineIds = [];
+  if (flow.enabled) {
+    const legacy = Array.isArray(flow.lineIds) ? flow.lineIds : [];
+    enabledLineIds = legacy.length ? legacy.filter((id) => allIds.includes(id)) : allIds;
+  }
+  return { ...flow, enabledLineIds };
+}
+
 router.get('/', async (req, res, next) => {
   try {
     const settings = await getSettings(req.auth.organizationId);
-    const flow = settings.botFlow && Array.isArray(settings.botFlow.nodes) ? normalizeFlow(settings.botFlow) : defaultBotFlow();
+    const base = settings.botFlow && Array.isArray(settings.botFlow.nodes) ? normalizeFlow(settings.botFlow) : defaultBotFlow();
+    const flow = await withEnabledLineIds(base, req.auth.organizationId);
     res.json({ flow, aiEnabled: settings.aiEnabled, aiConfigured: niroAi.isConfigured() });
   } catch (err) {
     next(err);

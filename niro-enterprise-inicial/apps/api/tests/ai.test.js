@@ -150,7 +150,7 @@ describe('Agentes IA — /api/org/ai', () => {
 
     expect(res.status).toBe(200);
     expect(res.body.reply).toBe('Respuesta del agente');
-    expect(mockNiroAi.chatWithAgent).toHaveBeenCalledWith('agent-1', [{ role: 'user', content: 'hola' }]);
+    expect(mockNiroAi.chatWithAgent).toHaveBeenCalledWith('agent-1', [{ role: 'user', content: 'hola' }], { conversationId: undefined });
   });
 
   test('POST /agents/:id/chat rechaza un agente de otra organización', async () => {

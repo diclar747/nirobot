@@ -29,6 +29,8 @@ const Orders = lazy(() => import('./routes/Orders').then((m) => ({ default: m.Or
 const Reports = lazy(() => import('./routes/Reports').then((m) => ({ default: m.Reports })));
 const History = lazy(() => import('./routes/History').then((m) => ({ default: m.History })));
 const Management = lazy(() => import('./routes/Management').then((m) => ({ default: m.Management })));
+const Agenda = lazy(() => import('./routes/Agenda').then((m) => ({ default: m.Agenda })));
+const Movimientos = lazy(() => import('./routes/Movimientos').then((m) => ({ default: m.Movimientos })));
 const Sms = lazy(() => import('./routes/Sms').then((m) => ({ default: m.Sms })));
 const SmsAdmin = lazy(() => import('./routes/SmsAdmin').then((m) => ({ default: m.SmsAdmin })));
 const ApiPortal = lazy(() => import('./routes/ApiPortal').then((m) => ({ default: m.ApiPortal })));
@@ -163,6 +165,14 @@ export function App() {
 
               <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN', 'SUPERVISOR', 'AGENT']} permission="management" />}>
                 <Route path="/gestion" element={<Management />} />
+              </Route>
+
+              <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN', 'SUPERVISOR', 'AGENT']} permission="agenda" />}>
+                <Route path="/agenda" element={<Agenda />} />
+              </Route>
+
+              <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN', 'SUPERVISOR', 'AGENT']} permission="finanzas" />}>
+                <Route path="/movimientos" element={<Movimientos />} />
               </Route>
 
               <Route element={<ProtectedRoute roles={['OWNER', 'ADMIN', 'SUPERVISOR', 'AGENT']} permission="reports" />}>

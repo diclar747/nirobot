@@ -17,6 +17,7 @@ const {
 } = require('../validation/conversations.validation');
 const { HttpError } = require('../lib/errors');
 const { handleBotTurn } = require('../lib/botRunner');
+const { senderFor } = require('../lib/channelSend');
 const niroAi = require('../lib/niroAi');
 const push = require('../lib/push');
 const { KINDS: aiUsageKinds, recordAiUsage } = require('../lib/aiUsage');
@@ -601,7 +602,7 @@ router.post('/:id/messages', requireCsrf, async (req, res, next) => {
         senderUserId: req.auth.userId,
         direction,
         content: data.content,
-        ...(direction === 'OUTBOUND' && conversation.channel === 'whatsapp' && conversation.contact.phone ? { deliveryStatus: 'pending' } : {}),
+        ...(direction === 'OUTBOUND' && senderFor(conversation, req.auth.organizationId) ? { deliveryStatus: 'pending' } : {}),
         quotedMessageId: quotedMessage ? quotedMessage.id : null,
         quotedPreview: quotedMessage ? quotedMessage.content.slice(0, 200) : null,
         quotedSender: quotedMessage ? labelForMessage(quotedMessage) : null
@@ -618,12 +619,13 @@ router.post('/:id/messages', requireCsrf, async (req, res, next) => {
     const payload = broadcastMessage(req.auth.organizationId, conversation.id, message);
     emitToOrg(req.auth.organizationId, 'conversation:updated', { conversation: sanitizeConversation(updated) });
 
-    if (direction === 'OUTBOUND' && conversation.channel === 'whatsapp' && conversation.contact.phone) {
+    const textSender = direction === 'OUTBOUND' ? senderFor(conversation, req.auth.organizationId) : null;
+    if (textSender) {
       const quotedOption = quotedMessage && quotedMessage.waMessageId
         ? { waMessageId: quotedMessage.waMessageId, fromMe: quotedMessage.direction === 'OUTBOUND', preview: quotedMessage.content.slice(0, 200) }
         : null;
-      whatsapp
-        .sendText(conversation.lineId || req.auth.organizationId, conversation.contact.phone, data.content, { quoted: quotedOption })
+      textSender
+        .text(data.content, { quoted: quotedOption })
         .then((waMessageId) => prisma.message.update({
           where: { id: message.id },
           data: { deliveryStatus: waMessageId ? 'sent' : 'failed', ...(waMessageId ? { waMessageId } : {}) },
@@ -652,9 +654,7 @@ router.post('/:id/messages', requireCsrf, async (req, res, next) => {
         isNewConversation: false,
         settings,
         organizationName: settings?.organization?.name || null,
-        deliver: updated.channel === 'whatsapp' && updated.contact?.phone
-          ? (text) => whatsapp.sendText(updated.lineId || req.auth.organizationId, updated.contact.phone, text)
-          : null
+        deliver: senderFor(updated, req.auth.organizationId) ? (text) => senderFor(updated, req.auth.organizationId).text(text) : null
       });
     }
 
@@ -682,7 +682,7 @@ router.post('/:id/attachments', requireCsrf, upload.single('file'), async (req, 
         direction,
         content: (req.body.content || '').slice(0, 8000),
         contentType: mimeType.startsWith('audio/') && req.body.ptt === 'true' ? 'voice' : 'attachment',
-        deliveryStatus: direction === 'OUTBOUND' && conversation.channel === 'whatsapp' ? 'pending' : 'sent',
+        deliveryStatus: direction === 'OUTBOUND' && senderFor(conversation, req.auth.organizationId) ? 'pending' : 'sent',
         attachment: {
           create: {
             organizationId: req.auth.organizationId,
@@ -705,9 +705,10 @@ router.post('/:id/attachments', requireCsrf, upload.single('file'), async (req, 
     const payload = broadcastMessage(req.auth.organizationId, conversation.id, message);
     emitToOrg(req.auth.organizationId, 'conversation:updated', { conversation: sanitizeConversation(updated) });
 
-    if (direction === 'OUTBOUND' && conversation.channel === 'whatsapp' && conversation.contact.phone) {
-      whatsapp
-        .sendMedia(conversation.lineId || req.auth.organizationId, conversation.contact.phone, {
+    const mediaSender = direction === 'OUTBOUND' ? senderFor(conversation, req.auth.organizationId) : null;
+    if (mediaSender) {
+      mediaSender
+        .media({
           buffer: req.file.buffer,
           mimetype: mimeType,
           fileName: (req.file.originalname || 'archivo').slice(0, 200),

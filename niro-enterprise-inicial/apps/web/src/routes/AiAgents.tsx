@@ -288,6 +288,7 @@ function AgentChatModal({ agent, onClose }: { agent: AiAgent; onClose: () => voi
   const [input, setInput] = useState('');
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [conversationId, setConversationId] = useState<string | null>(null);
   const bottomRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -304,7 +305,11 @@ function AgentChatModal({ agent, onClose }: { agent: AiAgent; onClose: () => voi
     setInput('');
     setSending(true);
     try {
-      const res = await apiPost<{ reply: string }>(`/api/org/ai/agents/${agent.id}/chat`, { messages: nextTurns });
+      const res = await apiPost<{ reply: string; conversationId?: string | null }>(
+        `/api/org/ai/agents/${agent.id}/chat`,
+        { messages: nextTurns, conversationId: conversationId || undefined }
+      );
+      if (res.conversationId) setConversationId(res.conversationId);
       setTurns((prev) => [...prev, { role: 'assistant', content: res.reply || '(sin respuesta)' }]);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'El agente no pudo responder');

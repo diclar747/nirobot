@@ -21,10 +21,12 @@ function orgAllowed(organizationId) {
 
 // auth = req.auth. Dueño y administrador siempre; agentes y supervisores solo con el permiso
 // "Facebook e Instagram" prendido por su admin (viene apagado). Durante "Entrar como cliente"
-// (soporte) no se abre: es la cuenta de Facebook del cliente.
+// (soporte) también se abre el panel del cliente, para poder verificarlo/ayudarlo: muestra la
+// cuenta de Facebook de ESA organización (la del cliente), no la del superadmin.
 function canUse(auth) {
-  if (!isConfigured() || !auth || !auth.organizationId || auth.impersonatorId) return false;
+  if (!isConfigured() || !auth || !auth.organizationId) return false;
   if (!orgAllowed(auth.organizationId)) return false;
+  if (auth.impersonatorId) return true; // soporte entrando como el cliente: ve el módulo del cliente
   if (auth.role === 'OWNER' || auth.role === 'ADMIN') return true;
   return (auth.role === 'SUPERVISOR' || auth.role === 'AGENT') && auth.permissions?.facebook === true;
 }

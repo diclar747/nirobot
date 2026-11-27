@@ -120,9 +120,11 @@ router.post('/agents/:id/chat', requireCsrf, enforceAiQuota, async (req, res, ne
   try {
     const data = agentChatSchema.parse(req.body);
     if (!(await ownedAgentIds(req.auth.organizationId)).has(req.params.id)) throw new HttpError(404, 'Agente no encontrado');
-    const { content, cost } = await niroAi.chatWithAgent(req.params.id, data.messages);
+    const { content, cost, conversationId } = await niroAi.chatWithAgent(req.params.id, data.messages, {
+      conversationId: data.conversationId
+    });
     await recordAiUsage(req.auth.organizationId, KINDS.AGENT_CHAT, cost);
-    res.json({ reply: content, cost });
+    res.json({ reply: content, cost, conversationId });
   } catch (err) {
     next(err);
   }

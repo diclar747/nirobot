@@ -20,6 +20,10 @@ const PERMISSIONS = [
   { key: 'reports',        group: 'Gestión',    label: 'Reportes',                  description: 'Ver reportes y métricas.' },
   { key: 'history',        group: 'Gestión',    label: 'Historial',                 description: 'Ver y exportar el historial completo de mensajes.' },
   { key: 'management',     group: 'Gestión',    label: 'Gestión de ventas',         description: 'Ver la gestión (ventas, cotizaciones, cierres). Sin admin, solo ve la suya.' },
+  // Agenda y Movimientos son personales del dueño (sus finanzas, comprobantes y citas): apagados por defecto para
+  // agentes y supervisores; el admin los prende a quien corresponda.
+  { key: 'agenda',         group: 'Gestión',    label: 'Agenda',                    description: 'Ver y gestionar la agenda (calendario y recordatorios).', defaultOff: true },
+  { key: 'finanzas',       group: 'Gestión',    label: 'Movimientos',               description: 'Ver y registrar movimientos de dinero, balances y reportes.', defaultOff: true },
   { key: 'bot',            group: 'Automatización', label: 'Bot de flujos',         description: 'Ver y editar el flujo del bot.' },
   { key: 'aiAgents',       group: 'Automatización', label: 'Agentes de IA',         description: 'Configurar y probar agentes de IA.' },
   { key: 'developers',     group: 'Automatización', label: 'API y desarrolladores', description: 'Portal de API y webhooks.' },

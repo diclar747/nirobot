@@ -43,7 +43,9 @@ describe('horario de atención', () => {
     const org = await createOrganization(prisma, { slug: `bh-${Date.now()}` });
     const contact = await prisma.contact.create({ data: { organizationId: org.id, name: 'Cliente', phone: '595981000002' } });
     const conversation = await prisma.conversation.create({ data: { organizationId: org.id, contactId: contact.id, channel: 'whatsapp' } });
-    const settings = { organizationId: org.id, businessHours: { ...HOURS, days: {} }, botFlow: {} }; // sin tramos = siempre cerrado
+    // Bot publicado y encendido en el número principal (uso negocio): el aviso fuera de horario solo sale donde el bot atiende.
+    const botFlow = { published: true, enabledLineIds: [org.id], lineModes: { [org.id]: 'business' }, nodes: [], edges: [] };
+    const settings = { organizationId: org.id, businessHours: { ...HOURS, days: {} }, botFlow }; // sin tramos = siempre cerrado
     const deliver = jest.fn().mockResolvedValue('WA-1');
 
     const first = await handleBotTurn({ organizationId: org.id, conversation, contact, content: 'hola', settings, deliver });
@@ -54,6 +56,16 @@ describe('horario de atención', () => {
     expect(deliver).toHaveBeenCalledWith('Estamos cerrados, te respondemos mañana.');
     const sent = await prisma.message.findMany({ where: { conversationId: conversation.id, direction: 'OUTBOUND' } });
     expect(sent).toHaveLength(1);
+  });
+
+  test('en un número con el bot apagado (o de uso personal) no se manda el aviso', async () => {
+    const org = await createOrganization(prisma, { slug: `bh3-${Date.now()}` });
+    const contact = await prisma.contact.create({ data: { organizationId: org.id, name: 'Cliente', phone: '595981000004' } });
+    const conversation = await prisma.conversation.create({ data: { organizationId: org.id, contactId: contact.id, channel: 'whatsapp' } });
+    const deliver = jest.fn().mockResolvedValue('WA-3');
+    const botFlow = { published: true, enabledLineIds: [org.id], lineModes: { [org.id]: 'personal' }, nodes: [], edges: [] };
+    expect(await handleBotTurn({ organizationId: org.id, conversation, contact, content: 'hola', settings: { organizationId: org.id, businessHours: { ...HOURS, days: {} }, botFlow }, deliver })).toBeNull();
+    expect(deliver).not.toHaveBeenCalled();
   });
 
   test('si un agente ya tomó el chat, no se manda el aviso', async () => {

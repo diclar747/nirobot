@@ -63,3 +63,20 @@ test("guardado por fila", { skip: !URL && "sin NIRO_TEST_DATABASE_URL" }, async 
   await store.pool.end();
   await fresh.pool.end();
 });
+
+// Carrera: un grupo agregado en un guardado y borrado antes de que termine no debe quedar huérfano en la base.
+test("guardados seguidos sin esperar: lo agregado y borrado no queda en la base", { skip: !URL && "sin NIRO_TEST_DATABASE_URL" }, async () => {
+  const store = new PgStore(URL);
+  await store.init();
+  await store.truncateAll();
+  const data = { events: [], groups: [group("1")], schedules: [], profile: null, meta: {} };
+  await store.save(data);
+  data.groups = [group("1"), group("nuevo")];
+  const a = store.save(data); // sin esperar
+  data.groups = [group("1")];
+  const b = store.save(data);
+  await Promise.all([a, b]);
+  const { rows } = await store.pool.query("SELECT id FROM fb_groups ORDER BY id");
+  assert.deepEqual(rows.map((r) => r.id), ["1"]);
+  await store.close?.();
+});

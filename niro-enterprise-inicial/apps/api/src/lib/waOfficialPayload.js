@@ -6,6 +6,15 @@ function variables(text) {
   if (unique.some((n, i) => n !== i + 1) || /\{\{/.test(String(text || '').replace(/\{\{\s*\d+\s*\}\}/g, ''))) fail('Usá variables consecutivas: {{1}}, {{2}}, sin saltos.');
   return unique.length;
 }
+// Reglas de Meta sobre dónde pueden ir las variables del cuerpo. Devuelve el problema con el arreglo concreto, o null.
+function bodyVariableIssue(text) {
+  const body = String(text || '');
+  const start = /^\s*(\{\{\s*\d+\s*\}\})/.exec(body);
+  if (start) return `El mensaje no puede empezar con una variable (${start[1].replace(/\s/g, '')}). Escribí algo antes, por ejemplo: «Hola ${start[1].replace(/\s/g, '')}».`;
+  const end = /(\{\{\s*\d+\s*\}\})\s*$/.exec(body);
+  if (end) return `El mensaje no puede terminar con una variable (${end[1].replace(/\s/g, '')}). Agregá algo después, aunque sea un punto: «… ${end[1].replace(/\s/g, '')}.»`;
+  return null;
+}
 function httpsUrl(value) {
   try { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password; } catch { return false; }
 }
@@ -15,7 +24,8 @@ function validateTemplate(input) {
   if (!['MARKETING', 'UTILITY'].includes(input.category)) fail('El editor admite Marketing y Utilidad. Las plantillas OTP requieren el formato de autenticación de Meta.');
   if (!input.bodyText || input.bodyText.length > 1024) fail('El mensaje debe tener entre 1 y 1024 caracteres.');
   variables(input.bodyText);
-  if (/^\s*\{\{|\}\}\s*$/.test(input.bodyText)) fail('Rodeá las variables del cuerpo con texto fijo.');
+  const bodyIssue = bodyVariableIssue(input.bodyText);
+  if (bodyIssue) fail(bodyIssue);
   if ((input.footer || '').length > 60 || /\{\{/.test(input.footer || '')) fail('El pie admite hasta 60 caracteres sin variables.');
   if (input.header) {
     const h = input.header;
@@ -82,4 +92,4 @@ function validateMedia({ buffer, mimeType }, expectedType) {
   if (!buffer?.length || buffer.length > format[1] * 1024 * 1024) fail(`El archivo supera el límite de ${format[1]} MB o está vacío.`);
   return format[0];
 }
-module.exports = { variables, validateTemplate, buildSendComponents, normalizeRecipients, validateMedia, requirements };
+module.exports = { bodyVariableIssue, variables, validateTemplate, buildSendComponents, normalizeRecipients, validateMedia, requirements };

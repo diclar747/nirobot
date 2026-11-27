@@ -94,6 +94,14 @@ export interface BotFlow {
   name: string;
   enabled: boolean;
   published: boolean;
+  // Números (WhatsappLine.id) donde el bot está ENCENDIDO (independiente por número). Vacío = apagado en todos.
+  enabledLineIds?: string[];
+  // Legacy: se conserva para migrar flujos viejos.
+  lineIds?: string[];
+  // Uso de cada número: 'personal' (agenda/gestión por el chat propio) o 'business' (flujo con clientes).
+  lineModes?: Record<string, 'personal' | 'business'>;
+  // Números de uso personal con el asistente (agenda/gestión) apagado.
+  assistantOffLineIds?: string[];
   nodes: BotFlowNode[];
   edges: BotFlowEdge[];
 }
@@ -536,4 +544,65 @@ export interface AiUsageSummary {
   days: number;
   totalCalls: number;
   byKind: AiUsageByKind[];
+}
+
+export type EventCategory = 'MEETING' | 'MEDICATION' | 'TASK' | 'OTHER';
+export type EventStatus = 'SCHEDULED' | 'DONE' | 'CANCELLED';
+
+export interface EventReminder {
+  id: string;
+  fireAt: string;
+  offsetMinutes: number;
+  channel: 'WHATSAPP' | 'PUSH' | 'BOTH';
+  status: 'PENDING' | 'SENT' | 'FAILED';
+  sentAt: string | null;
+}
+
+export interface CalendarEvent {
+  id: string;
+  title: string;
+  description: string | null;
+  category: EventCategory;
+  startAt: string;
+  endAt: string | null;
+  allDay: boolean;
+  location: string | null;
+  status: EventStatus;
+  source: 'ASSISTANT' | 'WEB';
+  createdAt: string;
+  updatedAt: string;
+  reminders: EventReminder[];
+}
+
+export type FinanceType = 'EXPENSE' | 'INCOME' | 'EXPENSE_PENDING' | 'INCOME_PENDING' | 'LENT' | 'BORROWED' | 'TRANSFER';
+export type FinanceStatus = 'CONFIRMED' | 'PENDING' | 'SETTLED' | 'CANCELLED';
+
+export interface FinanceMovement {
+  id: string;
+  type: FinanceType;
+  amount: number;
+  currency: string;
+  description: string | null;
+  counterparty: string | null;
+  category: string | null;
+  occurredAt: string;
+  dueAt: string | null;
+  installments: number | null;
+  status: FinanceStatus;
+  source: string;
+  receiptAttachmentId: string | null;
+  reference: string | null;
+  bank: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface FinanceBalance {
+  ingresos: number;
+  gastos: number;
+  saldoNeto: number;
+  porCobrar: number;
+  porPagar: number;
+  meDeben: number;
+  debo: number;
 }

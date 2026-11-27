@@ -13,6 +13,13 @@ function defaultBotFlow() {
     name: 'Atención al cliente',
     enabled: false,
     published: false,
+    // Números (WhatsappLine.id) en los que el bot está ENCENDIDO. El bot responde solo en estos números.
+    // Cada número se prende/apaga de forma independiente. Lista vacía = bot apagado en todos.
+    enabledLineIds: [],
+    // Uso de cada número: { [lineId]: 'personal' | 'business' }. 'personal' = asistente de agenda/gestión
+    // por el chat-contigo-mismo (no atiende clientes). 'business' = recorre el flujo del bot con los clientes.
+    // Sin definir: 'business' si el número está en enabledLineIds (compatibilidad), si no 'personal'.
+    lineModes: {},
     nodes: [
       { id: 'start', type: 'start', title: 'Inicio', description: 'Entrada de cada conversación', position: { x: 30, y: 30 }, data: {} }
     ],
@@ -20,9 +27,20 @@ function defaultBotFlow() {
   };
 }
 
+// Normaliza la lista de números del flujo: solo strings no vacíos, sin repetidos. Vacío = todos.
+function normalizeLineIds(value) {
+  if (!Array.isArray(value)) return [];
+  const out = [];
+  for (const raw of value) {
+    const id = String(raw || '').trim();
+    if (id && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
 function normalizeFlow(flow) {
   if (!flow || !Array.isArray(flow.nodes) || !Array.isArray(flow.edges)) return defaultBotFlow();
-  return {
+  const out = {
     version: Number(flow.version) || 1,
     name: String(flow.name || 'Flujo de atención'),
     enabled: flow.enabled === true,
@@ -30,6 +48,42 @@ function normalizeFlow(flow) {
     nodes: flow.nodes,
     edges: flow.edges
   };
+  // enabledLineIds: encendido por número (modelo nuevo). Si no está definido, el flujo es "legacy"
+  // y se decide con enabled + lineIds; se migra la primera vez que se abre/guarda el constructor.
+  if (Array.isArray(flow.enabledLineIds)) out.enabledLineIds = normalizeLineIds(flow.enabledLineIds);
+  if (Array.isArray(flow.lineIds)) out.lineIds = normalizeLineIds(flow.lineIds); // se conserva para migrar
+  out.lineModes = normalizeLineModes(flow.lineModes);
+  out.assistantOffLineIds = normalizeLineIds(flow.assistantOffLineIds);
+  return out;
+}
+
+// Modo de uso por número: solo valores válidos ('personal' | 'business').
+function normalizeLineModes(value) {
+  const out = {};
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    for (const [key, mode] of Object.entries(value)) {
+      const id = String(key || '').trim();
+      if (id && (mode === 'personal' || mode === 'business')) out[id] = mode;
+    }
+  }
+  return out;
+}
+
+// Devuelve 'personal' | 'business' para un número. Sin modo explícito: 'business' si el número ya
+// tiene el bot encendido (enabledLineIds) — compatibilidad con lo anterior —, si no 'personal'.
+function lineModeFor(flow, { lineId, organizationId } = {}) {
+  const id = String(lineId || organizationId || '');
+  if (!id) return 'personal';
+  const modes = flow && flow.lineModes && typeof flow.lineModes === 'object' ? flow.lineModes : {};
+  if (modes[id] === 'personal' || modes[id] === 'business') return modes[id];
+  if (Array.isArray(flow && flow.enabledLineIds)) return flow.enabledLineIds.map(String).includes(id) ? 'business' : 'personal';
+  // Flujo viejo (antes de los modos por número): "enabled" + lineIds opcional. Si estaba encendido para este número,
+  // es de negocio; si no, el bot de esas cuentas quedaba mudo al actualizar.
+  if (flow && flow.enabled === true) {
+    const only = Array.isArray(flow.lineIds) ? flow.lineIds.map(String) : [];
+    return only.length === 0 || only.includes(id) ? 'business' : 'personal';
+  }
+  return 'personal';
 }
 
 function getNextNodeId(edges, nodeId, label) {
@@ -100,7 +154,11 @@ const HANDOFF_TAG = 'Derivado';
 // está respondiendo al menú o si recién empieza: solo se le dice "No entendí" a quien acaba de ver las opciones.
 function runBotFlow(flowInput, { content = '', contact = null, conversation = null, isNewConversation = false, lastBotReply = '' } = {}) {
   const flow = normalizeFlow(flowInput);
-  if (!flow.enabled || !flow.published) return null;
+  // El recorrido corre solo si está publicado. El encendido POR NÚMERO lo decide el llamador
+  // (botRunner.handleBotTurn → botActiveForLine); para flujos legacy sin enabledLineIds se usa
+  // además flow.enabled como interruptor general.
+  if (!flow.published) return null;
+  if (!Array.isArray(flow.enabledLineIds) && !flow.enabled) return null;
   // Un agente humano siempre tiene prioridad: si ya tomó el chat o el bot ya lo derivó, el flujo no vuelve a hablar.
   if (conversation && (conversation.assignedToId || (Array.isArray(conversation.tags) && conversation.tags.includes(HANDOFF_TAG)))) return null;
 
@@ -218,4 +276,26 @@ function conversationUpdateData(conversation, result) {
   return data;
 }
 
-module.exports = { HANDOFF_TAG, defaultBotFlow, normalizeFlow, runBotFlow, conversationUpdateData };
+// ¿El bot está ENCENDIDO en la línea por la que entró esta conversación?
+// Modelo nuevo: el bot responde solo en los números de enabledLineIds (encendido independiente por número).
+// La línea por defecto de la empresa se identifica con su organizationId; las conversaciones con lineId
+// null (principal y widget) pertenecen a esa línea por defecto.
+// Compatibilidad: si el flujo todavía no tiene enabledLineIds (legacy), se decide con enabled + lineIds
+// (lineIds vacío = todos los números).
+function botActiveForLine(flow, { lineId, organizationId } = {}) {
+  if (!flow || flow.published !== true) return false;
+  // El flujo de negocio corre solo en números de "uso negocio". Los "uso personal" no atienden clientes.
+  if (lineModeFor(flow, { lineId, organizationId }) !== 'business') return false;
+  const effectiveLineId = lineId || organizationId || null;
+  if (Array.isArray(flow.enabledLineIds)) {
+    const on = normalizeLineIds(flow.enabledLineIds);
+    return !!effectiveLineId && on.includes(String(effectiveLineId));
+  }
+  // Legacy
+  if (flow.enabled !== true) return false;
+  const only = normalizeLineIds(flow.lineIds);
+  if (only.length === 0) return true;
+  return !!effectiveLineId && only.includes(String(effectiveLineId));
+}
+
+module.exports = { HANDOFF_TAG, defaultBotFlow, normalizeFlow, normalizeLineIds, normalizeLineModes, lineModeFor, botActiveForLine, runBotFlow, conversationUpdateData };

@@ -75,6 +75,29 @@ const smsTimer = setInterval(async () => {
 }, 20 * 1000);
 smsTimer.unref?.();
 
+// Descargas de WhatsApp que quedaron "en curso" del proceso anterior: se marcan como interrumpidas al arrancar.
+require('./lib/whatsappSync').cleanupInterruptedJobs().catch((err) => console.error('[whatsappSync] limpieza al arrancar falló', err.message || err));
+
+// Agenda: dispara los recordatorios de los eventos cuando llega su hora (WhatsApp al self-chat + push).
+const agendaReminders = require('./lib/agendaReminders');
+let agendaBusy = false;
+const agendaTimer = setInterval(async () => {
+  if (agendaBusy || stopping) return;
+  agendaBusy = true;
+  try { await agendaReminders.tick(); } catch (err) { console.error('[agenda] tick failed', err); } finally { agendaBusy = false; }
+}, 30 * 1000);
+agendaTimer.unref?.();
+
+// Movimientos: avisa los vencimientos de pendientes/préstamos cuando llega su fecha (WhatsApp + push).
+const financeReminders = require('./lib/financeReminders');
+let financeBusy = false;
+const financeTimer = setInterval(async () => {
+  if (financeBusy || stopping) return;
+  financeBusy = true;
+  try { await financeReminders.tick(); } catch (err) { console.error('[finance] tick failed', err); } finally { financeBusy = false; }
+}, 60 * 1000);
+financeTimer.unref?.();
+
 async function shutdown() {
   stopping = true;
   io.close();
