@@ -1,0 +1,22 @@
+/* Agentes IA: formulario de crear/editar, meta de las tarjetas y resumen de uso. */
+.modal.ai-agent-modal { width: min(96vw, 760px); max-width: 760px; max-height: calc(100dvh - 40px); overflow-y: auto; }
+.ai-agent-form-row { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 12px; }
+@media (max-width: 640px) { .ai-agent-form-row { grid-template-columns: 1fr; } }
+.ai-agent-label-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.ai-agent-label-row label { margin-bottom: 0; }
+.ai-agent-counter { font-size: 11px; color: var(--text-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.ai-agent-counter.over { color: var(--danger); font-weight: 600; }
+.ai-agent-textarea { resize: vertical; min-height: 120px; max-height: 55vh; font-size: 13px; line-height: 1.45; margin-top: 6px; }
+.ai-agent-hint { font-size: 12px; color: var(--text-muted); margin: 6px 0 0; }
+.ai-agent-cost-note { display: flex; gap: 8px; align-items: flex-start; font-size: 12px; line-height: 1.45; color: var(--text-muted); background: var(--bg-surface-2); border-radius: 10px; padding: 10px 12px; margin: 4px 0 14px; }
+.ai-agent-cost-note.warn { color: var(--text-main); outline: 1px solid color-mix(in srgb, var(--warning, #f59e0b) 55%, transparent); }
+.ai-agent-cost-note svg { flex: none; margin-top: 2px; }
+.ai-agent-actions { display: flex; justify-content: flex-end; gap: 8px; }
+.ai-agent-meta { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--text-muted); }
+.ai-agent-meta span { display: inline-flex; align-items: center; gap: 6px; }
+.btn.danger-text { color: var(--danger); }
+.ai-usage-totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; margin-bottom: 14px; }
+.ai-usage-totals > div { background: var(--bg-surface-2); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 2px; }
+.ai-usage-totals span { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--text-muted); }
+.ai-usage-totals strong { font-size: 18px; font-variant-numeric: tabular-nums; }
+.ai-usage-subtitle { font-size: 13px; margin: 18px 0 8px; }

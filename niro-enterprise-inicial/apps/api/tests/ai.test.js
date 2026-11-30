@@ -41,6 +41,12 @@ async function setupOrg(role = 'OWNER') {
   return { org, owner, agent, csrfToken };
 }
 
+function createLocalAgent(organizationId, upstreamId, extra = {}) {
+  return prisma.aiAgent.create({
+    data: { organizationId, upstreamId, name: 'Asesor', category: 'CHAT', systemPrompt: 'Sos un asesor.', ...extra }
+  });
+}
+
 describe('Agentes IA — /api/org/ai', () => {
   test('GET /status refleja si hay API key configurada y si la IA está habilitada', async () => {
     const { agent } = await setupOrg();
@@ -94,19 +100,36 @@ describe('Agentes IA — /api/org/ai', () => {
     expect(res.body.error).toBe('Sin créditos');
   });
 
-  test('GET /agents lista los agentes propios de la organización', async () => {
+  test('GET /agents importa los agentes creados antes (auditoría) sin filtrar los de otras organizaciones', async () => {
     const { org, agent } = await setupOrg('AGENT');
     await prisma.auditLog.create({ data: { organizationId: org.id, action: 'ai_agent.created', entityType: 'AiAgent', entityId: 'a1' } });
     // The provider list is global (shared platform key): agents of other organizations must not leak.
     mockNiroAi.listAgents.mockResolvedValue([
-      { id: 'a1', name: 'Asesor', category: 'CHAT' },
-      { id: 'other-org-agent', name: 'Ajeno', category: 'CHAT' }
+      { id: 'a1', name: 'Asesor', category: 'CHAT', systemPrompt: 'Sos un asesor.' },
+      { id: 'other-org-agent', name: 'Ajeno', category: 'CHAT', systemPrompt: 'x' }
     ]);
 
     const res = await agent.get('/api/org/ai/agents');
     expect(res.status).toBe(200);
     expect(res.body.agents).toHaveLength(1);
-    expect(res.body.agents[0].id).toBe('a1');
+    expect(res.body.agents[0].name).toBe('Asesor');
+    expect(res.body.agents[0].systemPrompt).toBe('Sos un asesor.');
+
+    // Second load: already imported, no duplicate and no new call to the provider.
+    mockNiroAi.listAgents.mockClear();
+    const again = await agent.get('/api/org/ai/agents');
+    expect(again.body.agents).toHaveLength(1);
+    expect(mockNiroAi.listAgents).not.toHaveBeenCalled();
+  });
+
+  test('GET /agents sigue listando los agentes guardados aunque Niro IA no responda', async () => {
+    const { org, agent } = await setupOrg('AGENT');
+    await createLocalAgent(org.id, 'up-1');
+    await prisma.auditLog.create({ data: { organizationId: org.id, action: 'ai_agent.created', entityType: 'AiAgent', entityId: 'up-legacy' } });
+    mockNiroAi.listAgents.mockRejectedValue(new MockNiroAiError('caído', 502));
+    const res = await agent.get('/api/org/ai/agents');
+    expect(res.status).toBe(200);
+    expect(res.body.agents).toHaveLength(1);
   });
 
   test('POST /agents crea un agente y lo audita, solo para roles de gestión', async () => {
@@ -119,13 +142,17 @@ describe('Agentes IA — /api/org/ai', () => {
       .send({ name: 'Asesor Legal', systemPrompt: 'Sos un asesor legal.' });
 
     expect(res.status).toBe(201);
-    expect(res.body.agent.id).toBe('agent-1');
+    expect(res.body.agent.name).toBe('Asesor Legal');
     expect(mockNiroAi.createAgent).toHaveBeenCalledWith(
       expect.objectContaining({ name: 'Asesor Legal', systemPrompt: 'Sos un asesor legal.' })
     );
+    const stored = await prisma.aiAgent.findUnique({ where: { id: res.body.agent.id } });
+    expect(stored.upstreamId).toBe('agent-1');
+    expect(stored.organizationId).toBe(org.id);
 
     const logs = await prisma.auditLog.findMany({ where: { organizationId: org.id, action: 'ai_agent.created' } });
     expect(logs).toHaveLength(1);
+    expect(logs[0].entityId).toBe('agent-1');
   });
 
   test('POST /agents rechaza a un AGENT si el admin le quitó los agentes de IA', async () => {
@@ -140,11 +167,11 @@ describe('Agentes IA — /api/org/ai', () => {
 
   test('POST /agents/:id/chat conversa con un agente propio', async () => {
     const { org, agent, csrfToken } = await setupOrg('AGENT');
-    await prisma.auditLog.create({ data: { organizationId: org.id, action: 'ai_agent.created', entityType: 'AiAgent', entityId: 'agent-1' } });
+    const local = await createLocalAgent(org.id, 'agent-1');
     mockNiroAi.chatWithAgent.mockResolvedValue({ content: 'Respuesta del agente', cost: 0.002 });
 
     const res = await agent
-      .post('/api/org/ai/agents/agent-1/chat')
+      .post(`/api/org/ai/agents/${local.id}/chat`)
       .set('X-CSRF-Token', csrfToken)
       .send({ messages: [{ role: 'user', content: 'hola' }] });
 

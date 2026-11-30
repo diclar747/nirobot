@@ -138,6 +138,7 @@ model Organization {
   webhooks               ApiWebhook[]
   apiKeys                ApiKey[]
   aiUsageLogs            AiUsageLog[]
+  aiAgents               AiAgent[]
   whatsappStatuses       WhatsappStatus[]
   whatsappGroups         WhatsappGroup[]
   whatsappSyncJobs       WhatsappSyncJob[]
@@ -732,10 +733,38 @@ model AiUsageLog {
   organizationId String
   kind           String
   cost           Decimal?     @db.Decimal(14, 4)
+  // Agente IA propio que generó el gasto (solo en kind = agent_chat). Sin FK: el agente se borra
+  // de forma lógica y el historial de uso tiene que seguir apuntando a él.
+  agentId        String?
   createdAt      DateTime     @default(now())
   organization   Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
 
   @@index([organizationId, kind, createdAt])
+  @@index([organizationId, agentId, createdAt])
+}
+
+// Agentes IA propios de cada organización. La API pública de Niro IA solo permite listar, crear y
+// conversar (no editar ni borrar), así que la fuente de verdad es esta tabla: al editar las
+// instrucciones se crea un agente nuevo en Niro IA y se reemplaza upstreamId; al eliminar se marca
+// deletedAt y deja de listarse y de poder usarse.
+model AiAgent {
+  id                 String       @id @default(cuid())
+  organizationId     String
+  upstreamId         String       @unique
+  // IDs de Niro IA que este agente usó antes de una edición (para no volver a importarlos).
+  retiredUpstreamIds String[]     @default([])
+  name               String
+  description        String?
+  category           String       @default("CHAT")
+  systemPrompt       String
+  knowledge          String       @default("")
+  createdById        String?
+  deletedAt          DateTime?
+  createdAt          DateTime     @default(now())
+  updatedAt          DateTime     @updatedAt
+  organization       Organization @relation(fields: [organizationId], references: [id], onDelete: Cascade)
+
+  @@index([organizationId, deletedAt])
 }
 
 enum OrderStatus {

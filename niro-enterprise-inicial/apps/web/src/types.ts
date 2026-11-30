@@ -518,7 +518,12 @@ export interface AiAgent {
   name: string;
   category: AiAgentCategory;
   description?: string | null;
+  systemPrompt: string;
+  knowledge: string;
+  /** Largo total del prompt que se envía a Niro IA (instrucciones + información). */
+  promptChars: number;
   createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface AiStatus {
@@ -526,6 +531,7 @@ export interface AiStatus {
   aiEnabled: boolean;
   systemPrompt: string;
   defaultPersona: string;
+  limits?: { systemPrompt: number; knowledge: number };
 }
 
 export interface AiChatTurn {
@@ -537,13 +543,31 @@ export interface AiUsageByKind {
   kind: string;
   label: string;
   calls: number;
+  /** Guaraníes informados por Niro IA; null si ninguna llamada de este tipo informó costo. */
   cost: number | null;
+  callsWithoutCost: number;
+  avgCost: number | null;
+}
+
+export interface AiUsageByAgent {
+  agentId: string;
+  name: string;
+  deleted: boolean;
+  calls: number;
+  cost: number | null;
+  avgCost: number | null;
 }
 
 export interface AiUsageSummary {
   days: number;
+  currency: 'PYG';
   totalCalls: number;
+  totalCost: number;
+  callsWithoutCost: number;
   byKind: AiUsageByKind[];
+  byAgent: AiUsageByAgent[];
+  dailyLimit: number | null;
+  usedLast24h: number;
 }
 
 export type EventCategory = 'MEETING' | 'MEDICATION' | 'TASK' | 'OTHER';

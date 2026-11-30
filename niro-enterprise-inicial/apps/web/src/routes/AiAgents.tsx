@@ -1,16 +1,27 @@
-import { FormEvent, useEffect, useRef, useState } from 'react';
-import { apiGet, apiPost, ApiError } from '../lib/api';
+import { ChangeEvent, FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { apiDelete, apiGet, apiPatch, apiPost, ApiError } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
+import { useAlerts } from '../context/AlertContext';
 import { Modal } from '../components/Modal';
 import { EmptyState, LoadingRows, PageHeader, PageShell, Panel, Pill, StatCard, StatGrid } from '../components/PageKit';
-import type { AiAgent, AiAgentCategory, AiChatTurn, AiStatus, AiUsageSummary } from '../types';
+import type { AiAgent, AiAgentCategory, AiChatTurn, AiStatus, AiUsageByAgent, AiUsageSummary } from '../types';
 import { Ui } from '../components/Ui';
+import '../styles/ai-agents.css';
 
 const CATEGORY_LABEL: Record<AiAgentCategory, string> = {
   CHAT: 'Chat general',
   CODING: 'Programación',
   RESEARCH: 'Investigación'
 };
+
+// Mismos topes que el servidor (se usan si /status todavía no los devolvió).
+const DEFAULT_LIMITS = { systemPrompt: 20000, knowledge: 30000 };
+
+const nf = new Intl.NumberFormat('es-PY');
+function formatGs(value: number | null | undefined) {
+  if (value === null || value === undefined) return '—';
+  return `Gs. ${nf.format(Math.round(value))}`;
+}
 
 function AgentIcon() {
   return (
@@ -26,14 +37,20 @@ function AgentIcon() {
 
 export function AiAgents() {
   const { user } = useAuth();
+  const { confirm, notify } = useAlerts();
+  // Crear/editar/eliminar: mismos roles que exige el servidor. Probar: cualquiera con acceso a la pantalla.
   const canManage = user ? ['OWNER', 'ADMIN', 'SUPERVISOR'].includes(user.role) : false;
 
   const [status, setStatus] = useState<AiStatus | null>(null);
   const [agents, setAgents] = useState<AiAgent[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [showCreate, setShowCreate] = useState(false);
+  const [editing, setEditing] = useState<AiAgent | 'new' | null>(null);
   const [chatAgent, setChatAgent] = useState<AiAgent | null>(null);
+  const [usageDays, setUsageDays] = useState(30);
+  const [usage, setUsage] = useState<AiUsageSummary | null>(null);
+  const [usageLoading, setUsageLoading] = useState(true);
+  const [usageError, setUsageError] = useState(false);
 
   async function load() {
     setLoading(true);
@@ -52,9 +69,46 @@ export function AiAgents() {
     }
   }
 
+  const loadUsage = useCallback(async () => {
+    setUsageLoading(true);
+    try {
+      setUsage(await apiGet<AiUsageSummary>(`/api/org/ai/usage/summary?days=${usageDays}`));
+      setUsageError(false);
+    } catch {
+      setUsageError(true);
+    } finally {
+      setUsageLoading(false);
+    }
+  }, [usageDays]);
+
   useEffect(() => {
     load();
   }, []);
+
+  useEffect(() => {
+    loadUsage();
+  }, [loadUsage]);
+
+  async function removeAgent(agent: AiAgent) {
+    const accepted = await confirm({
+      title: 'Eliminar agente',
+      message: `¿Eliminar el agente “${agent.name}”? Deja de aparecer y ya no se puede usar. El historial de uso y costo se conserva.`,
+      confirmLabel: 'Eliminar agente',
+      tone: 'danger'
+    });
+    if (!accepted) return;
+    try {
+      await apiDelete(`/api/org/ai/agents/${agent.id}`);
+      setAgents((prev) => prev.filter((a) => a.id !== agent.id));
+      notify(`Se eliminó el agente “${agent.name}”.`, { tone: 'success' });
+      loadUsage();
+    } catch (err) {
+      notify(err instanceof ApiError ? err.message : 'No se pudo eliminar el agente', { tone: 'error' });
+    }
+  }
+
+  const usageByAgent = new Map<string, AiUsageByAgent>((usage?.byAgent || []).map((row) => [row.agentId, row]));
+  const limits = status?.limits || DEFAULT_LIMITS;
 
   return (
     <PageShell>
@@ -64,7 +118,7 @@ export function AiAgents() {
         subtitle="Agentes con su propio prompt, potenciados por la API de Niro IA. Se usan para tareas puntuales o para probar respuestas antes de llevarlas al bot de WhatsApp."
         actions={
           canManage && (
-            <button className="btn" onClick={() => setShowCreate(true)}>
+            <button className="btn" onClick={() => setEditing('new')}>
               + Nuevo agente
             </button>
           )
@@ -96,9 +150,14 @@ export function AiAgents() {
           icon={<AgentIcon />}
         />
         <StatCard label="Agentes propios" value={loading ? '—' : agents.length} hint="Creados en esta organización" tone="violet" icon={<AgentIcon />} />
+        <StatCard
+          label="Uso de IA (24 h)"
+          value={usage && usage.dailyLimit ? `${nf.format(usage.usedLast24h)} / ${nf.format(usage.dailyLimit)}` : '—'}
+          hint="Llamadas en las últimas 24 h / tope diario"
+          tone={usage && usage.dailyLimit && usage.usedLast24h >= usage.dailyLimit * 0.8 ? 'warning' : 'primary'}
+          icon={<Ui name="zap" size={18} />}
+        />
       </StatGrid>
-
-      <UsagePanel />
 
       <Panel flush title="Tus agentes">
         {loading ? (
@@ -107,10 +166,10 @@ export function AiAgents() {
           <EmptyState
             icon={<AgentIcon />}
             title="Todavía no creaste ningún agente"
-            text="Un agente tiene su propio prompt (personalidad + instrucciones) y podés conversar con él para probarlo."
+            text="Un agente tiene su propio prompt (personalidad + instrucciones) y la información que necesita (precios, horarios, productos). Podés conversar con él para probarlo."
             action={
               canManage && (
-                <button className="btn" onClick={() => setShowCreate(true)}>
+                <button className="btn" onClick={() => setEditing('new')}>
                   + Crear el primero
                 </button>
               )
@@ -118,166 +177,373 @@ export function AiAgents() {
           />
         ) : (
           <div className="page-card-grid" style={{ padding: 16 }}>
-            {agents.map((a) => (
-              <div className="page-card" key={a.id}>
-                <div className="row between" style={{ alignItems: 'flex-start' }}>
-                  <div style={{ minWidth: 0 }}>
-                    <h3 className="page-card-title">{a.name}</h3>
-                    <p className="page-card-text">{a.description || 'Sin descripción'}</p>
+            {agents.map((a) => {
+              const agentUsage = usageByAgent.get(a.id);
+              return (
+                <div className="page-card" key={a.id}>
+                  <div className="row between" style={{ alignItems: 'flex-start', gap: 8 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <h3 className="page-card-title">{a.name}</h3>
+                      <p className="page-card-text">{a.description || 'Sin descripción'}</p>
+                    </div>
+                    <Pill tone="primary">{CATEGORY_LABEL[a.category] || a.category}</Pill>
                   </div>
-                  <Pill tone="primary">{CATEGORY_LABEL[a.category] || a.category}</Pill>
+                  <div className="ai-agent-meta">
+                    <span title="Largo del prompt que se envía en cada mensaje (instrucciones + información)">
+                      <Ui name="note" size={13} /> {nf.format(a.promptChars)} caracteres
+                      {a.knowledge ? ' · con información' : ''}
+                    </span>
+                    <span title={`Uso en los últimos ${usageDays} días`}>
+                      <Ui name="chart" size={13} />{' '}
+                      {agentUsage
+                        ? `${nf.format(agentUsage.calls)} ${agentUsage.calls === 1 ? 'mensaje' : 'mensajes'} · ${formatGs(agentUsage.avgCost)} c/u`
+                        : `Sin uso en ${usageDays} días`}
+                    </span>
+                  </div>
+                  <div className="page-card-footer">
+                    {canManage && (
+                      <>
+                        <button className="btn secondary small" onClick={() => setEditing(a)}>
+                          <Ui name="edit" size={14} /> Editar
+                        </button>
+                        <button className="btn secondary small danger-text" onClick={() => removeAgent(a)}>
+                          <Ui name="trash" size={14} /> Eliminar
+                        </button>
+                      </>
+                    )}
+                    <button className="btn secondary small" style={{ marginLeft: 'auto' }} onClick={() => setChatAgent(a)}>
+                      <Ui name="chat" size={14} /> Probar
+                    </button>
+                  </div>
                 </div>
-                <div className="page-card-footer">
-                  <button className="btn secondary small" style={{ marginLeft: 'auto' }} onClick={() => setChatAgent(a)}>
-                    <Ui name="chat" size={14} /> Probar
-                  </button>
-                </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </Panel>
 
-      {showCreate && (
-        <CreateAgentModal
-          onClose={() => setShowCreate(false)}
-          onCreated={() => {
-            setShowCreate(false);
-            load();
+      <UsagePanel summary={usage} loading={usageLoading} failed={usageError} days={usageDays} onDaysChange={setUsageDays} />
+
+      {editing && (
+        <AgentFormModal
+          agent={editing === 'new' ? null : editing}
+          limits={limits}
+          avgCost={editing !== 'new' ? usageByAgent.get(editing.id)?.avgCost ?? null : null}
+          onClose={() => setEditing(null)}
+          onSaved={(saved, isNew) => {
+            setEditing(null);
+            setAgents((prev) => (isNew ? [...prev, saved] : prev.map((a) => (a.id === saved.id ? saved : a))));
+            notify(isNew ? `Se creó el agente “${saved.name}”.` : `Se guardaron los cambios de “${saved.name}”.`, { tone: 'success' });
           }}
         />
       )}
 
-      {chatAgent && <AgentChatModal agent={chatAgent} onClose={() => setChatAgent(null)} />}
+      {chatAgent && (
+        <AgentChatModal
+          agent={chatAgent}
+          onClose={() => {
+            setChatAgent(null);
+            loadUsage();
+          }}
+        />
+      )}
     </PageShell>
   );
 }
 
-function UsagePanel() {
-  const [summary, setSummary] = useState<AiUsageSummary | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [days, setDays] = useState(30);
-
-  useEffect(() => {
-    setLoading(true);
-    apiGet<AiUsageSummary>(`/api/org/ai/usage/summary?days=${days}`)
-      .then(setSummary)
-      .catch(() => setSummary(null))
-      .finally(() => setLoading(false));
-  }, [days]);
-
+function UsagePanel({
+  summary,
+  loading,
+  failed,
+  days,
+  onDaysChange
+}: {
+  summary: AiUsageSummary | null;
+  loading: boolean;
+  failed: boolean;
+  days: number;
+  onDaysChange: (days: number) => void;
+}) {
   return (
     <Panel
       flush
       title="Uso de IA"
       actions={
-        <select className="input" style={{ width: 'auto' }} value={days} onChange={(e) => setDays(Number(e.target.value))}>
+        <select className="input" style={{ width: 'auto' }} value={days} onChange={(e) => onDaysChange(Number(e.target.value))} aria-label="Período">
           <option value={7}>Últimos 7 días</option>
           <option value={30}>Últimos 30 días</option>
           <option value={90}>Últimos 90 días</option>
         </select>
       }
     >
-      {loading ? (
+      {loading && !summary ? (
         <LoadingRows rows={2} />
+      ) : failed && !summary ? (
+        <div className="alert error" style={{ margin: 16 }}>No se pudo cargar el uso de IA. Probá recargar la página.</div>
       ) : !summary || summary.totalCalls === 0 ? (
-        <EmptyState icon={<AgentIcon />} title="Todavía no hay uso registrado" text="Cada llamada a la IA (bot, agentes, transcripción, OCR) va a aparecer acá." />
+        <EmptyState icon={<AgentIcon />} title="Todavía no hay uso registrado" text="Cada llamada a la IA (bot, agentes, transcripción, OCR, imágenes) va a aparecer acá." />
       ) : (
         <div style={{ padding: 16 }}>
-          <p className="page-muted" style={{ fontSize: 12, marginTop: 0, marginBottom: 12 }}>
-            {summary.totalCalls} llamadas en los últimos {summary.days} días. El costo se muestra tal cual lo devuelve la
-            API de Niro IA, desglosado por tipo — no se suma entre tipos porque la unidad no es necesariamente la misma
-            en cada uno. Para el detalle en tu moneda, consultá <code>/wallet</code> en la plataforma de Niro IA.
-          </p>
+          <div className="ai-usage-totals">
+            <div>
+              <span>Llamadas</span>
+              <strong>{nf.format(summary.totalCalls)}</strong>
+            </div>
+            <div>
+              <span>Costo informado</span>
+              <strong>{formatGs(summary.totalCost)}</strong>
+            </div>
+            <div>
+              <span>Período</span>
+              <strong>{summary.days} días</strong>
+            </div>
+          </div>
+
           <div className="page-table-wrap">
             <table>
               <thead>
                 <tr>
                   <th>Tipo</th>
                   <th className="num">Llamadas</th>
-                  <th className="num">Costo (Niro IA)</th>
+                  <th className="num">Costo total</th>
+                  <th className="num">Promedio por llamada</th>
                 </tr>
               </thead>
               <tbody>
                 {summary.byKind.map((k) => (
                   <tr key={k.kind}>
                     <td>{k.label}</td>
-                    <td className="num">{k.calls}</td>
-                    <td className="num">{k.cost === null ? '—' : k.cost.toLocaleString('es-PY', { maximumFractionDigits: 4 })}</td>
+                    <td className="num">{nf.format(k.calls)}</td>
+                    <td className="num">
+                      {k.cost === null ? <span className="page-muted">No informado</span> : formatGs(k.cost)}
+                      {k.cost !== null && k.callsWithoutCost > 0 && (
+                        <div className="page-muted" style={{ fontSize: 11 }}>+{nf.format(k.callsWithoutCost)} sin costo informado</div>
+                      )}
+                    </td>
+                    <td className="num">{formatGs(k.avgCost)}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
           </div>
+
+          {summary.byAgent.length > 0 && (
+            <>
+              <h3 className="ai-usage-subtitle">Por agente</h3>
+              <div className="page-table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>Agente</th>
+                      <th className="num">Mensajes</th>
+                      <th className="num">Costo total</th>
+                      <th className="num">Promedio por mensaje</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {summary.byAgent.map((a) => (
+                      <tr key={a.agentId}>
+                        <td>
+                          {a.name} {a.deleted && <Pill tone="neutral">Eliminado</Pill>}
+                        </td>
+                        <td className="num">{nf.format(a.calls)}</td>
+                        <td className="num">{formatGs(a.cost)}</td>
+                        <td className="num">{formatGs(a.avgCost)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </>
+          )}
+
+          <p className="page-muted" style={{ fontSize: 12, marginTop: 12, marginBottom: 0 }}>
+            El costo es el que descuenta Niro IA de la wallet en cada llamada (en guaraníes).
+            {summary.callsWithoutCost > 0 &&
+              ` ${nf.format(summary.callsWithoutCost)} llamadas (por ejemplo, las respuestas del bot) no informan su costo en la API, así que no están sumadas: el detalle exacto está en la wallet de Niro IA.`}{' '}
+            El uso de chat con agentes por agente se registra desde esta versión; los mensajes anteriores figuran solo en el total por tipo.
+          </p>
         </div>
       )}
     </Panel>
   );
 }
 
-function CreateAgentModal({ onClose, onCreated }: { onClose: () => void; onCreated: () => void }) {
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [category, setCategory] = useState<AiAgentCategory>('CHAT');
-  const [systemPrompt, setSystemPrompt] = useState('');
+const KNOWLEDGE_FILE_TYPES = '.txt,.md,.csv,.json,text/plain,text/markdown,text/csv';
+
+function AgentFormModal({
+  agent,
+  limits,
+  avgCost,
+  onClose,
+  onSaved
+}: {
+  agent: AiAgent | null;
+  limits: { systemPrompt: number; knowledge: number };
+  avgCost: number | null;
+  onClose: () => void;
+  onSaved: (agent: AiAgent, isNew: boolean) => void;
+}) {
+  const isNew = !agent;
+  const [name, setName] = useState(agent?.name || '');
+  const [description, setDescription] = useState(agent?.description || '');
+  const [category, setCategory] = useState<AiAgentCategory>(agent?.category || 'CHAT');
+  const [systemPrompt, setSystemPrompt] = useState(agent?.systemPrompt || '');
+  const [knowledge, setKnowledge] = useState(agent?.knowledge || '');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  const { confirm } = useAlerts();
+
+  const dirty =
+    name !== (agent?.name || '') ||
+    description !== (agent?.description || '') ||
+    category !== (agent?.category || 'CHAT') ||
+    systemPrompt !== (agent?.systemPrompt || '') ||
+    knowledge !== (agent?.knowledge || '');
+
+  // Un clic fuera de la ventana la cierra: con prompts largos, no perder lo escrito sin avisar.
+  async function requestClose() {
+    if (submitting) return;
+    if (dirty && !(await confirm({ title: 'Descartar cambios', message: 'Hay cambios sin guardar en este agente. ¿Cerrar igual?', confirmLabel: 'Descartar', tone: 'danger' }))) return;
+    onClose();
+  }
+
+  const totalChars = systemPrompt.trim().length + (knowledge.trim() ? knowledge.trim().length + 100 : 0);
+  const promptChanged =
+    !isNew && (systemPrompt.trim() !== agent.systemPrompt.trim() || knowledge.trim() !== agent.knowledge.trim() || category !== agent.category);
+
+  async function loadFile(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      setError('El archivo es demasiado grande. Usá un .txt de hasta 2 MB.');
+      return;
+    }
+    const text = (await file.text()).replace(/\r\n/g, '\n').trim();
+    if (!text) {
+      setError('El archivo está vacío o no es de texto.');
+      return;
+    }
+    const merged = knowledge.trim() ? `${knowledge.trim()}\n\n${text}` : text;
+    if (merged.length > limits.knowledge) {
+      setError(`Con ese archivo la información pasaría de ${nf.format(limits.knowledge)} caracteres (${nf.format(merged.length)}). Resumilo o quitá lo que no haga falta.`);
+      return;
+    }
+    setError(null);
+    setKnowledge(merged);
+  }
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
     setError(null);
     setSubmitting(true);
     try {
-      await apiPost('/api/org/ai/agents', { name, description: description || undefined, category, systemPrompt });
-      onCreated();
+      const payload = { name, description: description.trim() || (isNew ? undefined : null), category, systemPrompt, knowledge };
+      const res = isNew
+        ? await apiPost<{ agent: AiAgent }>('/api/org/ai/agents', payload)
+        : await apiPatch<{ agent: AiAgent }>(`/api/org/ai/agents/${agent.id}`, payload);
+      onSaved(res.agent, isNew);
     } catch (err) {
-      setError(err instanceof ApiError ? err.message : 'No se pudo crear el agente');
+      setError(err instanceof ApiError ? err.message : isNew ? 'No se pudo crear el agente' : 'No se pudieron guardar los cambios');
     } finally {
       setSubmitting(false);
     }
   }
 
+  const promptOver = systemPrompt.length > limits.systemPrompt;
+  const knowledgeOver = knowledge.length > limits.knowledge;
+
   return (
-    <Modal title="Nuevo agente IA" onClose={onClose}>
+    <Modal title={isNew ? 'Nuevo agente IA' : `Editar: ${agent.name}`} onClose={requestClose} className="ai-agent-modal">
       {error && <div className="alert error">{error}</div>}
       <form onSubmit={handleSubmit}>
-        <div className="field">
-          <label htmlFor="agent-name">Nombre</label>
-          <input id="agent-name" className="input" required value={name} onChange={(e) => setName(e.target.value)} placeholder="Asesor Legal" />
+        <div className="ai-agent-form-row">
+          <div className="field">
+            <label htmlFor="agent-name">Nombre</label>
+            <input id="agent-name" className="input" required minLength={2} maxLength={120} value={name} onChange={(e) => setName(e.target.value)} placeholder="Asesor Legal" />
+          </div>
+          <div className="field">
+            <label htmlFor="agent-category">Categoría</label>
+            <select id="agent-category" className="input" value={category} onChange={(e) => setCategory(e.target.value as AiAgentCategory)}>
+              <option value="CHAT">Chat general</option>
+              <option value="CODING">Programación</option>
+              <option value="RESEARCH">Investigación</option>
+            </select>
+          </div>
         </div>
         <div className="field">
           <label htmlFor="agent-desc">Descripción (opcional)</label>
           <input
             id="agent-desc"
             className="input"
+            maxLength={500}
             value={description}
             onChange={(e) => setDescription(e.target.value)}
             placeholder="Responde consultas legales básicas"
           />
         </div>
         <div className="field">
-          <label htmlFor="agent-category">Categoría</label>
-          <select id="agent-category" className="input" value={category} onChange={(e) => setCategory(e.target.value as AiAgentCategory)}>
-            <option value="CHAT">Chat general</option>
-            <option value="CODING">Programación</option>
-            <option value="RESEARCH">Investigación</option>
-          </select>
-        </div>
-        <div className="field">
-          <label htmlFor="agent-prompt">Instrucciones (system prompt)</label>
+          <div className="ai-agent-label-row">
+            <label htmlFor="agent-prompt">Instrucciones (system prompt)</label>
+            <span className={`ai-agent-counter ${promptOver ? 'over' : ''}`}>
+              {nf.format(systemPrompt.length)} / {nf.format(limits.systemPrompt)}
+            </span>
+          </div>
           <textarea
             id="agent-prompt"
-            className="input"
-            rows={5}
+            className="input ai-agent-textarea"
+            rows={10}
             required
             value={systemPrompt}
             onChange={(e) => setSystemPrompt(e.target.value)}
-            placeholder="Sos un asesor legal experto en derecho paraguayo. Respondé de forma clara y citá la normativa relevante."
+            placeholder={'Sos un asesor legal experto en derecho paraguayo.\n\nPERSONALIDAD\n- Respondé de forma clara y cercana.\n\nREGLAS\n- Citá la normativa relevante.\n- Si no sabés algo, decilo.'}
           />
+          <p className="ai-agent-hint">Quién es el agente, cómo habla, qué pasos sigue y qué no debe hacer.</p>
         </div>
-        <button className="btn" type="submit" disabled={submitting} style={{ width: '100%', justifyContent: 'center' }}>
-          {submitting ? 'Creando…' : 'Crear agente'}
-        </button>
+        <div className="field">
+          <div className="ai-agent-label-row">
+            <label htmlFor="agent-knowledge">Información para el agente (opcional)</label>
+            <span className={`ai-agent-counter ${knowledgeOver ? 'over' : ''}`}>
+              {nf.format(knowledge.length)} / {nf.format(limits.knowledge)}
+            </span>
+          </div>
+          <textarea
+            id="agent-knowledge"
+            className="input ai-agent-textarea"
+            rows={8}
+            value={knowledge}
+            onChange={(e) => setKnowledge(e.target.value)}
+            placeholder={'Productos y precios, horarios, direcciones, formas de pago, envíos, preguntas frecuentes…\n\nEj.: Magnesio + Inositol x 60 cápsulas — 150.000 Gs. Envío gratis en Asunción.'}
+          />
+          <div className="ai-agent-label-row">
+            <p className="ai-agent-hint">El agente usa esta información para responder y no debería inventar lo que no esté acá.</p>
+            <button type="button" className="btn secondary small" onClick={() => fileRef.current?.click()}>
+              <Ui name="paperclip" size={14} /> Cargar desde .txt
+            </button>
+            <input ref={fileRef} type="file" accept={KNOWLEDGE_FILE_TYPES} hidden onChange={loadFile} />
+          </div>
+        </div>
+
+        <div className={`ai-agent-cost-note ${totalChars > 15000 ? 'warn' : ''}`}>
+          <Ui name="info" size={14} />
+          <span>
+            Prompt total: <strong>{nf.format(totalChars)} caracteres</strong>. Se envía completo en cada mensaje, así que cuanto más largo, más
+            cuesta cada respuesta.
+            {avgCost !== null && <> Este agente viene costando en promedio <strong>{formatGs(avgCost)}</strong> por mensaje.</>}
+            {promptChanged && ' Al guardar, las pruebas nuevas usan las instrucciones actualizadas.'}
+          </span>
+        </div>
+
+        <div className="ai-agent-actions">
+          <button type="button" className="btn secondary" onClick={requestClose} disabled={submitting}>
+            Cancelar
+          </button>
+          <button className="btn" type="submit" disabled={submitting || promptOver || knowledgeOver}>
+            {submitting ? (isNew ? 'Creando…' : 'Guardando…') : isNew ? 'Crear agente' : 'Guardar cambios'}
+          </button>
+        </div>
       </form>
     </Modal>
   );

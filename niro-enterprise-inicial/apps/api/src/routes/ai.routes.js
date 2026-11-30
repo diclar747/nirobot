@@ -9,30 +9,39 @@ const { HttpError } = require('../lib/errors');
 const { upload } = require('../middleware/upload');
 const niroAi = require('../lib/niroAi');
 const aiBot = require('../lib/aiBot');
-const { KINDS, recordAiUsage, getUsageSummary } = require('../lib/aiUsage');
-const { createAgentSchema, agentChatSchema, testChatSchema } = require('../validation/ai.validation');
+const aiAgents = require('../lib/aiAgents');
+const { KINDS, recordAiUsage, countLast24h, getUsageSummary } = require('../lib/aiUsage');
+const {
+  SYSTEM_PROMPT_MAX,
+  KNOWLEDGE_MAX,
+  createAgentSchema,
+  updateAgentSchema,
+  agentChatSchema,
+  testChatSchema
+} = require('../validation/ai.validation');
 
 const router = express.Router();
 
 router.use(requireAuth, requireOrgContext);
 
-// All organizations share one Niro IA platform key, so the provider's agent list is global.
-// Ownership is tracked through the audit trail written when an agent is created; an
-// organization may only see and talk to agents it created itself.
-async function ownedAgentIds(organizationId) {
-  const rows = await prisma.auditLog.findMany({
-    where: { organizationId, action: 'ai_agent.created', entityId: { not: null } },
-    select: { entityId: true }
-  });
-  return new Set(rows.map((row) => row.entityId));
+// Crear, editar y eliminar agentes: solo roles de gestión con el permiso de agentes de IA.
+// Probarlos (chatear) alcanza con tener acceso a la pantalla.
+const canManageAgents = [requireRole('OWNER', 'ADMIN', 'SUPERVISOR'), requirePermission('aiAgents')];
+
+// Los errores de validación de zod llegan al frontend como "Datos inválidos"; acá se devuelve el
+// primer motivo concreto (ej. "Las instrucciones no pueden superar 20.000 caracteres").
+function parseOrThrow(schema, body) {
+  const result = schema.safeParse(body);
+  if (result.success) return result.data;
+  const issue = result.error.issues[0];
+  throw new HttpError(400, (issue && issue.message) || 'Datos inválidos');
 }
 
 // Every AI call spends money from the shared key. Cap the daily volume per organization.
 const AI_DAILY_LIMIT = Math.max(1, Number(process.env.AI_DAILY_LIMIT_PER_ORG || 500));
 async function enforceAiQuota(req, _res, next) {
   try {
-    const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
-    const used = await prisma.aiUsageLog.count({ where: { organizationId: req.auth.organizationId, createdAt: { gte: since } } });
+    const used = await countLast24h(req.auth.organizationId);
     if (used >= AI_DAILY_LIMIT) return next(new HttpError(429, 'Se alcanzó el límite diario de uso de IA de tu organización'));
     next();
   } catch (err) {
@@ -40,12 +49,12 @@ async function enforceAiQuota(req, _res, next) {
   }
 }
 
-// Resumen de uso de la API de Niro IA (cantidad de llamadas y costo, por tipo). El costo se
-// muestra desglosado por tipo porque la unidad no es necesariamente comparable entre categorías.
+// Resumen de uso de la API de Niro IA: llamadas y costo (en guaraníes, lo que devuelve Niro IA)
+// por tipo y por agente propio, más cuánto se usó del tope diario.
 router.get('/usage/summary', async (req, res, next) => {
   try {
     const days = Math.min(365, Math.max(1, Number(req.query.days) || 30));
-    const summary = await getUsageSummary(req.auth.organizationId, days);
+    const summary = await getUsageSummary(req.auth.organizationId, days, { dailyLimit: AI_DAILY_LIMIT });
     res.json(summary);
   } catch (err) {
     next(err);
@@ -61,7 +70,8 @@ router.get('/status', async (req, res, next) => {
       configured: niroAi.isConfigured(),
       aiEnabled: !!(settings && settings.aiEnabled),
       systemPrompt: (settings && settings.systemPrompt) || '',
-      defaultPersona: aiBot.DEFAULT_PERSONA
+      defaultPersona: aiBot.DEFAULT_PERSONA,
+      limits: { systemPrompt: SYSTEM_PROMPT_MAX, knowledge: KNOWLEDGE_MAX }
     });
   } catch (err) {
     next(err);
@@ -91,26 +101,113 @@ router.post('/chat/test', enforceAiQuota, requirePermission('aiAgents'), require
 
 router.get('/agents', async (req, res, next) => {
   try {
-    const [agents, owned] = await Promise.all([niroAi.listAgents(), ownedAgentIds(req.auth.organizationId)]);
-    res.json({ agents: agents.filter((agent) => owned.has(String(agent.id))) });
+    const agents = await aiAgents.listAgents(req.auth.organizationId);
+    res.json({ agents: agents.map(aiAgents.serializeAgent) });
   } catch (err) {
     next(err);
   }
 });
 
-router.post('/agents', requirePermission('aiAgents'), requireCsrf, async (req, res, next) => {
+router.post('/agents', ...canManageAgents, requireCsrf, async (req, res, next) => {
   try {
-    const data = createAgentSchema.parse(req.body);
-    const agent = await niroAi.createAgent(data);
+    const data = parseOrThrow(createAgentSchema, req.body);
+    const category = data.category || 'CHAT';
+    const knowledge = data.knowledge || '';
+    const remote = await niroAi.createAgent({
+      name: data.name,
+      description: data.description || undefined,
+      category,
+      systemPrompt: aiAgents.composeAgentPrompt(data.systemPrompt, knowledge)
+    });
+    const upstreamId = remote && remote.id ? String(remote.id) : null;
+    if (!upstreamId) throw new HttpError(502, 'Niro IA no devolvió el ID del agente creado');
+    const agent = await prisma.aiAgent.create({
+      data: {
+        organizationId: req.auth.organizationId,
+        upstreamId,
+        name: data.name,
+        description: data.description || null,
+        category,
+        systemPrompt: data.systemPrompt,
+        knowledge,
+        createdById: req.auth.userId
+      }
+    });
     await audit(prisma, {
       organizationId: req.auth.organizationId,
       actorUserId: req.auth.userId,
       action: 'ai_agent.created',
       entityType: 'AiAgent',
-      entityId: (agent && agent.id) || null,
-      metadata: { name: data.name, category: data.category || 'CHAT' }
+      entityId: upstreamId,
+      metadata: { agentId: agent.id, name: data.name, category }
     });
-    res.status(201).json({ agent });
+    res.status(201).json({ agent: aiAgents.serializeAgent(agent) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.patch('/agents/:id', ...canManageAgents, requireCsrf, async (req, res, next) => {
+  try {
+    const data = parseOrThrow(updateAgentSchema, req.body);
+    const current = await aiAgents.findAgent(req.auth.organizationId, req.params.id);
+    if (!current) throw new HttpError(404, 'Agente no encontrado');
+
+    const nextValues = {
+      name: data.name ?? current.name,
+      description: data.description === undefined ? current.description : data.description || null,
+      category: data.category ?? current.category,
+      systemPrompt: data.systemPrompt ?? current.systemPrompt,
+      knowledge: data.knowledge ?? current.knowledge
+    };
+    const promptChanged =
+      aiAgents.composeAgentPrompt(nextValues.systemPrompt, nextValues.knowledge) !==
+        aiAgents.composeAgentPrompt(current.systemPrompt, current.knowledge) || nextValues.category !== current.category;
+
+    const update = { ...nextValues };
+    if (promptChanged) {
+      // Niro IA no permite editar un agente: se crea uno nuevo con el prompt actualizado.
+      const remote = await niroAi.createAgent({
+        name: nextValues.name,
+        description: nextValues.description || undefined,
+        category: nextValues.category,
+        systemPrompt: aiAgents.composeAgentPrompt(nextValues.systemPrompt, nextValues.knowledge)
+      });
+      if (!remote || !remote.id) throw new HttpError(502, 'Niro IA no devolvió el ID del agente actualizado');
+      update.upstreamId = String(remote.id);
+      update.retiredUpstreamIds = { push: current.upstreamId };
+    }
+
+    const agent = await prisma.aiAgent.update({ where: { id: current.id }, data: update });
+    const changed = Object.keys(nextValues).filter((key) => nextValues[key] !== current[key]);
+    await audit(prisma, {
+      organizationId: req.auth.organizationId,
+      actorUserId: req.auth.userId,
+      action: 'ai_agent.updated',
+      entityType: 'AiAgent',
+      entityId: agent.id,
+      metadata: { name: agent.name, changed, upstreamId: agent.upstreamId }
+    });
+    res.json({ agent: aiAgents.serializeAgent(agent) });
+  } catch (err) {
+    next(err);
+  }
+});
+
+router.delete('/agents/:id', ...canManageAgents, requireCsrf, async (req, res, next) => {
+  try {
+    const current = await aiAgents.findAgent(req.auth.organizationId, req.params.id);
+    if (!current) throw new HttpError(404, 'Agente no encontrado');
+    await prisma.aiAgent.update({ where: { id: current.id }, data: { deletedAt: new Date() } });
+    await audit(prisma, {
+      organizationId: req.auth.organizationId,
+      actorUserId: req.auth.userId,
+      action: 'ai_agent.deleted',
+      entityType: 'AiAgent',
+      entityId: current.id,
+      metadata: { name: current.name, upstreamId: current.upstreamId }
+    });
+    res.json({ ok: true });
   } catch (err) {
     next(err);
   }
@@ -119,11 +216,12 @@ router.post('/agents', requirePermission('aiAgents'), requireCsrf, async (req, r
 router.post('/agents/:id/chat', requireCsrf, enforceAiQuota, async (req, res, next) => {
   try {
     const data = agentChatSchema.parse(req.body);
-    if (!(await ownedAgentIds(req.auth.organizationId)).has(req.params.id)) throw new HttpError(404, 'Agente no encontrado');
-    const { content, cost, conversationId } = await niroAi.chatWithAgent(req.params.id, data.messages, {
+    const agent = await aiAgents.findAgent(req.auth.organizationId, req.params.id);
+    if (!agent) throw new HttpError(404, 'Agente no encontrado');
+    const { content, cost, conversationId } = await niroAi.chatWithAgent(agent.upstreamId, data.messages, {
       conversationId: data.conversationId
     });
-    await recordAiUsage(req.auth.organizationId, KINDS.AGENT_CHAT, cost);
+    await recordAiUsage(req.auth.organizationId, KINDS.AGENT_CHAT, cost, { agentId: agent.id });
     res.json({ reply: content, cost, conversationId });
   } catch (err) {
     next(err);
