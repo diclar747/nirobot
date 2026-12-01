@@ -532,6 +532,8 @@ export interface AiStatus {
   systemPrompt: string;
   defaultPersona: string;
   limits?: { systemPrompt: number; knowledge: number };
+  /** Estado real del bot de WhatsApp según el flujo (/bot). */
+  bot?: { published: boolean; activeLines: number; aiNodes: number; generalAiNodes: number; agentIds: string[] };
 }
 
 export interface AiChatTurn {

@@ -100,14 +100,18 @@ router.post('/test', requireCsrf, async (req, res, next) => {
     }
 
     let aiReply = null;
+    let aiAgentName = null;
     if (result.useAi) {
       if (!niroAi.isConfigured()) {
         aiReply = 'La IA está configurada en el flujo, pero falta la API key de Niro IA en el servidor.';
       } else {
-        const systemPrompt = [aiBot.buildSystemPrompt(settings, settings.organization?.name || null), result.aiPrompt].filter(Boolean).join(' ');
+        // Mismas instrucciones que en una conversación real: las del agente IA elegido en el bloque, si hay uno.
+        const ai = await aiBot.settingsForAiNode(req.auth.organizationId, settings, result);
+        aiAgentName = ai.agentName;
+        const systemPrompt = aiBot.buildSystemPrompt(ai.settings, settings.organization?.name || null);
         const response = await niroAi.chatCompletion([{ role: 'system', content: systemPrompt }, { role: 'user', content: data.message }]);
         aiReply = response.content || null;
-        await recordAiUsage(req.auth.organizationId, KINDS.CHAT_TEST, response.cost);
+        await recordAiUsage(req.auth.organizationId, KINDS.CHAT_TEST, response.cost, { agentId: ai.agentId });
       }
     }
 
@@ -138,6 +142,7 @@ router.post('/test', requireCsrf, async (req, res, next) => {
       tags: Array.isArray(actions.tags) ? actions.tags : [],
       trace: (result.visited || []).map((id) => ({ id, title: titles.get(id)?.title || id, type: titles.get(id)?.type || 'node' })),
       usedAi: Boolean(result.useAi),
+      aiAgentName,
       aiConfigured: niroAi.isConfigured(),
       silent: false,
       state: nextState

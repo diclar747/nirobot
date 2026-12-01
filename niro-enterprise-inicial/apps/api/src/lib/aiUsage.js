@@ -55,7 +55,8 @@ async function getUsageSummary(organizationId, days, options = {}) {
     prisma.aiUsageLog.groupBy({ by: ['kind'], where: { ...where, cost: null }, _count: true }),
     prisma.aiUsageLog.groupBy({
       by: ['agentId'],
-      where: { ...where, kind: KINDS.AGENT_CHAT, agentId: { not: null } },
+      // Todo lo que respondió un agente: pruebas desde Agentes IA y respuestas del bot de WhatsApp con ese agente.
+      where: { ...where, agentId: { not: null } },
       _count: true,
       _sum: { cost: true }
     }),

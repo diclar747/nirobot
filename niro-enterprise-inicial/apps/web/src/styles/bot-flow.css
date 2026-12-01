@@ -107,6 +107,7 @@
 .bot-field{display:grid;gap:5px;margin-bottom:12px}
 .bot-field label{color:#93add4;font-size:9px;font-weight:800}
 .bot-field small{color:#708ab3;font-size:9px}
+.bot-field small.bot-field-warning{color:#b45309;font-weight:600}
 .bot-properties-panel .input{min-width:0;border-color:var(--border-color);background:var(--bg-surface-2);color:var(--text-main);font-size:10.5px}
 .bot-properties-panel textarea.input{resize:vertical}
 .bot-check-row,.bot-setting-toggle{display:flex;align-items:flex-start;gap:8px;color:var(--text-muted);cursor:pointer;font-size:10px;line-height:1.4}

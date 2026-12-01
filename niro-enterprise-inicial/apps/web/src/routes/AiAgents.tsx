@@ -1,4 +1,5 @@
-import { ChangeEvent, FormEvent, useCallback, useEffect, useRef, useState } from 'react';
+import { ChangeEvent, FormEvent, ReactNode, useCallback, useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { apiDelete, apiGet, apiPatch, apiPost, ApiError } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { useAlerts } from '../context/AlertContext';
@@ -18,6 +19,21 @@ const CATEGORY_LABEL: Record<AiAgentCategory, string> = {
 const DEFAULT_LIMITS = { systemPrompt: 20000, knowledge: 30000 };
 
 const nf = new Intl.NumberFormat('es-PY');
+
+// El bot de WhatsApp se maneja desde el flujo (/bot): publicado, encendido en algún número de negocio y con un
+// bloque IA. Acá se muestra ese estado real y qué agente responde.
+function botCard(status: AiStatus | null, agents: AiAgent[]): { value: string; hint: ReactNode; tone: 'success' | 'neutral' | 'warning' } {
+  const bot = status?.bot;
+  if (!bot) return { value: '—', hint: 'Se configura en Bot', tone: 'neutral' };
+  const open = <Link to="/bot">Abrir Bot</Link>;
+  if (!bot.published) return { value: 'Apagado', hint: <>El flujo no está publicado · {open}</>, tone: 'neutral' };
+  if (bot.activeLines === 0) return { value: 'Apagado', hint: <>No está encendido en ningún número · {open}</>, tone: 'neutral' };
+  if (bot.aiNodes === 0) return { value: 'Sin IA', hint: <>Encendido, pero el flujo no tiene bloque IA · {open}</>, tone: 'warning' };
+  const names = bot.agentIds.map((id) => agents.find((a) => a.id === id)?.name).filter(Boolean) as string[];
+  const lines = `${bot.activeLines} ${bot.activeLines === 1 ? 'número' : 'números'}`;
+  if (names.length) return { value: 'Activado', hint: <>Responde como {names.join(', ')} · {lines}</>, tone: 'success' };
+  return { value: 'Activado', hint: <>Con la IA general, sin agente · elegilo en {open}</>, tone: 'warning' };
+}
 function formatGs(value: number | null | undefined) {
   if (value === null || value === undefined) return '—';
   return `Gs. ${nf.format(Math.round(value))}`;
@@ -90,9 +106,10 @@ export function AiAgents() {
   }, [loadUsage]);
 
   async function removeAgent(agent: AiAgent) {
+    const inBot = status?.bot?.agentIds.includes(agent.id);
     const accepted = await confirm({
       title: 'Eliminar agente',
-      message: `¿Eliminar el agente “${agent.name}”? Deja de aparecer y ya no se puede usar. El historial de uso y costo se conserva.`,
+      message: `¿Eliminar el agente “${agent.name}”? Deja de aparecer y ya no se puede usar. El historial de uso y costo se conserva.${inBot ? ' Ojo: el bot de WhatsApp lo está usando; después de eliminarlo va a responder con la IA general hasta que elijas otro agente en Bot.' : ''}`,
       confirmLabel: 'Eliminar agente',
       tone: 'danger'
     });
@@ -109,6 +126,7 @@ export function AiAgents() {
 
   const usageByAgent = new Map<string, AiUsageByAgent>((usage?.byAgent || []).map((row) => [row.agentId, row]));
   const limits = status?.limits || DEFAULT_LIMITS;
+  const bot = botCard(status, agents);
 
   return (
     <PageShell>
@@ -142,13 +160,7 @@ export function AiAgents() {
           tone={status?.configured ? 'success' : 'danger'}
           icon={<AgentIcon />}
         />
-        <StatCard
-          label="Bot de WhatsApp"
-          value={status ? (status.aiEnabled ? 'Activado' : 'Apagado') : '—'}
-          hint="Se activa desde Configuración"
-          tone={status?.aiEnabled ? 'success' : 'neutral'}
-          icon={<AgentIcon />}
-        />
+        <StatCard label="Bot de WhatsApp" value={bot.value} hint={bot.hint} tone={bot.tone} icon={<AgentIcon />} />
         <StatCard label="Agentes propios" value={loading ? '—' : agents.length} hint="Creados en esta organización" tone="violet" icon={<AgentIcon />} />
         <StatCard
           label="Uso de IA (24 h)"
@@ -186,7 +198,10 @@ export function AiAgents() {
                       <h3 className="page-card-title">{a.name}</h3>
                       <p className="page-card-text">{a.description || 'Sin descripción'}</p>
                     </div>
-                    <Pill tone="primary">{CATEGORY_LABEL[a.category] || a.category}</Pill>
+                    <div className="ai-agent-pills">
+                      {status?.bot?.agentIds.includes(a.id) && <Pill tone="success">En el bot</Pill>}
+                      <Pill tone="primary">{CATEGORY_LABEL[a.category] || a.category}</Pill>
+                    </div>
                   </div>
                   <div className="ai-agent-meta">
                     <span title="Largo del prompt que se envía en cada mensaje (instrucciones + información)">

@@ -79,15 +79,35 @@ async function buildMessages(conversationId, settings, organizationName) {
 }
 
 /**
+ * Instrucciones con las que responde un bloque IA del flujo. Si el bloque tiene un agente IA elegido (pantalla
+ * Agentes IA), la IA habla como ese agente: sus instrucciones y su información de referencia reemplazan a la
+ * persona general. Las instrucciones propias del bloque se suman al final. Si el agente ya no existe (se eliminó),
+ * se responde con el asistente general para que el bot no quede mudo.
+ * @returns {Promise<{settings: object, agentId: string|null, agentName: string|null, missingAgent: boolean}>}
+ */
+async function settingsForAiNode(organizationId, settings, { aiPrompt = '', aiAgentId = null } = {}) {
+  const extra = String(aiPrompt || '').trim();
+  let agent = null;
+  if (aiAgentId) agent = await require('./aiAgents').findAgent(organizationId, String(aiAgentId)).catch(() => null);
+  if (agent) {
+    const base = require('./aiAgents').composeAgentPrompt(agent.systemPrompt, agent.knowledge);
+    const systemPrompt = extra ? `${base}\n\n## Indicaciones de este paso del flujo\n${extra}` : base;
+    return { settings: { ...settings, systemPrompt }, agentId: agent.id, agentName: agent.name, missingAgent: false };
+  }
+  const systemPrompt = extra ? `${(settings && settings.systemPrompt) || ''} ${extra}`.trim() : (settings && settings.systemPrompt) || '';
+  return { settings: { ...settings, systemPrompt }, agentId: null, agentName: null, missingAgent: Boolean(aiAgentId) };
+}
+
+/**
  * Genera la respuesta de la IA para una conversación. Devuelve null si la IA no corresponde,
  * si no hay nada que decir o si Niro IA falló (el error queda logueado, nunca corta el chat).
  */
-async function generateReply(conversationId, settings, organizationName) {
+async function generateReply(conversationId, settings, organizationName, { agentId = null } = {}) {
   try {
     const messages = await buildMessages(conversationId, settings, organizationName);
     if (messages.length < 2) return null;
     const { content, cost } = await niroAi.chatCompletion(messages);
-    if (settings && settings.organizationId) await recordAiUsage(settings.organizationId, KINDS.CHAT, cost);
+    if (settings && settings.organizationId) await recordAiUsage(settings.organizationId, KINDS.CHAT, cost, { agentId });
     if (!content) return null;
     return { content: content.slice(0, MAX_REPLY_CHARS), cost };
   } catch (err) {
@@ -96,4 +116,4 @@ async function generateReply(conversationId, settings, organizationName) {
   }
 }
 
-module.exports = { aiAvailable, shouldReply, generateReply, buildSystemPrompt, DEFAULT_PERSONA };
+module.exports = { aiAvailable, shouldReply, generateReply, buildSystemPrompt, settingsForAiNode, DEFAULT_PERSONA };

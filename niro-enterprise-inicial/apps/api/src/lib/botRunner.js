@@ -76,8 +76,9 @@ async function handleBotTurn({ organizationId, conversation, contact, content = 
   }
 
   if (result.useAi && aiBot.shouldReply(updated, settings)) {
-    const aiSettings = result.aiPrompt ? { ...settings, systemPrompt: `${settings.systemPrompt || ''} ${result.aiPrompt}`.trim() } : settings;
-    const reply = await aiBot.generateReply(conversation.id, aiSettings, organizationName);
+    const ai = await aiBot.settingsForAiNode(organizationId, settings, result);
+    if (ai.missingAgent) console.warn(`[bot] el bloque IA usa un agente que ya no existe (org=${organizationId}); responde el asistente general`);
+    const reply = await aiBot.generateReply(conversation.id, ai.settings, organizationName, { agentId: ai.agentId });
     if (reply && reply.content) await say(reply.content, 'ai');
   }
 

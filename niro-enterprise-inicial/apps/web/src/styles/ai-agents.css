@@ -20,3 +20,5 @@
 .ai-usage-totals span { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--text-muted); }
 .ai-usage-totals strong { font-size: 18px; font-variant-numeric: tabular-nums; }
 .ai-usage-subtitle { font-size: 13px; margin: 18px 0 8px; }
+
+.ai-agent-pills { display: flex; flex-wrap: wrap; gap: 6px; justify-content: flex-end; flex-shrink: 0; }

@@ -166,7 +166,7 @@ function runBotFlow(flowInput, { content = '', contact = null, conversation = nu
   const start = flow.nodes.find((node) => node.type === 'start');
   if (!start) return null;
 
-  const result = { handled: false, replies: [], useAi: false, aiPrompt: '', conversation: {}, visited: [] };
+  const result = { handled: false, replies: [], useAi: false, aiPrompt: '', aiAgentId: null, conversation: {}, visited: [] };
   let currentId = start.id;
   let steps = 0;
   while (currentId && steps < 24) {
@@ -241,6 +241,8 @@ function runBotFlow(flowInput, { content = '', contact = null, conversation = nu
     } else if (node.type === 'ai') {
       result.useAi = true;
       result.aiPrompt = String(data.prompt || '').trim();
+      // Agente IA propio (pantalla Agentes IA) con el que responde este bloque. Vacío = asistente general.
+      result.aiAgentId = data.agentId ? String(data.agentId).trim() || null : null;
       result.handled = true;
     } else if (node.type === 'end') {
       break;

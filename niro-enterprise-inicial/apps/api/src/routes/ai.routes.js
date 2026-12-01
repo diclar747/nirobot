@@ -10,6 +10,7 @@ const { upload } = require('../middleware/upload');
 const niroAi = require('../lib/niroAi');
 const aiBot = require('../lib/aiBot');
 const aiAgents = require('../lib/aiAgents');
+const { botActiveForLine } = require('../lib/botFlow');
 const { KINDS, recordAiUsage, countLast24h, getUsageSummary } = require('../lib/aiUsage');
 const {
   SYSTEM_PROMPT_MAX,
@@ -61,8 +62,29 @@ router.get('/usage/summary', async (req, res, next) => {
   }
 });
 
-// Estado de la integración: si hay API key configurada en el servidor y si la organización
-// tiene el bot de IA habilitado. El frontend usa esto para mostrar avisos en vez de romper.
+// Estado real del bot de WhatsApp para la pantalla de Agentes IA. El bot se maneja desde el flujo (/bot):
+// tiene que estar publicado, encendido en al menos un número de uso negocio y tener un bloque IA para que
+// la IA conteste. agentIds = agentes IA elegidos en esos bloques.
+async function botStatus(organizationId, flow) {
+  const nodes = flow && Array.isArray(flow.nodes) ? flow.nodes : [];
+  const aiNodes = nodes.filter((node) => node && node.type === 'ai');
+  const agentIds = Array.from(new Set(aiNodes.map((node) => String((node.data && node.data.agentId) || '').trim()).filter(Boolean)));
+  const lines = await prisma.whatsappLine.findMany({ where: { organizationId }, select: { id: true } });
+  const { META_LINE_ID } = require('../lib/waOfficialInbox');
+  const candidates = new Set([organizationId, ...lines.map((line) => line.id)]);
+  if (flow && Array.isArray(flow.enabledLineIds) && flow.enabledLineIds.map(String).includes(META_LINE_ID)) candidates.add(META_LINE_ID);
+  const activeLines = Array.from(candidates).filter((lineId) => botActiveForLine(flow, { lineId, organizationId })).length;
+  return {
+    published: Boolean(flow && flow.published === true),
+    activeLines,
+    aiNodes: aiNodes.length,
+    generalAiNodes: aiNodes.filter((node) => !String((node.data && node.data.agentId) || '').trim()).length,
+    agentIds
+  };
+}
+
+// Estado de la integración: si hay API key configurada en el servidor y cómo está el bot de WhatsApp.
+// aiEnabled se mantiene por compatibilidad (es un ajuste viejo que ya no se puede cambiar desde ninguna pantalla).
 router.get('/status', async (req, res, next) => {
   try {
     const settings = await prisma.organizationSettings.findUnique({ where: { organizationId: req.auth.organizationId } });
@@ -71,7 +93,8 @@ router.get('/status', async (req, res, next) => {
       aiEnabled: !!(settings && settings.aiEnabled),
       systemPrompt: (settings && settings.systemPrompt) || '',
       defaultPersona: aiBot.DEFAULT_PERSONA,
-      limits: { systemPrompt: SYSTEM_PROMPT_MAX, knowledge: KNOWLEDGE_MAX }
+      limits: { systemPrompt: SYSTEM_PROMPT_MAX, knowledge: KNOWLEDGE_MAX },
+      bot: await botStatus(req.auth.organizationId, settings && settings.botFlow)
     });
   } catch (err) {
     next(err);
