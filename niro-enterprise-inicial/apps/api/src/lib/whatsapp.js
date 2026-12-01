@@ -6,7 +6,6 @@ const {
   makeWASocket,
   useMultiFileAuthState,
   DisconnectReason,
-  fetchLatestBaileysVersion,
   isJidGroup,
   isJidNewsletter,
   isJidBroadcast,
@@ -18,6 +17,7 @@ const {
   isHostedLidUser,
   downloadMediaMessage
 } = require('@whiskeysockets/baileys');
+const { resolveWaVersion } = require('./waVersion');
 const { prisma } = require('./prisma');
 const { emitToOrg } = require('./realtime');
 const { registerInboundResponse } = require('./callSurveys');
@@ -424,25 +424,9 @@ function emitStatus(sessionKey) {
   emitLineStatus(sessionKey);
 }
 
-async function resolveBaileysVersion() {
-  const timeoutMs = Math.max(1000, Number(process.env.WHATSAPP_VERSION_TIMEOUT_MS || 8000));
-  let timer;
-  try {
-    const timeout = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(null), timeoutMs);
-    });
-    const latest = fetchLatestBaileysVersion()
-      .then((result) => (result && result.version ? result : null))
-      .catch((err) => {
-        console.warn('[whatsapp] no se pudo consultar la versión más reciente de Baileys; se usará la integrada:', err.message || err);
-        return null;
-      });
-    const result = await Promise.race([latest, timeout]);
-    if (!result) console.warn(`[whatsapp] consulta de versión agotó ${timeoutMs} ms; se usará la versión integrada`);
-    return result;
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+// Ver lib/waVersion.js: WhatsApp rechaza con 405 una versión vieja y entonces no hay QR.
+function resolveBaileysVersion() {
+  return resolveWaVersion('whatsapp');
 }
 
 // Accepts only genuine 1:1 person chats -- excludes groups, WhatsApp Channels (newsletters),

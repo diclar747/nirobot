@@ -4,9 +4,9 @@ const pino = require('pino');
 const QRCode = require('qrcode');
 const {
   makeWASocket,
-  useMultiFileAuthState,
-  fetchLatestBaileysVersion
+  useMultiFileAuthState
 } = require('@whiskeysockets/baileys');
+const { resolveWaVersion } = require('./waVersion');
 
 const FLOW_ROOT = process.env.WHATSAPP_QR_FLOW_ROOT
   || path.join(__dirname, '..', '..', 'storage', 'whatsapp-qr-flows');
@@ -103,23 +103,9 @@ function scheduleQrRefresh(flowId, entry, details) {
   entry.refreshTimer.unref?.();
 }
 
-async function resolveBaileysVersion() {
-  const timeoutMs = Math.max(1000, Number(process.env.WHATSAPP_VERSION_TIMEOUT_MS || 8000));
-  let timer;
-  try {
-    const timeout = new Promise((resolve) => {
-      timer = setTimeout(() => resolve(null), timeoutMs);
-    });
-    const latest = fetchLatestBaileysVersion()
-      .then((result) => (result && result.version ? result : null))
-      .catch((err) => {
-        console.warn('[whatsapp-qr] no se pudo consultar la versión de Baileys:', err.message || err);
-        return null;
-      });
-    return await Promise.race([latest, timeout]);
-  } finally {
-    if (timer) clearTimeout(timer);
-  }
+// Ver lib/waVersion.js: WhatsApp rechaza con 405 una versión vieja y entonces no hay QR.
+function resolveBaileysVersion() {
+  return resolveWaVersion('whatsapp-qr');
 }
 
 function publicStatus(flowId) {
